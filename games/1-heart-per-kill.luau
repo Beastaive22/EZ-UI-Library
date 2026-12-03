@@ -73,6 +73,7 @@ local State = {
 	FarmDiveAlt = 10, -- blocks above the target required before diving
 	AutoTrashOn = false, -- auto-drop selected trash items from the inventory
 	AutoTotem = false, -- auto-equip totem_of_undying into the offhand
+	DropInterval = 0.4, -- seconds between auto-trash stack drops (0.05 = near-instant)
 	TrashItems = {}, -- selected item ids for auto trash (persisted)
 	Minimized = false,
 }
@@ -698,6 +699,7 @@ local farmClimbHandle = farmSec:AddSlider("FarmClimb", { Text = "Climb Time", Mi
 
 local invSec = farmTab:AddSection("Inventory")
 local trashHandle = invSec:AddToggle("AutoTrash", { Text = "Auto Trash", Default = State.AutoTrashOn, Tooltip = "Throws out every stack of the selected items as it appears (drops are refused in the lobby)", Callback = function(v) State.AutoTrashOn = v end })
+invSec:AddSlider("DropInterval", { Text = "Drop Interval", Min = 0.05, Max = 1, Increment = 0.05, Default = State.DropInterval, Suffix = "s", Tooltip = "Seconds between trash drops - 0.05s empties ~20 stacks per second", Callback = function(v) State.DropInterval = v end })
 local trashListHandle = invSec:AddDropdown("TrashItems", { Text = "Trash Items", Multi = true, Searchable = true, Values = {}, Default = {}, Callback = function(m)
 	State.TrashItems = {}
 	for id, on in pairs(m) do
@@ -1250,7 +1252,7 @@ local function tryAutoTrash()
 			if c < 0 then
 				continue -- infinite stacks can't be dropped (server refuses)
 			end
-			nextTrashAt = os.clock() + 0.4
+			nextTrashAt = os.clock() + math.max(State.DropInterval or 0.4, 0.05)
 			local n = math.max(c, 1) -- counts==0 = single unstacked item
 			pcall(function()
 				Remotes.InventoryEdit:FireServer("drop", i, n)
