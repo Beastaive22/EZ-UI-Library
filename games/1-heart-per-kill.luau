@@ -1,0 +1,1831 @@
+-- 1HPK // Rig Suite - hub module for the EZ-UI-Library loader
+if game.GameId ~= 10769069172 then return end
+
+--[[
+	RIG ESP + PIPELINE LOCK — for "⚡ +1 Heart Per Kill" (place 82331798712738)
+	Executor: Potassium (sUNC)
+
+	FIXES vs the old version:
+	- Aimlock no longer writes Camera.CFrame (the game's CameraController rebuilds it
+	  from its own state every frame, which caused the desync). Instead we hook
+	  CameraController.render and steer state.yaw / state.pitch — the exact values
+	  the game's camera, viewmodel arms, body yaw and aim all read. Lock is now
+	  pixel-tight and releases with zero snap-back.
+	- Yaw/pitch math matches the game's own convention (yaw = atan2(-dx, dz),
+	  pitch = -asin(dy), positive pitch = looking down).
+	- Armor is read from the source instance's "ArmorPieces" attribute (EntityInfo
+	  pattern, same as the game's RigAnimator) and shown as real item names from
+	  ItemDefs ("Diamond Chestplate"), color-coded by material — instead of the
+	  wrong "Armor" / raw-id text.
+	- Labels now show: name, hearts (kill count), bounty flag, distance, main item
+	  display name, offhand, and full armor pieces.
+]]
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local CoreGui = game:GetService("CoreGui")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local LocalPlayer = Players.LocalPlayer
+
+-- Clean up a previous run of this script
+if getgenv and getgenv().RigESP_Unload then
+	pcall(getgenv().RigESP_Unload)
+end
+
+local Shared = ReplicatedStorage:WaitForChild("Shared")
+local ItemDefs = require(Shared:WaitForChild("ItemDefs"))
+-- CRITICAL: state positions are in BLOCK units (Minecraft-style), world studs = pos * BLOCK
+local BLOCK = require(Shared:WaitForChild("Config")).BLOCK
+
+local PS = LocalPlayer:WaitForChild("PlayerScripts")
+local CameraController = require(PS:WaitForChild("CameraController"))
+local RigAnimator = require(PS:WaitForChild("RigAnimator"))
+local BlockWorld = require(Shared:WaitForChild("BlockWorld"))
+local BlockGrid = require(Shared:WaitForChild("BlockGrid"))
+
+-- Config / State
+local State = {
+	ShowBots = true, -- most entities in this game are bots; hiding them hides everything
+	ShowText = true,
+	ShowArmor = true,
+	ShowFov = true,
+	FovRadius = 150,
+	FovOnly = false, -- false = if nothing is inside the FOV ring, lock the nearest visible rig
+	HideGameTags = true, -- hide the game's own name+hearts tag (it sat on top of our label)
+	LockOnEnabled = true,
+	LockActive = false,
+	LockKey = Enum.KeyCode.Z, -- Q is the game's DROP key, R is its perspective key
+	WaitingForKey = false,
+	MaxTextDistance = 3000,
+	LockSmoothness = 0.55,
+	Debug = false, -- prints lock decisions to the dev console (F9)
+		ComboOn = true, -- impale combo: body lock + intercept lead + flare + auto stance/jab
+		ComboLead = 1.0, -- intercept lead multiplier (0 = aim where the target is now)
+		ComboStance = true, -- auto hold the impale stance (right-click) while diving
+		ComboAutoJab = true, -- auto lunge-jab when the target enters spear reach
+		ComboFlare = true, -- structure look-ahead + auto-flare before impact
+	FarmOn = false, -- damage farm: auto lock -> swoop -> impale -> climb -> repeat
+	FarmSpeed = 1.8, -- governor target while farming (Dive Speed slider)
+	FarmClimb = 2.0, -- seconds of climb between kills when no target is available
+	FarmDiveAlt = 10, -- blocks above the target required before diving
+	AutoTrashOn = false, -- auto-drop selected trash items from the inventory
+	AutoTotem = false, -- auto-equip totem_of_undying into the offhand
+	TrashItems = {}, -- selected item ids for auto trash (persisted)
+	Minimized = false,
+}
+
+local function dbg(msg)
+	if State.Debug then
+		print("[RigESP] " .. msg)
+	end
+end
+
+local OFFHAND_IDS = {
+	shield = true,
+	totem_of_undying = true,
+}
+local SKIP_ITEM_MODELS = {
+	Armor = true,
+	Crown = true,
+}
+local DUMMY_UID = -1
+
+local PLAYER_COLOR = Color3.fromRGB(255, 70, 70)
+local BOT_COLOR = Color3.fromRGB(80, 185, 255)
+local DUMMY_COLOR = Color3.fromRGB(180, 100, 255)
+local LOCK_COLOR = Color3.fromRGB(255, 220, 65)
+local BOUNTY_COLOR = Color3.fromRGB(255, 200, 80)
+
+local HALF_PI = 1.5707963267948966
+
+local ActiveESP = {}
+local Connections = {}
+local LockedRig = nil
+local activeSlider = nil
+local deadTicks = 0
+local giveUpTicks = 0
+local hiddenTags = {} -- nametags we disabled via Hide Game Tags (restored on unload)
+local trashCooldown = 0
+
+-- Live game state, captured from the CameraController.render hook every frame
+local hookState = {
+	state = nil, -- MovementController state table (pos / yaw / pitch / dead / ...)
+	alpha = 0,
+}
+
+-- helpers ------------------------------------------------------------------
+
+local function shortestArcDelta(from, to)
+	return (to - from + math.pi) % (2 * math.pi) - math.pi
+end
+
+local function rigAnchor(rig)
+	return rig:FindFirstChild("Torso") or rig:FindFirstChild("Head") or rig:FindFirstChildWhichIsA("BasePart")
+end
+
+local function getUid(rig)
+	local n = tonumber((rig.Name:match("^Rig_(%-?%d+)$")))
+	return n
+end
+
+local function getSource(uid)
+	local p = Players:GetPlayerByUserId(uid)
+	if p then
+		return p
+	end
+	local bots = ReplicatedStorage:FindFirstChild("Bots")
+	return bots and bots:FindFirstChild(tostring(uid)) or nil
+end
+
+local function itemDisplayName(id)
+	if type(id) ~= "string" or id == "" then
+		return nil
+	end
+	local d = ItemDefs.items[id]
+	if d and type(d.name) == "string" then
+		return d.name, d
+	end
+	return nil
+end
+
+local ARMOR_SLOT_PIECES = { "helmet", "chestplate", "leggings", "boots" }
+
+-- csv slot entry: a full item id ("prismatic_elytra") or a bare material ("iron").
+-- returns id (for the sprite), display name, material
+local function armorSlotResolve(entry, slotIndex)
+	if type(entry) ~= "string" or entry == "" then
+		return nil
+	end
+	local def = ItemDefs.items[entry]
+	if def and type(def.name) == "string" then
+		return entry, def.name, def.material
+	end
+	local piece = ARMOR_SLOT_PIECES[slotIndex] or "helmet"
+	local id = entry .. "_" .. piece -- "iron" -> "iron_helmet"
+	def = ItemDefs.items[id]
+	if def and type(def.name) == "string" then
+		return id, def.name, def.material
+	end
+	return nil
+end
+
+local function escapeRich(s)
+	return (s:gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;"))
+end
+
+-- csv (helmet,chestplate,leggings,boots) -> array of {id, name} per live slot + a
+-- change-key so icons only rebuild when the loadout actually changes
+local function armorSlotsOf(uid, src)
+	local csv
+	if src then
+		csv = src:GetAttribute("ArmorPieces")
+	end
+	if not csv and uid == DUMMY_UID then
+		csv = ReplicatedStorage:GetAttribute("DummyArmorPieces")
+	end
+	if type(csv) ~= "string" or csv == "" then
+		return nil
+	end
+	local parts = string.split(csv, ",")
+	local slots, key = nil, ""
+	for i = 1, 4 do
+		local id, name = armorSlotResolve(parts[i], i)
+		if id then
+			slots = slots or {}
+			slots[i] = { id = id, name = name }
+			key = key .. id .. ";"
+		else
+			key = key .. ";"
+		end
+	end
+	if not slots then
+		return nil
+	end
+	return slots, key
+end
+
+local function prettyId(id)
+	local s = id:gsub("_", " ")
+	s = s:gsub("^%l", string.upper)
+	return s
+end
+
+local function scanRigItems(rig)
+	local mainId, offId
+	for _, child in ipairs(rig:GetChildren()) do
+		if child:IsA("Model") and not SKIP_ITEM_MODELS[child.Name] then
+			local n = child.Name
+			if OFFHAND_IDS[n] then
+				offId = n
+			else
+				mainId = n
+			end
+		end
+	end
+	return mainId, offId
+end
+
+-- sprite icon rendering (ItemDefs runs -> Frames inside a container) -------------------
+
+local iconRunsCache = {}
+
+local function iconRuns(itemId)
+	local cached = iconRunsCache[itemId]
+	if cached then
+		return cached
+	end
+	local d = type(itemId) == "string" and ItemDefs.items[itemId] or nil
+	if not d or not d.sprite or not d.sprite.rows or not d.sprite.rows[1] then
+		iconRunsCache[itemId] = false
+		return false
+	end
+	local ok, runs = pcall(ItemDefs.runs, d.sprite)
+	if not ok or type(runs) ~= "table" or #runs == 0 then
+		iconRunsCache[itemId] = false
+		return false
+	end
+	cached = { runs = runs, grid = #d.sprite.rows[1] }
+	iconRunsCache[itemId] = cached
+	return cached
+end
+
+local function buildIcon(container, itemId)
+	container:ClearAllChildren()
+	if not itemId then
+		container.Visible = false
+		return
+	end
+	local cached = iconRuns(itemId)
+	if not cached then
+		container.Visible = false
+		return
+	end
+	container.Visible = true
+	for _, r in ipairs(cached.runs) do
+		local f = Instance.new("Frame")
+		f.BorderSizePixel = 0
+		f.BackgroundColor3 = r.color
+		f.Position = UDim2.fromScale(r.x / cached.grid, r.y / cached.grid)
+		f.Size = UDim2.fromScale(r.w / cached.grid, r.h / cached.grid)
+		f.Parent = container
+	end
+end
+
+-- sprites are square grids; force their containers square so they never stretch
+local function squareify(container)
+	local c = Instance.new("UIAspectRatioConstraint")
+	c.AspectRatio = 1
+	c.AspectType = Enum.AspectType.FitWithinMaxSize
+	c.Parent = container
+end
+
+-- pixel heart art (same layout as the game's HUD hearts) ------------------------------
+
+local HEART_ROWS = {
+	".XXX.XXX.",
+	"XRWWXRRRX",
+	"XRWRRRRRX",
+	"XRRRRRRDX",
+	"XRRRRRDDX",
+	".XRRRRDX.",
+	"..XRRDX..",
+	"...XDX...",
+	"....X....",
+}
+local HEART_PAL = {
+	X = Color3.fromRGB(42, 20, 22),
+	R = Color3.fromRGB(233, 64, 87),
+	W = Color3.fromRGB(255, 163, 177),
+	D = Color3.fromRGB(139, 26, 26),
+}
+
+-- draw a rows/palette pixel grid into a container (greedy same-color runs)
+local function buildPattern(container, rows, palette)
+	container:ClearAllChildren()
+	local grid = #rows[1]
+	local lastColor, runX, runW
+	for y, row in ipairs(rows) do
+		lastColor, runX, runW = nil, 0, 0
+		for x = 1, #row do
+			local ch = row:sub(x, x)
+			local color = palette[ch]
+			if color ~= lastColor and lastColor then
+				local f = Instance.new("Frame")
+				f.BorderSizePixel = 0
+				f.BackgroundColor3 = lastColor
+				f.Position = UDim2.fromScale((runX - 1) / grid, (y - 1) / #rows)
+				f.Size = UDim2.fromScale(runW / grid, 1 / #rows)
+				f.Parent = container
+				runW = 0
+			end
+			if color then
+				if runW == 0 then
+					runX = x
+				end
+				runW += 1
+			end
+			lastColor = color
+		end
+		if lastColor and runW > 0 then
+			local f = Instance.new("Frame")
+			f.BorderSizePixel = 0
+			f.BackgroundColor3 = lastColor
+			f.Position = UDim2.fromScale((runX - 1) / grid, (y - 1) / #rows)
+			f.Size = UDim2.fromScale(runW / grid, 1 / #rows)
+			f.Parent = container
+		end
+	end
+end
+
+-- classification (EntityInfo pattern) ---------------------------------------
+
+local rigInfoCache = {}
+
+local function rigInfo(rig)
+	local info = rigInfoCache[rig]
+	if info and info.name == rig.Name then
+		return info
+	end
+	local uid = getUid(rig)
+	info = { uid = uid }
+	if uid then
+		info.src = getSource(uid)
+		info.isPlayer = Players:GetPlayerByUserId(uid) ~= nil
+		info.isLocal = uid == LocalPlayer.UserId
+	end
+	info.name = rig.Name
+	rigInfoCache[rig] = info
+	return info
+end
+
+local function displayInfo(rig)
+	local info = rigInfo(rig)
+	local uid, src = info.uid, info.src
+	local name, kind, hearts, bounty
+	if info.isPlayer then
+		kind = "PLAYER"
+		name = src.Name
+		hearts = src:GetAttribute("Hearts")
+		bounty = src:GetAttribute("Bounty") == true
+	else
+		local botName = src and src:GetAttribute("BotName")
+		local botDisplay = src and src:GetAttribute("BotDisplayName")
+		kind = uid == DUMMY_UID and "DUMMY" or "BOT"
+		name = (type(botDisplay) == "string" and botDisplay ~= "" and botDisplay) or botName
+		bounty = src and src:GetAttribute("Bounty") == true or false
+		if type(name) ~= "string" or name == "" then
+			local head = rig:FindFirstChild("Head")
+			local nametag = head and head:FindFirstChild("Nametag")
+			local label = nametag and nametag:FindFirstChild("NameLabel")
+			name = label and label.Text or (uid and ("Rig " .. uid) or rig.Name)
+		end
+	end
+	return kind, name, hearts, bounty
+end
+
+local function isDead(rig)
+	local info = rigInfo(rig)
+	local rem = RigAnimator.remotes and RigAnimator.remotes[info.uid]
+	return rem and rem.s and rem.s.dead == true
+end
+
+local function eyePosition()
+	local s = hookState.state
+	if s and s.pos and s.eyeHeight then
+		local a = hookState.alpha or 0
+		local pos = s.prevPos and s.prevPos:Lerp(s.pos, a) or s.pos
+		-- state.pos is in BLOCK units; the game scales it to world studs (Config.BLOCK = 4)
+		return (pos + Vector3.new(0, s.eyeHeight, 0)) * BLOCK
+	end
+	local cam = workspace.CurrentCamera
+	return cam and cam.CFrame.Position
+end
+
+-- Aimlock: hook the game's camera pipeline ----------------------------------
+
+do
+	-- restore a stale wrapper left by a killed previous run
+	if CameraController.__RigESP_orig then
+		CameraController.render = CameraController.__RigESP_orig
+		CameraController.__RigESP_orig = nil
+	end
+
+	local comboAim = nil
+	local flareUntil = 0
+	local origRender = CameraController.render
+	local function renderHook(state, alpha)
+		hookState.state = state
+		hookState.alpha = alpha or 0
+
+			if State.LockOnEnabled and State.LockActive and LockedRig and LockedRig.Parent
+				and state and type(state.yaw) == "number"
+				and not state.dead and not CameraController.menuOpen then
+				local comboGlide = State.ComboOn and state.gliding
+				-- impale combo: BODY lock while gliding (torso, not head — keeps the dive
+				-- shallow and fast; 2-4.5 spear reach makes head precision a speed tax)
+				local aimPart = (comboGlide and (LockedRig:FindFirstChild("Torso") or LockedRig:FindFirstChild("Head")))
+					or LockedRig:FindFirstChild("Head")
+				aimPart = aimPart or rigAnchor(LockedRig)
+				if aimPart then
+					local eye = eyePosition()
+					local aimPos = aimPart.Position
+					-- cut people off: aim where the target WILL be (intercept lead)
+					if comboGlide and State.ComboLead > 0 then
+						local info = rigInfo(LockedRig)
+						local rem = info.uid and RigAnimator.remotes[info.uid]
+						local snap = rem and rem.s
+						if snap and snap.pos and snap.prevPos and state.vel then
+							local tvel = snap.pos - snap.prevPos
+							if tvel.Magnitude > 0.001 then
+								local mySpeed = math.max(state.vel.Magnitude, 0.05)
+								local tPos = snap.pos + Vector3.new(0, 0.9, 0)
+								local eyeBlock = state.pos + Vector3.new(0, state.eyeHeight or 1.62, 0)
+								local closing = Vector3.new(tPos.X - eyeBlock.X, 0, tPos.Z - eyeBlock.Z).Magnitude
+								local t = math.clamp(closing / mySpeed, 0, 40) * State.ComboLead
+									local want = (tPos + tvel * t) * BLOCK
+									-- ease toward the predicted point (snapshots update at 20Hz;
+									-- aiming at them raw twitches the camera)
+									comboAim = comboAim and comboAim:Lerp(want, 0.25) or want
+									aimPos = comboAim
+							end
+						end
+					end
+					local dir = aimPos - eye
+					if dir.Magnitude > 0.001 then
+						dir = dir.Unit
+						local targetYaw = math.atan2(-dir.X, dir.Z)
+						local targetPitch = -math.asin(math.clamp(dir.Y, -1, 1))
+						-- impale priority: SPEED first. Near the target = full commit (no flare);
+						-- far from it = flare only for IMMINENT crashes (hit within ~0.2s of flight),
+						-- never for terrain grazes further out. Momentum is the damage.
+						if comboGlide and State.ComboFlare and state.vel and state.vel.Magnitude > 0.3 then
+							local now = os.clock()
+							local speed = state.vel.Magnitude
+							local distToAim = (aimPos - eye).Magnitude / BLOCK
+							local noFlare = math.max(8, speed * 6)
+							if now < flareUntil then
+								targetPitch = math.min(targetPitch, -0.35)
+							elseif distToAim > noFlare then
+								local eyeBlock = state.pos + Vector3.new(0, state.eyeHeight or 1.62, 0)
+								local pathDir = aimPos - eye
+								if pathDir.Magnitude > 0.001 then
+									pathDir = pathDir.Unit
+									local ahead = BlockWorld.raycast(BlockGrid.shared().world, eyeBlock, pathDir, math.min(speed * 20, distToAim - 0.5))
+									if ahead and ahead <= speed * 4 then
+										flareUntil = now + 0.25
+										targetPitch = math.min(targetPitch, -0.35)
+									end
+								end
+							end
+						end
+						if State.LockSmoothness >= 0.995 then
+							state.yaw = targetYaw
+							state.pitch = math.clamp(targetPitch, -HALF_PI, HALF_PI)
+						else
+							state.yaw += shortestArcDelta(state.yaw, targetYaw) * State.LockSmoothness
+							state.pitch = math.clamp(state.pitch + (targetPitch - state.pitch) * State.LockSmoothness, -HALF_PI, HALF_PI)
+						end
+					end
+				end
+			end
+
+		return origRender(state, alpha)
+	end
+	CameraController.render = renderHook
+	CameraController.__RigESP_orig = origRender
+end
+
+-- FOV circle ----------------------------------------------------------------
+
+local fovCircle = nil
+if Drawing and Drawing.new then
+	local ok, circle = pcall(function()
+		local c = Drawing.new("Circle")
+		c.Visible = State.ShowFov
+		c.Radius = State.FovRadius
+		c.Thickness = 1.5
+		c.NumSides = 64
+		c.Filled = false
+		c.Color = Color3.fromRGB(255, 255, 255)
+		c.Transparency = 0.65
+		return c
+	end)
+	if ok then
+		fovCircle = circle
+	end
+end
+
+-- Target acquisition ---------------------------------------------------------
+
+local function acquireTarget()
+	local cam = workspace.CurrentCamera
+	if not cam then
+		return nil
+	end
+	local mouse = UserInputService:GetMouseLocation()
+	local best, bestDist = nil, State.FovRadius
+	local fallback, fallbackDist = nil, math.huge
+
+	for rig in pairs(ActiveESP) do
+		if rig and rig.Parent then
+			local info = rigInfo(rig)
+			-- bots off = only real players are lockable (dummy counts as a bot target)
+			if not info.isLocal and not isDead(rig) and (State.ShowBots or info.isPlayer) then
+				local part = rig:FindFirstChild("Head") or rigAnchor(rig)
+				if part then
+					local sp, onScreen = cam:WorldToViewportPoint(part.Position)
+					if onScreen and sp.Z > 0 then
+						local dist = (Vector2.new(sp.X, sp.Y) - mouse).Magnitude
+						if dist <= bestDist then
+							bestDist = dist
+							best = rig
+						end
+						if dist < fallbackDist then
+							fallbackDist = dist
+							fallback = rig
+						end
+					end
+				end
+			end
+		end
+	end
+
+	if best then
+		return best
+	end
+	if State.FovOnly then
+		return nil
+	end
+	return fallback
+end
+
+-- GUI ------------------------------------------------------------------------
+
+
+-- impale combo: stance helpers (moved up so the EZ callbacks capture them)
+local stanceOn = false
+local lastAutoJab = 0
+
+local function comboRemotes()
+	return game:GetService("ReplicatedStorage"):FindFirstChild("Remotes")
+end
+
+function holdStance()
+		if stanceOn then
+			return
+		end
+		local s = hookState.state
+		if not s or not s.heldSlot then
+			return
+		end
+		s.useSlot = s.heldSlot
+		stanceOn = true
+		dbg("combo: impale stance ON (slot " .. tostring(s.heldSlot) .. ")")
+		pcall(function()
+			local r = comboRemotes()
+			if r then r.UseStart:FireServer(s.heldSlot) end
+		end)
+end
+
+function releaseStance(silent)
+		if not stanceOn then
+			return
+		end
+		stanceOn = false
+		local s = hookState.state
+		if s and s.useSlot and s.useSlot ~= 0 then
+			local slot = s.useSlot
+			s.useSlot = 0
+			s.useTicks = 0
+			s.charge = 0
+			if not silent then
+				dbg("combo: impale stance OFF")
+			end
+			pcall(function()
+				local r = comboRemotes()
+				if r then r.UseEnd:FireServer(slot, false) end
+			end)
+		end
+end
+
+-- EZ UI ----------------------------------------------------------------------
+local repo = "https://raw.githubusercontent.com/Beastaive22/EZ-UI-Library/main/"
+local EZ = loadstring(game:HttpGet(repo .. "Library.lua"))()
+local Icons = loadstring(game:HttpGet(repo .. "addons/Icons.lua"))()
+local SaveManager = loadstring(game:HttpGet(repo .. "addons/SaveManager.lua"))()
+local ThemeManager = loadstring(game:HttpGet(repo .. "addons/ThemeManager.lua"))()
+local QuickBar = loadstring(game:HttpGet(repo .. "addons/QuickBar.lua"))()
+local NotifHistory = loadstring(game:HttpGet(repo .. "addons/NotificationHistory.lua"))()
+
+EZ:SetIcons(Icons)
+SaveManager:Bind(EZ, "HeartPerKillConfigs")
+ThemeManager:Bind(EZ, { File = "HeartPerKill_Theme.txt" })
+ThemeManager:LoadSaved()
+for name, tbl in EZ.Themes do ThemeManager:AddTheme(name, tbl) end
+
+local Window = EZ:CreateWindow({ Title = "1HPK // Rig Suite", ToggleKey = Enum.KeyCode.RightShift, ToggleIcon = "zap" })
+QuickBar:Bind(EZ, Window)
+NotifHistory:Bind(EZ, Window)
+
+local espTab = Window:AddTab("ESP", "eye")
+local combatTab = Window:AddTab("Combat", "crosshair")
+local farmTab = Window:AddTab("Farm", "wheat")
+local miscTab = Window:AddTab("Misc", "settings")
+
+local espSec = espTab:AddSection("ESP")
+local showBotsHandle = espSec:AddToggle("ShowBots", { Text = "Show Bots", Default = State.ShowBots, Callback = function(v) State.ShowBots = v end })
+local showTextHandle = espSec:AddToggle("OverheadText", { Text = "Overhead Text", Default = State.ShowText, Callback = function(v) State.ShowText = v end })
+local showArmorHandle = espSec:AddToggle("ArmorIcons", { Text = "Armor Icons", Default = State.ShowArmor, Callback = function(v) State.ShowArmor = v end })
+local fovHandle = espSec:AddToggle("FOVCircle", { Text = "FOV Circle", Default = State.ShowFov, Callback = function(v) State.ShowFov = v end })
+local fovOnlyHandle = espSec:AddToggle("FOVOnly", { Text = "FOV Only", Default = State.FovOnly, Tooltip = "OFF = if nothing is in the ring, lock the nearest visible rig", Callback = function(v) State.FovOnly = v end })
+local tagsHandle = espSec:AddToggle("HideGameTags", { Text = "Hide Game Tags", Default = State.HideGameTags, Callback = function(v)
+	State.HideGameTags = v
+	if not v then
+		for tag in pairs(hiddenTags) do
+			pcall(function() tag.Enabled = true end)
+		end
+		table.clear(hiddenTags)
+	end
+end })
+local distHandle = espSec:AddSlider("LabelDistance", { Text = "Label Distance", Min = 25, Max = 3000, Increment = 25, Default = State.MaxTextDistance, Suffix = "m", Callback = function(v)
+	State.MaxTextDistance = v
+	for _, data in pairs(ActiveESP) do
+		if data and data.Billboard then
+			data.Billboard.MaxDistance = v
+		end
+	end
+end })
+
+local combatSec = combatTab:AddSection("Lock")
+local lockStatus = combatSec:AddLabel("Lock: READY")
+local lockHandle = combatSec:AddToggle("LockOn", { Text = "Lock-On", Default = State.LockOnEnabled, Callback = function(v)
+	State.LockOnEnabled = v
+	if not v then
+		State.LockActive = false
+		LockedRig = nil
+	end
+end })
+local keybindHandle = combatSec:AddKeybind("LockKey", { Text = "Lock Key", Mode = "Toggle", Default = State.LockKey, Callback = function(active)
+	if not State.LockOnEnabled then return end
+	State.LockActive = active
+	if active then
+		LockedRig = acquireTarget()
+		if not LockedRig then
+			State.LockActive = false
+			EZ:Notify({ Title = "Lock", Content = "No target", Type = "warning", Duration = 1.5 })
+		end
+	else
+		LockedRig = nil
+	end
+end })
+local fovRadiusHandle = combatSec:AddSlider("LockFOV", { Text = "Lock FOV", Min = 40, Max = 300, Default = State.FovRadius, Callback = function(v) State.FovRadius = v end })
+local smoothHandle = combatSec:AddSlider("LockSmoothness", { Text = "Smoothness", Min = 0.05, Max = 1, Increment = 0.01, Default = State.LockSmoothness, Callback = function(v) State.LockSmoothness = v end })
+local farmSec = farmTab:AddSection("Damage Farm")
+local farmHandle = farmSec:AddToggle("FarmOn", { Text = "Damage Farm", Default = State.FarmOn, Tooltip = "Auto lock -> swoop -> impale -> climb -> repeat", Callback = function(v)
+	State.FarmOn = v
+	local vg = getgenv().VelGov
+	if vg then vg.on = v end
+end })
+local farmSpeedHandle = farmSec:AddSlider("FarmSpeed", { Text = "Dive Speed", Min = 0.8, Max = 2.2, Increment = 0.01, Default = State.FarmSpeed, Suffix = " b/t", Callback = function(v)
+	State.FarmSpeed = v
+	local vg = getgenv().VelGov
+	if vg then vg.target = v end
+end })
+local farmAltHandle = farmSec:AddSlider("FarmDiveAlt", { Text = "Dive Altitude", Min = 4, Max = 40, Increment = 1, Default = State.FarmDiveAlt, Suffix = " blocks", Callback = function(v) State.FarmDiveAlt = v end })
+local farmClimbHandle = farmSec:AddSlider("FarmClimb", { Text = "Climb Time", Min = 0.5, Max = 6, Increment = 0.1, Default = State.FarmClimb, Suffix = "s", Callback = function(v) State.FarmClimb = v end })
+
+local invSec = farmTab:AddSection("Inventory")
+local trashHandle = invSec:AddToggle("AutoTrash", { Text = "Auto Trash", Default = State.AutoTrashOn, Callback = function(v) State.AutoTrashOn = v end })
+local trashListHandle = invSec:AddDropdown("TrashItems", { Text = "Trash Items", Multi = true, Searchable = true, Values = {}, Default = {}, Callback = function(m)
+	State.TrashItems = {}
+	for id, on in pairs(m) do
+		if on then State.TrashItems[id] = true end
+	end
+end })
+local totemHandle = invSec:AddToggle("AutoTotem", { Text = "Auto Totem", Default = State.AutoTotem, Callback = function(v) State.AutoTotem = v end })
+
+local govSec = miscTab:AddSection("Fast Fly (Governor)")
+local govInfo = govSec:AddLabel("Boost: double-Space arms it, Space cancels the glide and pauses it")
+local fastFlyHandle = govSec:AddToggle("FastFly", { Text = "Fast Fly", Default = true, Tooltip = "Sustained firework-boost physics while gliding - no fireworks used", Callback = function(v)
+	local vg = getgenv().VelGov
+	if vg then
+		vg.on = v
+		EZ:Notify({ Title = "Fast Fly", Content = v and ("armed - target " .. string.format("%.2f", vg.target) .. " b/t") or "paused", Type = v and "success" or "info", Duration = 2 })
+	end
+end })
+local govSpeedHandle = govSec:AddSlider("GovTarget", { Text = "Governor Target", Min = 0.8, Max = 2.2, Increment = 0.01, Default = 1.6, Suffix = " b/t", Callback = function(v)
+	local vg = getgenv().VelGov
+	if vg then vg.target = v end
+end })
+local govSpoofHandle = govSec:AddToggle("GovSpoof", { Text = "Vel Spoof (experimental)", Default = false, Tooltip = "EXPERIMENT: reports spoofed vel to the server. Verified dead end - the server rejects spoofed-speed attacks. Anti-cheat-visible.", Callback = function(v)
+	if getgenv().VelGovSpoof then getgenv().VelGovSpoof(v) end
+end })
+local govStats = govSec:AddLabel("Speed: - b/t")
+local govSec2 = miscTab:AddSection("Safety")
+local rejoinBtn = govSec2:AddButton({ Text = "Safe Rejoin (blocks during combat log)", Callback = function()
+	if getgenv().SafeRejoin then
+		local r = getgenv().SafeRejoin(true)
+		if r and not r.ok then
+			EZ:Notify({ Title = "SafeRejoin", Content = "Combat log - " .. r.secondsLeft .. "s left (leaving wipes loot)", Type = "warning" })
+		end
+	end
+end })
+local calibBtn = govSec2:AddButton({ Text = "Reload Calibration Probe", Tooltip = "Measures spear damage vs speed on bots", Callback = function()
+	local src = game:HttpGet("https://raw.githubusercontent.com/Beastaive22/EZ-UI-Library/main/games/_1hpk-calibrate.luau")
+	local f, e = loadstring(src)
+	if f then pcall(f) end
+end })
+
+-- refreshUI replacement: sync the EZ handles from State (called all over the logic)
+local function refreshUI()
+	showBotsHandle:Set(State.ShowBots, true)
+	showTextHandle:Set(State.ShowText, true)
+	showArmorHandle:Set(State.ShowArmor, true)
+	fovHandle:Set(State.ShowFov, true)
+	fovOnlyHandle:Set(State.FovOnly, true)
+	tagsHandle:Set(State.HideGameTags, true)
+	distHandle:Set(State.MaxTextDistance, true)
+	lockHandle:Set(State.LockOnEnabled, true)
+	farmHandle:Set(State.FarmOn, true)
+	trashHandle:Set(State.AutoTrashOn, true)
+	totemHandle:Set(State.AutoTotem, true)
+	local status = (not State.LockOnEnabled and "DISABLED" or (State.LockActive and "LOCKED" or "READY")) .. (State.ComboOn and " [IMP]" or "")
+	lockStatus:SetText("Lock: " .. status)
+end
+
+local comboSec = combatTab:AddSection("Impale Combo")
+local comboHandle = comboSec:AddToggle("ComboOn", { Text = "Impale Combo", Default = State.ComboOn, Tooltip = "Body lock + intercept lead + flare + auto stance/jab", Callback = function(v)
+	State.ComboOn = v
+	releaseStance(true)
+end })
+comboSec:AddToggle("ComboStance", { Text = "Auto Impale Stance", Default = State.ComboStance, Callback = function(v) State.ComboStance = v end })
+comboSec:AddToggle("ComboAutoJab", { Text = "Auto Lunge-Jab", Default = State.ComboAutoJab, Callback = function(v) State.ComboAutoJab = v end })
+comboSec:AddToggle("ComboFlare", { Text = "Structure Flare", Default = State.ComboFlare, Callback = function(v) State.ComboFlare = v end })
+comboSec:AddSlider("ComboLead", { Text = "Intercept Lead", Min = 0, Max = 1.5, Increment = 0.05, Default = State.ComboLead, Callback = function(v) State.ComboLead = v end })
+
+-- trash item list population (ItemDefs names)
+local trashValues = {}
+for id, d in pairs(ItemDefs.items) do
+	if type(d.name) == "string" then
+		trashValues[id] = d.name
+	end
+end
+trashListHandle:Refresh(trashValues)
+if next(State.TrashItems) then
+	trashListHandle:Set(State.TrashItems, true)
+end
+
+QuickBar:Pin("FarmOn", { Icon = "wheat" })
+QuickBar:Pin("ComboOn", { Icon = "crosshair" })
+
+-- Configs/Theme live in AutoSettings' built-in Settings tab (managers are bound
+-- before CreateWindow, so it self-attaches)
+
+
+local Remotes = game:GetService("ReplicatedStorage"):WaitForChild("Remotes")
+
+-- ESP creation ----------------------------------------------------------------
+
+local function stripOldESP(rig)
+	local oldGlow = rig:FindFirstChild("RigESP_Glow")
+	if oldGlow then
+		oldGlow:Destroy()
+	end
+	local oldInfo = rig:FindFirstChild("RigESP_Info")
+	if oldInfo then
+		oldInfo:Destroy()
+	end
+end
+
+local function createESP(rig)
+	if ActiveESP[rig] then
+		return
+	end
+
+	stripOldESP(rig)
+
+	local anchor = rigAnchor(rig)
+	if not anchor then
+		task.wait(0.2)
+		anchor = rigAnchor(rig)
+		if not anchor then
+			return
+		end
+	end
+
+	local highlight = Instance.new("Highlight")
+	highlight.Name = "RigESP_Glow"
+	highlight.FillColor = BOT_COLOR
+	highlight.OutlineColor = Color3.fromRGB(255, 255, 255)
+	highlight.FillTransparency = 0.72
+	highlight.OutlineTransparency = 0.05
+	highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+	highlight.Adornee = rig
+	highlight.Parent = rig
+
+	local billboard = Instance.new("BillboardGui")
+	billboard.Name = "RigESP_Info"
+	billboard.Size = UDim2.new(0, 200, 0, 120) -- re-scaled every frame from distance
+	billboard.StudsOffset = Vector3.new(0, 2.55, 0)
+	billboard.AlwaysOnTop = true
+	billboard.MaxDistance = State.MaxTextDistance
+	billboard.Adornee = anchor
+	billboard.Parent = rig
+
+	-- NO card background: elements wrap around the rig (text above head, icons flanking)
+
+	-- name, centered above the head
+	local nameLabel = Instance.new("TextLabel")
+	nameLabel.Name = "NameLabel"
+	nameLabel.Text = ""
+	nameLabel.Position = UDim2.fromScale(0.22, 0)
+	nameLabel.Size = UDim2.fromScale(0.56, 0.15)
+	nameLabel.BackgroundTransparency = 1
+	nameLabel.RichText = true
+	nameLabel.TextColor3 = Color3.fromRGB(244, 246, 250)
+	nameLabel.TextStrokeTransparency = 0.3
+	nameLabel.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+	nameLabel.Font = Enum.Font.GothamBold
+	nameLabel.TextScaled = true
+	nameLabel.TextXAlignment = Enum.TextXAlignment.Center
+	nameLabel.Parent = billboard
+	local nameCon = Instance.new("UITextSizeConstraint")
+	nameCon.MaxTextSize = 14
+	nameCon.Parent = nameLabel
+
+	local distLabel = Instance.new("TextLabel")
+	distLabel.Name = "DistLabel"
+	distLabel.Text = ""
+	distLabel.Position = UDim2.fromScale(0.22, 0.15)
+	distLabel.Size = UDim2.fromScale(0.56, 0.11)
+	distLabel.BackgroundTransparency = 1
+	distLabel.TextColor3 = Color3.fromRGB(123, 227, 160)
+	distLabel.TextStrokeTransparency = 0.35
+	distLabel.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+	distLabel.Font = Enum.Font.GothamBold
+	distLabel.TextScaled = true
+	distLabel.TextXAlignment = Enum.TextXAlignment.Center
+	distLabel.Parent = billboard
+	local distCon = Instance.new("UITextSizeConstraint")
+	distCon.MaxTextSize = 9
+	distCon.Parent = distLabel
+
+	local itemLabel = Instance.new("TextLabel")
+	itemLabel.Name = "ItemLabel"
+	itemLabel.Text = ""
+	itemLabel.Position = UDim2.fromScale(0.22, 0.26)
+	itemLabel.Size = UDim2.fromScale(0.56, 0.12)
+	itemLabel.BackgroundTransparency = 1
+	itemLabel.TextColor3 = Color3.fromRGB(206, 214, 230)
+	itemLabel.TextStrokeTransparency = 0.35
+	itemLabel.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+	itemLabel.Font = Enum.Font.GothamMedium
+	itemLabel.TextScaled = true
+	itemLabel.TextXAlignment = Enum.TextXAlignment.Center
+	itemLabel.Parent = billboard
+	local itemCon = Instance.new("UITextSizeConstraint")
+	itemCon.MaxTextSize = 8
+	itemCon.Parent = itemLabel
+
+	-- LEFT flank (hugging the rig): heart + count, held item, offhand
+	local heartIcon = Instance.new("Frame")
+	heartIcon.Name = "HeartIcon"
+	heartIcon.Position = UDim2.fromScale(0.045, 0.045)
+	heartIcon.Size = UDim2.fromScale(0.075, 0.13)
+	heartIcon.BackgroundTransparency = 1
+	heartIcon.Parent = billboard
+	buildPattern(heartIcon, HEART_ROWS, HEART_PAL)
+	squareify(heartIcon)
+
+	local heartsText = Instance.new("TextLabel")
+	heartsText.Name = "HeartsText"
+	heartsText.Text = ""
+	heartsText.Position = UDim2.fromScale(0.13, 0.045)
+	heartsText.Size = UDim2.fromScale(0.11, 0.13)
+	heartsText.BackgroundTransparency = 1
+	heartsText.TextColor3 = Color3.fromRGB(255, 122, 134)
+	heartsText.TextStrokeTransparency = 0.35
+	heartsText.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+	heartsText.Font = Enum.Font.GothamBold
+	heartsText.TextScaled = true
+	heartsText.TextXAlignment = Enum.TextXAlignment.Left
+	heartsText.Parent = billboard
+	local heartsCon = Instance.new("UITextSizeConstraint")
+	heartsCon.MaxTextSize = 11
+	heartsCon.Parent = heartsText
+
+	-- subtle dark backing panels so the sprites pop on any scene
+	local mainSlot = Instance.new("Frame")
+	mainSlot.Name = "MainSlot"
+	mainSlot.Position = UDim2.fromScale(0.045, 0.27)
+	mainSlot.Size = UDim2.fromScale(0.155, 0.3)
+	mainSlot.BackgroundColor3 = Color3.fromRGB(8, 10, 14)
+	mainSlot.BackgroundTransparency = 0.5
+	mainSlot.BorderSizePixel = 0
+	mainSlot.Visible = false
+	mainSlot.Parent = billboard
+	local mainSlotCorner = Instance.new("UICorner")
+	mainSlotCorner.CornerRadius = UDim.new(0.18, 0)
+	mainSlotCorner.Parent = mainSlot
+	squareify(mainSlot)
+
+	local iconMain = Instance.new("Frame")
+	iconMain.Name = "IconMain"
+	iconMain.Position = UDim2.fromScale(0.03, 0.03)
+	iconMain.Size = UDim2.fromScale(0.94, 0.94)
+	iconMain.BackgroundTransparency = 1
+	iconMain.Parent = mainSlot
+
+	local offSlot = Instance.new("Frame")
+	offSlot.Name = "OffSlot"
+	offSlot.Position = UDim2.fromScale(0.07, 0.62)
+	offSlot.Size = UDim2.fromScale(0.11, 0.22)
+	offSlot.BackgroundColor3 = Color3.fromRGB(8, 10, 14)
+	offSlot.BackgroundTransparency = 0.5
+	offSlot.BorderSizePixel = 0
+	offSlot.Visible = false
+	offSlot.Parent = billboard
+	local offSlotCorner = Instance.new("UICorner")
+	offSlotCorner.CornerRadius = UDim.new(0.18, 0)
+	offSlotCorner.Parent = offSlot
+	squareify(offSlot)
+
+	local iconOff = Instance.new("Frame")
+	iconOff.Name = "IconOff"
+	iconOff.Position = UDim2.fromScale(0.03, 0.03)
+	iconOff.Size = UDim2.fromScale(0.94, 0.94)
+	iconOff.BackgroundTransparency = 1
+	iconOff.Parent = offSlot
+
+	-- RIGHT flank (hugging the rig): armor stacked vertically, helmet -> boots
+	local armorSlots = {}
+	for i = 1, 4 do
+		local c = Instance.new("Frame")
+		c.Name = "Armor" .. i
+		c.Position = UDim2.fromScale(0.845, 0.1 + (i - 1) * 0.225)
+		c.Size = UDim2.fromScale(0.105, 0.155)
+		c.BackgroundTransparency = 1
+		c.Visible = false
+		c.Parent = billboard
+		armorSlots[i] = c
+	end
+	for i = 1, 4 do
+		squareify(armorSlots[i])
+	end
+
+	ActiveESP[rig] = {
+		Highlight = highlight,
+		Billboard = billboard,
+		HeartIcon = heartIcon,
+		HeartsText = heartsText,
+		MainSlot = mainSlot,
+		IconMain = iconMain,
+		OffSlot = offSlot,
+		IconOff = iconOff,
+		LastMain = nil,
+		LastOff = nil,
+		NameLabel = nameLabel,
+		DistLabel = distLabel,
+		ItemLabel = itemLabel,
+		ArmorSlots = armorSlots,
+		ArmorKey = nil,
+	}
+end
+
+local function removeESP(rig)
+	local data = ActiveESP[rig]
+	if data then
+		if data.Highlight then
+			data.Highlight:Destroy()
+		end
+		if data.Billboard then
+			data.Billboard:Destroy()
+		end
+		ActiveESP[rig] = nil
+	end
+	rigInfoCache[rig] = nil
+	if LockedRig == rig then
+		-- keep the lock active; maintenance will hunt a replacement target
+		dbg("locked rig removed from workspace")
+		LockedRig = nil
+	end
+end
+
+-- Rare ground drops (stormbreaker / prismatic items) ----------------------------
+
+local DROP_FOLDER = workspace:FindFirstChild("DroppedItems") or workspace:WaitForChild("DroppedItems", 9)
+local ActiveDrops = {}
+
+local function isRareDropId(id)
+	if id == "stormbreaker" or id == "prismatic_elytra" then
+		return true
+	end
+	local d = type(id) == "string" and ItemDefs.items[id] or nil
+	return d ~= nil and d.material == "prismatic"
+end
+
+local function dropRarity(id)
+	return id == "stormbreaker" and "storm" or "prismatic"
+end
+
+local function createDropESP(drop)
+	if ActiveDrops[drop] or not drop.Parent then
+		return
+	end
+	local id = drop.Name
+	local rarity = dropRarity(id)
+
+	local highlight = Instance.new("Highlight")
+	highlight.Name = "RigESP_DropGlow"
+	highlight.FillColor = rarity == "storm" and Color3.fromRGB(255, 190, 60) or Color3.fromRGB(150, 240, 255)
+	highlight.OutlineColor = rarity == "storm" and Color3.fromRGB(255, 240, 180) or Color3.fromRGB(255, 130, 240)
+	highlight.FillTransparency = rarity == "storm" and 0.15 or 0.3
+	highlight.OutlineTransparency = 0.05
+	highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+	highlight.Enabled = false
+	highlight.Adornee = drop
+	highlight.Parent = drop
+
+	local billboard = Instance.new("BillboardGui")
+	billboard.Name = "RigESP_DropInfo"
+	billboard.Size = UDim2.new(0, 104, 0, 30) -- re-scaled every frame from distance
+	billboard.StudsOffset = Vector3.new(0, 1.5, 0)
+	billboard.AlwaysOnTop = true
+	billboard.MaxDistance = 400
+	billboard.Enabled = false
+	billboard.Adornee = drop
+	billboard.Parent = drop
+
+	local chip = Instance.new("Frame")
+	chip.Name = "Chip"
+	chip.Size = UDim2.new(1, 0, 1, 0)
+	chip.BackgroundColor3 = Color3.fromRGB(8, 10, 14)
+	chip.BackgroundTransparency = 0.32
+	chip.BorderSizePixel = 0
+	chip.Parent = billboard
+
+	local chipCorner = Instance.new("UICorner")
+	chipCorner.CornerRadius = UDim.new(0.22, 0)
+	chipCorner.Parent = chip
+
+	local chipStroke = Instance.new("UIStroke")
+	chipStroke.Color = rarity == "storm" and Color3.fromRGB(255, 214, 110) or Color3.fromRGB(170, 120, 240)
+	chipStroke.Transparency = 0.2
+	chipStroke.Thickness = 1
+	chipStroke.Parent = chip
+
+	local icon = Instance.new("Frame")
+	icon.Name = "Icon"
+	icon.Position = UDim2.fromScale(0.05, 0.1)
+	icon.Size = UDim2.fromScale(0.24, 0.8)
+	icon.BackgroundTransparency = 1
+	icon.Parent = chip
+	buildIcon(icon, id)
+	squareify(icon)
+
+	local label = Instance.new("TextLabel")
+	label.Name = "Label"
+	label.Position = UDim2.fromScale(0.33, 0.08)
+	label.Size = UDim2.fromScale(0.63, 0.84)
+	label.BackgroundTransparency = 1
+	label.Text = itemDisplayName(id) or prettyId(id)
+	label.TextColor3 = rarity == "storm" and Color3.fromRGB(255, 214, 110) or Color3.fromRGB(150, 240, 255)
+	label.Font = Enum.Font.GothamBold
+	label.TextScaled = true
+	label.TextXAlignment = Enum.TextXAlignment.Left
+	label.Parent = chip
+	local labelCon = Instance.new("UITextSizeConstraint")
+	labelCon.MaxTextSize = 11
+	labelCon.Parent = label
+
+	ActiveDrops[drop] = { Rarity = rarity }
+end
+
+local function removeDropESP(drop)
+	ActiveDrops[drop] = nil
+	if drop then
+		local glow = drop:FindFirstChild("RigESP_DropGlow")
+		if glow then
+			glow:Destroy()
+		end
+		local info = drop:FindFirstChild("RigESP_DropInfo")
+		if info then
+			info:Destroy()
+		end
+	end
+end
+
+if DROP_FOLDER then
+	for _, d in ipairs(DROP_FOLDER:GetChildren()) do
+		if isRareDropId(d.Name) then
+			createDropESP(d)
+		end
+	end
+	table.insert(Connections, DROP_FOLDER.ChildAdded:Connect(function(d)
+		if isRareDropId(d.Name) then
+			task.defer(createDropESP, d)
+		end
+	end))
+	table.insert(Connections, DROP_FOLDER.ChildRemoved:Connect(function(d)
+		if ActiveDrops[d] then
+			removeDropESP(d)
+		end
+	end))
+end
+
+-- Unload -----------------------------------------------------------------------
+
+local function unloadAll()
+	State.LockActive = false
+		if releaseStance then releaseStance(true) end
+		State.FarmOn = false
+	LockedRig = nil
+
+	-- restore the game's camera function
+	if CameraController.__RigESP_orig then
+		CameraController.render = CameraController.__RigESP_orig
+		CameraController.__RigESP_orig = nil
+	end
+
+	for _, conn in ipairs(Connections) do
+		conn:Disconnect()
+	end
+	table.clear(Connections)
+
+	for rig in pairs(ActiveESP) do
+		removeESP(rig)
+	end
+	table.clear(ActiveESP)
+	table.clear(rigInfoCache)
+
+	for drop in pairs(ActiveDrops) do
+		removeDropESP(drop)
+	end
+	table.clear(ActiveDrops)
+
+	for tag in pairs(hiddenTags) do
+		pcall(function()
+			tag.Enabled = true
+		end)
+	end
+	table.clear(hiddenTags)
+
+	if fovCircle then
+		pcall(function()
+			fovCircle:Remove()
+		end)
+		fovCircle = nil
+	end
+
+	if screenGui then
+		screenGui:Destroy()
+	end
+
+	hookState.state = nil
+	getgenv().RigESP_Unload = nil
+	getgenv().RigESP = nil
+end
+
+if getgenv then
+	getgenv().RigESP_Unload = unloadAll
+end
+
+-- Seed + track rigs ---------------------------------------------------------------
+
+local function isRig(obj)
+	return obj:IsA("Model") and obj.Name:sub(1, 4) == "Rig_"
+end
+
+for _, obj in ipairs(workspace:GetChildren()) do
+	if isRig(obj) then
+		task.spawn(createESP, obj)
+	end
+end
+
+table.insert(Connections, workspace.ChildAdded:Connect(function(obj)
+	if isRig(obj) then
+		task.spawn(createESP, obj)
+	end
+end))
+
+table.insert(Connections, workspace.ChildRemoved:Connect(function(obj)
+	if isRig(obj) and ActiveESP[obj] then
+		removeESP(obj)
+	end
+end))
+
+-- impale combo: stance + jab helpers ----------------------------------------
+
+-- Per-frame ESP update ---------------------------------------------------------
+
+-- trashCount: number of selected trash ids (auto trash skips empty selections)
+local function trashCount()
+	local n = 0
+	for _ in pairs(State.TrashItems) do
+		n += 1
+	end
+	return n
+end
+
+-- tryEquipTotem: select the hotbar slot holding a totem, then SwapOffhand it into
+-- the offhand (mirrors the game's own F-swap flow; restores held slot afterwards)
+local totemCooldown = 0
+
+local function tryEquipTotem()
+	local s = hookState.state
+	if not s or s.dead then
+		return
+	end
+	if s.offhand == "totem_of_undying" then
+		return
+	end
+	local slot = nil
+	for i = 1, 36 do
+		if (s.hotbar[i] or "") == "totem_of_undying" and (s.counts[i] or 0) > 0 then
+			slot = i
+			break
+		end
+	end
+	if not slot then
+		return
+	end
+	local prevSlot = s.heldSlot
+	totemCooldown = 1.0
+	s.heldSlot = slot -- State remote syncs this to the server next game tick
+	task.delay(0.15, function()
+		pcall(function()
+			Remotes:WaitForChild("SwapOffhand", 2):FireServer()
+		end)
+		task.delay(0.25, function()
+			if hookState.state == s and not s.dead then
+				s.heldSlot = prevSlot
+			end
+		end)
+	end)
+	dbg("auto totem: selecting slot " .. slot .. " then SwapOffhand")
+end
+
+
+
+table.insert(Connections, RunService.RenderStepped:Connect(function()
+	-- lock maintenance: NEVER self-unlock. If the target is gone or confirmed dead,
+	-- keep aiming at it while hunting for a live replacement; only give up if
+	-- absolutely nothing exists anymore.
+	if State.LockOnEnabled and State.LockActive then
+		local rig = LockedRig
+		if not rig or not rig.Parent then
+			local nextTarget = acquireTarget()
+			if nextTarget then
+				dbg("target destroyed -> switched to " .. nextTarget.Name)
+				LockedRig = nextTarget
+			else
+				giveUpTicks += 1
+				if giveUpTicks > 90 then
+					State.LockActive = false
+					LockedRig = nil
+					giveUpTicks = 0
+					dbg("nothing to lock anymore, released")
+					refreshUI()
+				end
+			end
+		else
+			giveUpTicks = 0
+			if isDead(rig) then
+				deadTicks += 1
+				if deadTicks > 8 then -- ~0.13s: ignore snapshot dead-flag flickers
+					local nextTarget = acquireTarget()
+					if nextTarget and nextTarget ~= rig then
+						dbg("target dead -> switched to " .. nextTarget.Name)
+						LockedRig = nextTarget
+						deadTicks = 0
+					end
+				end
+			else
+				deadTicks = 0
+			end
+		end
+	end
+
+		-- impale combo: auto impale stance while diving + lunge-jab at contact range
+		if State.ComboOn and hookState.state and not hookState.state.dead then
+			local s = hookState.state
+			local diving = State.LockActive and LockedRig and LockedRig.Parent and s.gliding
+			if diving then
+				local heldDef = ItemDefs.items[s.hotbar[s.heldSlot] or ""]
+				local isSpear = heldDef and (heldDef.use == "spear" or heldDef.use == "stormbreaker")
+				if not isSpear then
+					releaseStance(true)
+				else
+					local anchor = LockedRig:FindFirstChild("Torso") or rigAnchor(LockedRig)
+					local eye = eyePosition()
+					local distBlocks = anchor and eye and ((anchor.Position - eye).Magnitude / BLOCK) or math.huge
+					if not isDead(LockedRig) and distBlocks <= 4.3 and (os.clock() - lastAutoJab) > 1.2 then
+						lastAutoJab = os.clock()
+						releaseStance(true)
+						local atkUid = rigInfo(LockedRig).uid or 0
+						task.delay(0.06, function()
+							pcall(function()
+								Remotes.Attack:FireServer(atkUid)
+							end)
+						end)
+						dbg("combo: lunge-jab uid=" .. tostring(atkUid))
+					elseif State.ComboStance then
+						holdStance()
+					else
+						releaseStance(true)
+					end
+				end
+			else
+				releaseStance(true)
+			end
+		end
+
+	-- damage farm: swoop state machine — lock, dive at the lead-predicted body at
+	-- governor speed, auto-jab at reach, release on kill, climb, repeat.
+	if State.FarmOn and hookState.state and not hookState.state.dead then
+		local s = hookState.state
+		local vg = getgenv().VelGov
+		if vg then
+			vg.on = true
+			vg.mode = "boost"
+			vg.target = State.FarmSpeed
+		end
+		local eye2 = eyePosition()
+		local locked = State.LockActive and LockedRig and LockedRig.Parent
+		if locked then
+			local anchor = LockedRig:FindFirstChild("Torso") or rigAnchor(LockedRig)
+			local distB = anchor and eye2 and ((anchor.Position - eye2).Magnitude / BLOCK) or math.huge
+			local altOk = true
+			if anchor and s.pos then
+				altOk = s.pos.Y >= anchor.Position.Y / BLOCK + (State.FarmDiveAlt or 10)
+			end
+			if isDead(LockedRig) then
+				-- kill confirmed: release, climb, reacquire after the pause
+				State.LockActive = false
+				LockedRig = nil
+				farmClimbUntil = os.clock() + (State.FarmClimb or 2)
+				farmKillTime = os.clock()
+			elseif not altOk and distB > 12 and s.gliding then
+				-- not high enough to dive: drop the lock and climb instead
+				State.LockActive = false
+				LockedRig = nil
+				farmClimbUntil = os.clock() + 0.6
+			end
+		end
+		locked = State.LockActive and LockedRig and LockedRig.Parent
+		if not locked then
+			-- between runs: climb while gliding, reacquire when the pause is over
+			if s.gliding then
+				s.pitch = s.pitch + (-0.85 - s.pitch) * 0.12
+			end
+			if os.clock() >= (farmClimbUntil or 0) then
+				local t = acquireTarget()
+				if t and not isDead(t) then
+					LockedRig = t
+					State.LockActive = true
+				end
+			end
+		end
+	end
+
+	local mousePos = UserInputService:GetMouseLocation()
+
+	-- inventory automation (throttled)
+	totemCooldown = math.max(0, totemCooldown - 0.25)
+	if hookState.state and not hookState.state.dead then
+		if State.AutoTrashOn and trashCooldown <= 0 and trashCount() > 0 then
+			trashCooldown = 0.7
+			local s = hookState.state
+			for i = 1, 36 do
+				local id = s.hotbar[i]
+				if id and State.TrashItems[id] and (s.counts[i] or 0) > 0 then
+					-- mirror the game's dropHeld exactly: select the slot, let the
+					-- State remote sync it to the server, then drop whole stack
+					local prevSlot = s.heldSlot
+					s.heldSlot = i
+					task.delay(0.12, function()
+						pcall(function()
+							Remotes.DropItem:FireServer(i, true)
+						end)
+						task.delay(0.3, function()
+							if hookState.state == s and not s.dead then
+								s.heldSlot = prevSlot
+							end
+						end)
+					end)
+					dbg("auto trash: dropping slot " .. i .. " (" .. id .. ")")
+					break
+				end
+			end
+		end
+		if State.AutoTotem and totemCooldown <= 0 then
+			tryEquipTotem()
+		end
+	end
+
+	if fovCircle then
+		fovCircle.Visible = State.ShowFov and State.LockOnEnabled and not State.LockActive
+		fovCircle.Position = mousePos
+		fovCircle.Radius = State.FovRadius
+		fovCircle.Color = Color3.fromRGB(255, 255, 255)
+	end
+
+	local eye = eyePosition()
+	local camRef = workspace.CurrentCamera
+	local halfVPY = camRef and camRef.ViewportSize.Y * 0.5
+	local tanHalfFov = camRef and math.tan(math.rad(camRef.FieldOfView) * 0.5) or nil
+	local glowQueue = {}
+
+	for rig, data in pairs(ActiveESP) do
+		if not rig or not rig.Parent then
+			removeESP(rig)
+			continue
+		end
+
+		local kind, name, hearts, bounty = displayInfo(rig)
+		local info = rigInfo(rig)
+		local isLocked = (LockedRig == rig and State.LockActive)
+		local isBotLike = kind == "BOT" or kind == "DUMMY"
+		local shouldShow = isLocked or (not info.isLocal and (not isBotLike or State.ShowBots))
+
+		if not shouldShow then
+			data.Highlight.Enabled = false
+			data.Billboard.Enabled = false
+			continue
+		end
+
+		-- optionally hide the game's own nametag on rigs we label (avoids duplicate name+hearts)
+		local nametag = State.HideGameTags and rig:FindFirstChild("Head") and rig.Head:FindFirstChild("Nametag") or nil
+		if nametag and nametag.Enabled then
+			nametag.Enabled = false
+			hiddenTags[nametag] = true
+		end
+
+		local anchor = rigAnchor(rig)
+		if not anchor then
+			continue
+		end
+
+		local dist = eye and math.floor((anchor.Position - eye).Magnitude) or nil
+
+		if State.ShowText then
+			if dist and dist > State.MaxTextDistance then
+				data.Billboard.Enabled = false
+			else
+				data.Billboard.Enabled = true
+				data.Billboard.Adornee = anchor
+
+				-- world-proportional scaling (nameplate feel): clamped near + far
+				if halfVPY and tanHalfFov and dist then
+					-- wrap layout is designed 260x120 px ~= 3.6 studs tall at reference range
+					local k = math.clamp(3.6 * halfVPY / (dist * tanHalfFov * 120), 0.3, 1.7)
+					data.Billboard.Size = UDim2.fromOffset(math.floor(260 * k + 0.5), math.floor(120 * k + 0.5))
+				end
+
+				-- hearts (left flank, highest element)
+				if type(hearts) == "number" and hearts > 0 then
+					data.HeartIcon.Visible = true
+					data.HeartsText.Text = tostring(hearts)
+				else
+					data.HeartIcon.Visible = false
+					data.HeartsText.Text = ""
+				end
+
+				-- name (locked = gold; bounty = gold star prefix)
+				local nameHex = isLocked and "#FFDC41" or "#F4F6FA"
+				local nameLine = bounty and '<font color="#FFC850">✦</font> ' or ""
+				data.NameLabel.Text = nameLine .. string.format('<font color="%s">%s</font>', nameHex, escapeRich(name))
+
+				-- distance (green)
+				data.DistLabel.Text = (isLocked and "» " or "") .. (dist and (tostring(dist) .. "m") or "?m")
+
+				-- held item name + left-column icons (rebuilt only on change)
+				local mainId, offId = scanRigItems(rig)
+				data.ItemLabel.Text = mainId and escapeRich(itemDisplayName(mainId) or prettyId(mainId)) or ""
+				if data.LastMain ~= mainId then
+					data.LastMain = mainId
+					buildIcon(data.IconMain, mainId)
+				end
+				if data.LastOff ~= offId then
+					data.LastOff = offId
+					buildIcon(data.IconOff, offId)
+				end
+				data.MainSlot.Visible = data.IconMain.Visible
+				data.OffSlot.Visible = data.IconOff.Visible
+
+				-- armor icons, vertical right column (rebuilt only when the loadout changes)
+				local slots, akey
+				if State.ShowArmor then
+					slots, akey = armorSlotsOf(info.uid, info.src)
+				end
+				if slots then
+					if data.ArmorKey ~= akey then
+						data.ArmorKey = akey
+						for i = 1, 4 do
+							buildIcon(data.ArmorSlots[i], slots[i] and slots[i].id or nil)
+						end
+					end
+				else
+					data.ArmorKey = nil
+					for i = 1, 4 do
+						data.ArmorSlots[i].Visible = false
+					end
+				end
+			end
+		else
+			data.Billboard.Enabled = false
+		end
+
+		-- visibility priority: locked > bounty > players > bots; Roblox renders max ~31
+		-- Highlights at once, so the cap keeps the most important ones glowing
+		local tier = isLocked and 0 or (bounty and 1 or (kind == "PLAYER" and 2 or 3))
+		table.insert(glowQueue, { data = data, dist = dist or math.huge, tier = tier, kind = kind, isLocked = isLocked, bounty = bounty })
+	end
+
+	table.sort(glowQueue, function(a, b)
+		if a.tier ~= b.tier then
+			return a.tier < b.tier
+		end
+		return a.dist < b.dist
+	end)
+	for i, g in ipairs(glowQueue) do
+		local data = g.data
+		data.Highlight.Enabled = i <= 30
+		if i <= 30 then
+			local baseColor = g.kind == "PLAYER" and PLAYER_COLOR or (g.kind == "DUMMY" and DUMMY_COLOR or BOT_COLOR)
+			data.Highlight.FillColor = g.isLocked and LOCK_COLOR or baseColor
+			-- light fill so the rig itself always shows through; locked target pops
+			data.Highlight.FillTransparency = g.isLocked and 0.35 or 0.72
+			data.Highlight.OutlineColor = g.bounty and BOUNTY_COLOR or Color3.fromRGB(255, 255, 255)
+			data.Highlight.OutlineTransparency = g.bounty and 0 or 0.05
+		end
+	end
+
+	-- rare drop ESP: pool-parked items (CFrame far below the map) are skipped
+	for drop, data in pairs(ActiveDrops) do
+		if not drop.Parent then
+			removeDropESP(drop)
+			continue
+		end
+		local pivot = drop:GetPivot()
+		local glow = drop:FindFirstChild("RigESP_DropGlow")
+		local info = drop:FindFirstChild("RigESP_DropInfo")
+		if not camRef or pivot.Position.Y < -500 then
+			if glow then
+				glow.Enabled = false
+			end
+			if info then
+				info.Enabled = false
+			end
+			continue
+		end
+		local d = (pivot.Position - eye).Magnitude
+		local show = d <= 320
+		if glow then
+			glow.Enabled = show
+		end
+		if info then
+			info.Enabled = show
+			if show and halfVPY and tanHalfFov then
+				local k = math.clamp(0.95 * halfVPY / (d * tanHalfFov * 30), 0.4, 1.4)
+				info.Size = UDim2.fromOffset(math.floor(104 * k + 0.5), math.floor(30 * k + 0.5))
+			end
+		end
+	end
+end))
+
+refreshUI()
+
+-- small API for hotkey/testing use
+if getgenv then
+	getgenv().RigESP = {
+		State = State,
+		ForceLock = function(rig)
+			LockedRig = rig
+			State.LockActive = rig ~= nil
+			State.LockOnEnabled = true
+			refreshUI()
+		end,
+		CurrentTarget = function()
+			return LockedRig
+		end,
+		Unlock = function()
+			LockedRig = nil
+			State.LockActive = false
+			refreshUI()
+		end,
+		Acquire = acquireTarget,
+		HookState = hookState,
+		EyePosition = eyePosition,
+		SetDebug = function(v)
+			State.Debug = v == true
+		end,
+	}
+end
+
+
+local G = {
+	on = true, -- armed on load; the Fast Fly toggle in the Misc tab controls it
+	mode = "boost",
+	target = 1.6,
+	blend = 0.25,
+	rocketKeep = 20,
+	spoofOn = false,
+	spoofSpeed = 2.0,
+	stats = { maxSpeed = 0, spoofed = 0, ticks = 0 },
+}
+getgenv().VelGov = G
+
+local function findState()
+	local best, bestAge = nil, -1
+	for _, v in getgc(true) do
+		if type(v) == "table" and rawget(v, "hotbar") and rawget(v, "heldSlot") ~= nil
+			and rawget(v, "gliding") ~= nil and rawget(v, "pos") then
+			local a = rawget(v, "age") or -1
+			if a > bestAge then best, bestAge = v, a end
+		end
+	end
+	return best
+end
+
+local state = findState()
+local lastAge, lastAgeAt = state and state.age or -1, os.clock()
+
+local Remotes = ReplicatedStorage:FindFirstChild("Remotes")
+local stateRemote = Remotes and Remotes:FindFirstChild("State")
+local oldFire = nil
+
+-- spoof hook: scale reported vel only
+local function hookFire()
+	if oldFire or not stateRemote then return end
+	oldFire = stateRemote.FireServer
+	local ok, err = pcall(function()
+		oldFire = hookfunction(stateRemote.FireServer, function(self, tbl)
+			if G.on and G.mode == "spoof" and G.spoofOn and type(tbl) == "table" and tbl.vel then
+				local v = tbl.vel
+				if v.Magnitude > 0.01 then
+					tbl.vel = v.Unit * G.spoofSpeed
+					G.stats.spoofed += 1
+				end
+			end
+			return oldFire(self, tbl)
+		end)
+	end)
+	if not ok or not oldFire then
+		ok, err = pcall(function()
+			oldFire = oth.hook(stateRemote.FireServer, function(self, tbl)
+				if G.on and G.mode == "spoof" and G.spoofOn and type(tbl) == "table" and tbl.vel then
+					local v = tbl.vel
+					if v.Magnitude > 0.01 then
+						tbl.vel = v.Unit * G.spoofSpeed
+						G.stats.spoofed += 1
+					end
+				end
+				return oldFire(self, tbl)
+			end)
+		end)
+	end
+	if not ok or not oldFire then oldFire = nil end
+
+end
+
+local prevReq = false
+local lastPressAt = 0
+G.cancelCount = 0
+local jumpConn = UserInputService.JumpRequest:Connect(function()
+	local now = os.clock()
+	local isEdge = not prevReq
+	prevReq = true
+	if state and state.gliding then
+		if state.glideTicks >= 15 then
+			state.gliding = false
+			G.on = false
+			G.cancelTicks = 12
+			G.cancelCount += 1
+		end
+		return -- takeoff taps (glideTicks < 15) are part of the jump-jump
+	end
+	if isEdge then
+		if now - lastPressAt < 0.4 then
+			G.on = true -- double-tap: arm the governor
+		end
+		lastPressAt = now
+	end
+end)
+local conn = RunService.Heartbeat:Connect(function()
+	prevReq = false	if G.cancelTicks and G.cancelTicks > 0 then
+		G.cancelTicks -= 1
+		if state then state.gliding = false end
+	end
+	if not G.on then return end
+	if not state or (state.age == lastAge and os.clock() - lastAgeAt > 2) then
+		state = findState()
+		lastAgeAt = os.clock()
+		return
+	end
+	lastAge, lastAgeAt = state.age, os.clock()
+
+	if not state.gliding or state.dead then return end
+
+
+	local speed = state.vel.Magnitude
+	if speed > G.stats.maxSpeed then G.stats.maxSpeed = speed end
+	G.stats.ticks += 1
+
+	if govStats and (G.stats.ticks % 10) == 0 then
+		govStats:SetText("Speed: " .. string.format("%.2f", speed) .. " b/t")
+	end
+
+	if G.mode == "boost" then
+		if state.rocketTicks and state.rocketTicks < G.rocketKeep then
+			state.rocketTicks = G.rocketKeep
+		end
+		if speed < G.target then
+			local look = BlockWorld.lookVector(state.yaw, state.pitch) * G.target
+			state.vel = state.vel:Lerp(look, G.blend)
+		end
+	end
+end)
+
+hookFire()
+
+getgenv().VelGovSetMode = function(m)
+	G.mode = tostring(m or "boost")
+	if G.mode == "spoof" then hookFire() end
+end
+
+getgenv().VelGovSpoof = function(on)
+	G.spoofOn = on == true
+	G.mode = G.spoofOn and "spoof" or "boost"
+end
+
+getgenv().VelGovStop = function()
+	if jumpConn then jumpConn:Disconnect() end	G.on = false
+	if conn then conn:Disconnect() end
+		if spaceConn then spaceConn:Disconnect() end
+	if oldFire and stateRemote then
+		pcall(function()
+			stateRemote.FireServer = oldFire
+		end)
+	end
+end
+
+print("[VelGov] armed - mode=boost target=" .. tostring(G.target) .. " | Fast Fly toggle in the Misc tab controls it")
+
+
+local Players = game:GetService("Players")
+local TeleportService = game:GetService("TeleportService")
+
+local LP = Players.LocalPlayer
+local PLACE_ID = game.PlaceId
+
+local function secondsTagged()
+	local untilT = LP:GetAttribute("CombatTagUntil")
+	if not untilT then
+		return 0
+	end
+	local left = untilT - workspace:GetServerTimeNow()
+	if left <= 0 then
+		return 0
+	end
+	return math.ceil(left)
+end
+
+getgenv().CombatTagged = secondsTagged
+
+getgenv().SafeRejoin = function(sameServer)
+	local left = secondsTagged()
+	if left > 0 then
+		warn("[SafeRejoin] REFUSED - combat log, " .. left .. "s left (leaving wipes loot)")
+		return { ok = false, secondsLeft = left }
+	end
+	task.spawn(function()
+		if sameServer == true and game.JobId ~= "" then
+			TeleportService:TeleportToPlaceInstance(PLACE_ID, game.JobId, LP)
+		else
+			TeleportService:Teleport(PLACE_ID, LP)
+		end
+	end)
+	return { ok = true }
+end
+
+getgenv().SafeRejoinStop = function()
+	getgenv().SafeRejoin = nil
+end
+
+print("[SafeRejoin] armed - every rejoin checks the 15s combat-log timer first")
+
+
+-- teardown + boot -------------------------------------------------------------
+EZ:OnDestroy(function()
+	pcall(function() if getgenv().VelGovStop then getgenv().VelGovStop() end end)
+	pcall(function() if getgenv().SpearCalibStop then getgenv().SpearCalibStop() end end)
+	pcall(function() if getgenv().SpaceDbgStop then getgenv().SpaceDbgStop() end end)
+	pcall(function() if getgenv().SafeRejoinStop then getgenv().SafeRejoinStop() end end)
+	pcall(function() if getgenv().RigESP_Unload then getgenv().RigESP_Unload() end end)
+end)
+
+pcall(function() SaveManager:LoadAutoloadConfig() end)
+EZ:Notify({ Title = "1HPK", Content = "Rig suite loaded - RightShift to toggle", Type = "success", Duration = 4 })

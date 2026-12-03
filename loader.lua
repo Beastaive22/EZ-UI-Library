@@ -149,6 +149,16 @@ local GAMES = {
 		universes = { 10766845655 },              -- Music Tiles
 		places = { 101999883467300 },
 	},
+	{
+		slug = "clean-the-stars", name = "Clean THE stars", note = "North Star speedrun + stats",
+		universes = { 10771047820 },              -- Stolen Stars?
+		places = { 86453353207495 },             -- [Chapter 1] Clean THE stars
+	},
+	{
+		slug = "1-heart-per-kill", name = "+1 Heart Per Kill", note = "Rig ESP + pipeline lock",
+		universes = { 10769069172 },              -- 1HPK
+		places = { 82331798712738 },             -- main
+	},
 }
 
 local BY_PLACE, BY_GAME = {}, {}
