@@ -37,7 +37,8 @@ end
 local Shared = ReplicatedStorage:WaitForChild("Shared")
 local ItemDefs = require(Shared:WaitForChild("ItemDefs"))
 -- CRITICAL: state positions are in BLOCK units (Minecraft-style), world studs = pos * BLOCK
-local BLOCK = require(Shared:WaitForChild("Config")).BLOCK
+local Config = require(Shared:WaitForChild("Config"))
+local BLOCK = Config.BLOCK
 
 local PS = LocalPlayer:WaitForChild("PlayerScripts")
 local CameraController = require(PS:WaitForChild("CameraController"))
@@ -107,7 +108,6 @@ local activeSlider = nil
 local deadTicks = 0
 local giveUpTicks = 0
 local hiddenTags = {} -- nametags we disabled via Hide Game Tags (restored on unload)
-local trashCooldown = 0
 
 -- Live game state, captured from the CameraController.render hook every frame
 local hookState = {
@@ -697,7 +697,7 @@ local farmAltHandle = farmSec:AddSlider("FarmDiveAlt", { Text = "Dive Altitude",
 local farmClimbHandle = farmSec:AddSlider("FarmClimb", { Text = "Climb Time", Min = 0.5, Max = 6, Increment = 0.1, Default = State.FarmClimb, Suffix = "s", Callback = function(v) State.FarmClimb = v end })
 
 local invSec = farmTab:AddSection("Inventory")
-local trashHandle = invSec:AddToggle("AutoTrash", { Text = "Auto Trash", Default = State.AutoTrashOn, Callback = function(v) State.AutoTrashOn = v end })
+local trashHandle = invSec:AddToggle("AutoTrash", { Text = "Auto Trash", Default = State.AutoTrashOn, Tooltip = "Throws out every stack of the selected items as it appears (drops are refused in the lobby)", Callback = function(v) State.AutoTrashOn = v end })
 local trashListHandle = invSec:AddDropdown("TrashItems", { Text = "Trash Items", Multi = true, Searchable = true, Values = {}, Default = {}, Callback = function(m)
 	State.TrashItems = {}
 	for id, on in pairs(m) do
@@ -1229,6 +1229,38 @@ local function trashCount()
 	return n
 end
 
+-- tryAutoTrash v2: drops every stack of a selected item using the inventory
+-- UI's own op (InventoryEdit "drop" slot, count) - no heldSlot dance, no
+-- SwapOffhand-style selection. One stack per cycle (0.4s) to stay gentle; the
+-- server refuses drops in the lobby so we skip there instead of spamming it.
+local nextTrashAt = 0
+
+local function tryAutoTrash()
+	local s = hookState.state
+	if not s or s.dead then
+		return
+	end
+	if Config.LOBBY and Config.LOBBY.inLobby and Config.LOBBY.inLobby(s.pos) then
+		return
+	end
+	for i = 1, 36 do
+		local id = s.hotbar[i]
+		if id and State.TrashItems[id] then
+			local c = s.counts[i] or 0
+			if c < 0 then
+				continue -- infinite stacks can't be dropped (server refuses)
+			end
+			nextTrashAt = os.clock() + 0.4
+			local n = math.max(c, 1) -- counts==0 = single unstacked item
+			pcall(function()
+				Remotes.InventoryEdit:FireServer("drop", i, n)
+			end)
+			dbg("auto trash: InventoryEdit drop slot " .. i .. " (" .. id .. ") x" .. tostring(n))
+			return -- one stack per cycle; the next one goes on the next tick
+		end
+	end
+end
+
 -- tryEquipTotem v2.1: keep a totem in the offhand at all times. Offhand empty
 -- (totem popped / never equipped) -> move a totem in. Offhand occupied by
 -- anything else (sword, shield, ...) -> the same move op SWAPS it out: the
@@ -1389,30 +1421,8 @@ table.insert(Connections, RunService.RenderStepped:Connect(function()
 
 	-- inventory automation (throttled)
 	if hookState.state and not hookState.state.dead then
-		if State.AutoTrashOn and trashCooldown <= 0 and trashCount() > 0 then
-			trashCooldown = 0.7
-			local s = hookState.state
-			for i = 1, 36 do
-				local id = s.hotbar[i]
-				if id and State.TrashItems[id] and (s.counts[i] or 0) > 0 then
-					-- mirror the game's dropHeld exactly: select the slot, let the
-					-- State remote sync it to the server, then drop whole stack
-					local prevSlot = s.heldSlot
-					s.heldSlot = i
-					task.delay(0.12, function()
-						pcall(function()
-							Remotes.DropItem:FireServer(i, true)
-						end)
-						task.delay(0.3, function()
-							if hookState.state == s and not s.dead then
-								s.heldSlot = prevSlot
-							end
-						end)
-					end)
-					dbg("auto trash: dropping slot " .. i .. " (" .. id .. ")")
-					break
-				end
-			end
+		if State.AutoTrashOn and trashCount() > 0 and os.clock() >= nextTrashAt then
+			tryAutoTrash()
 		end
 		if State.AutoTotem and os.clock() >= nextTotemAt then
 			tryEquipTotem()
