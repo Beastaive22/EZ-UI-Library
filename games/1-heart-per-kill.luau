@@ -71,6 +71,7 @@ local State = {
 	FarmSpeed = 1.8, -- governor target while farming (Dive Speed slider)
 	FarmClimb = 2.0, -- seconds of climb between kills when no target is available
 	FarmDiveAlt = 10, -- blocks above the target required before diving
+	ComboStormbreaker = false, -- OFF = aim-only with the Stormbreaker (keeps manual charge tech)
 	AutoTrashOn = false, -- auto-drop selected trash items from the inventory
 	AutoTotem = false, -- auto-equip totem_of_undying into the offhand
 	DropInterval = 0.4, -- seconds between auto-trash stack drops (0.05 = near-instant)
@@ -763,6 +764,7 @@ local comboHandle = comboSec:AddToggle("ComboOn", { Text = "Impale Combo", Defau
 	releaseStance(true)
 end })
 comboSec:AddToggle("ComboStance", { Text = "Auto Impale Stance", Default = State.ComboStance, Callback = function(v) State.ComboStance = v end })
+comboSec:AddToggle("ComboStormbreaker", { Text = "Include Stormbreaker", Default = State.ComboStormbreaker, Tooltip = "OFF = aim-only with the Stormbreaker: body lock + lead + flare still steer the dive, but no auto stance/jab, so your manual charge tech stays intact", Callback = function(v) State.ComboStormbreaker = v end })
 comboSec:AddToggle("ComboAutoJab", { Text = "Auto Lunge-Jab", Default = State.ComboAutoJab, Callback = function(v) State.ComboAutoJab = v end })
 comboSec:AddToggle("ComboFlare", { Text = "Structure Flare", Default = State.ComboFlare, Callback = function(v) State.ComboFlare = v end })
 comboSec:AddSlider("ComboLead", { Text = "Intercept Lead", Min = 0, Max = 1.5, Increment = 0.05, Default = State.ComboLead, Callback = function(v) State.ComboLead = v end })
@@ -1343,8 +1345,13 @@ table.insert(Connections, RunService.RenderStepped:Connect(function()
 			local diving = State.LockActive and LockedRig and LockedRig.Parent and s.gliding
 			if diving then
 				local heldDef = ItemDefs.items[s.hotbar[s.heldSlot] or ""]
-				local isSpear = heldDef and (heldDef.use == "spear" or heldDef.use == "stormbreaker")
-				if not isSpear then
+				local heldUse = heldDef and heldDef.use
+				local isSpear = heldUse == "spear"
+				local isStorm = heldUse == "stormbreaker"
+				-- Stormbreaker: aim-only unless opted in - no auto stance/jab, so the
+				-- item's own charge mechanic and the user's manual timing stay intact
+				local autoCombo = isSpear or (isStorm and State.ComboStormbreaker)
+				if not autoCombo then
 					releaseStance(true)
 				else
 					local anchor = LockedRig:FindFirstChild("Torso") or rigAnchor(LockedRig)
