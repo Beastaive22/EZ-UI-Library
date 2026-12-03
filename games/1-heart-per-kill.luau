@@ -704,7 +704,7 @@ local trashListHandle = invSec:AddDropdown("TrashItems", { Text = "Trash Items",
 		if on then State.TrashItems[id] = true end
 	end
 end })
-local totemHandle = invSec:AddToggle("AutoTotem", { Text = "Auto Totem", Default = State.AutoTotem, Tooltip = "Refills the offhand with an inventory totem whenever it pops or is empty (never displaces a shield)", Callback = function(v) State.AutoTotem = v end })
+local totemHandle = invSec:AddToggle("AutoTotem", { Text = "Auto Totem", Default = State.AutoTotem, Tooltip = "Keeps a totem in the offhand: refills when it pops/empties, and swaps out anything else you put there (the displaced item returns to inventory)", Callback = function(v) State.AutoTotem = v end })
 
 local govSec = miscTab:AddSection("Fast Fly (Governor)")
 local govInfo = govSec:AddLabel("Boost: double-Space arms it, Space cancels the glide and pauses it")
@@ -1229,11 +1229,11 @@ local function trashCount()
 	return n
 end
 
--- tryEquipTotem v2: when the offhand is EMPTY (totem popped or never equipped),
--- move a totem from ANY inventory slot (hotbar 1-9 or backpack 10-36) into the
--- offhand via the inventory UI's own op: InventoryEdit "move" into slot 40.
--- No heldSlot hijack, no SwapOffhand, and it never displaces a shield or any
--- other item you deliberately keep in the offhand.
+-- tryEquipTotem v2.1: keep a totem in the offhand at all times. Offhand empty
+-- (totem popped / never equipped) -> move a totem in. Offhand occupied by
+-- anything else (sword, shield, ...) -> the same move op SWAPS it out: the
+-- totem goes to slot 40 and the displaced item lands in the totem's old slot.
+-- The swap branch requires the totem's WHOLE stack, which is what we send.
 local nextTotemAt = 0
 
 local function tryEquipTotem()
@@ -1241,8 +1241,8 @@ local function tryEquipTotem()
 	if not s or s.dead then
 		return
 	end
-	if (s.offhand or "") ~= "" then
-		return -- offhand occupied; only refill a missing/used slot
+	if (s.offhand or "") == "totem_of_undying" then
+		return -- already equipped
 	end
 	local slot, count
 	for i = 1, 36 do
