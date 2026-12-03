@@ -704,7 +704,7 @@ local trashListHandle = invSec:AddDropdown("TrashItems", { Text = "Trash Items",
 		if on then State.TrashItems[id] = true end
 	end
 end })
-local totemHandle = invSec:AddToggle("AutoTotem", { Text = "Auto Totem", Default = State.AutoTotem, Callback = function(v) State.AutoTotem = v end })
+local totemHandle = invSec:AddToggle("AutoTotem", { Text = "Auto Totem", Default = State.AutoTotem, Tooltip = "Refills the offhand with an inventory totem whenever it pops or is empty (never displaces a shield)", Callback = function(v) State.AutoTotem = v end })
 
 local govSec = miscTab:AddSection("Fast Fly (Governor)")
 local govInfo = govSec:AddLabel("Boost: double-Space arms it, Space cancels the glide and pauses it")
@@ -1229,42 +1229,37 @@ local function trashCount()
 	return n
 end
 
--- tryEquipTotem: select the hotbar slot holding a totem, then SwapOffhand it into
--- the offhand (mirrors the game's own F-swap flow; restores held slot afterwards)
-local totemCooldown = 0
+-- tryEquipTotem v2: when the offhand is EMPTY (totem popped or never equipped),
+-- move a totem from ANY inventory slot (hotbar 1-9 or backpack 10-36) into the
+-- offhand via the inventory UI's own op: InventoryEdit "move" into slot 40.
+-- No heldSlot hijack, no SwapOffhand, and it never displaces a shield or any
+-- other item you deliberately keep in the offhand.
+local nextTotemAt = 0
 
 local function tryEquipTotem()
 	local s = hookState.state
 	if not s or s.dead then
 		return
 	end
-	if s.offhand == "totem_of_undying" then
-		return
+	if (s.offhand or "") ~= "" then
+		return -- offhand occupied; only refill a missing/used slot
 	end
-	local slot = nil
+	local slot, count
 	for i = 1, 36 do
-		if (s.hotbar[i] or "") == "totem_of_undying" and (s.counts[i] or 0) > 0 then
-			slot = i
+		if (s.hotbar[i] or "") == "totem_of_undying" then
+			-- counts[i]==0 means an unstacked single item -> still one totem
+			slot, count = i, math.max(s.counts[i] or 0, 1)
 			break
 		end
 	end
 	if not slot then
 		return
 	end
-	local prevSlot = s.heldSlot
-	totemCooldown = 1.0
-	s.heldSlot = slot -- State remote syncs this to the server next game tick
-	task.delay(0.15, function()
-		pcall(function()
-			Remotes:WaitForChild("SwapOffhand", 2):FireServer()
-		end)
-		task.delay(0.25, function()
-			if hookState.state == s and not s.dead then
-				s.heldSlot = prevSlot
-			end
-		end)
+	nextTotemAt = os.clock() + 1.0 -- retry throttle while the server processes
+	pcall(function()
+		Remotes.InventoryEdit:FireServer("move", slot, 40, count)
 	end)
-	dbg("auto totem: selecting slot " .. slot .. " then SwapOffhand")
+	dbg("auto totem: InventoryEdit move slot " .. slot .. " -> offhand x" .. tostring(count))
 end
 
 
@@ -1393,7 +1388,6 @@ table.insert(Connections, RunService.RenderStepped:Connect(function()
 	local mousePos = UserInputService:GetMouseLocation()
 
 	-- inventory automation (throttled)
-	totemCooldown = math.max(0, totemCooldown - 0.25)
 	if hookState.state and not hookState.state.dead then
 		if State.AutoTrashOn and trashCooldown <= 0 and trashCount() > 0 then
 			trashCooldown = 0.7
@@ -1420,7 +1414,7 @@ table.insert(Connections, RunService.RenderStepped:Connect(function()
 				end
 			end
 		end
-		if State.AutoTotem and totemCooldown <= 0 then
+		if State.AutoTotem and os.clock() >= nextTotemAt then
 			tryEquipTotem()
 		end
 	end
