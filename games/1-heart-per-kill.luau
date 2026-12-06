@@ -1898,6 +1898,7 @@ getgenv().Patrol = {
 			radius = State.PatrolRadius,
 			strikeSpeed = State.StrikeSpeed,
 			clear = AF.clear,
+			jabWhy = AF.jabWhy, wanted = AF.jabWanted, rem = AF.targetDist,
 			danger = AF.lastDanger, holding = AF.holdUntil > os.clock(),
 		}
 	end,
@@ -2450,11 +2451,21 @@ function AF:jabReady(s, snap)
 	local look = BlockWorld.lookVector(s.yaw, s.pitch)
 	local box = BlockWorld.entityBox(snap.pos, Config.SPEAR.HITBOX_MARGIN + Config.AIM_FORGIVENESS, 1.8)
 	local t = BlockWorld.rayBox(eye.X, eye.Y, eye.Z, look.X, look.Y, look.Z, box, Config.SPEAR.MAX_REACH)
-	if not t or t < self.jabMin or t > self.jabMax then
+	if not t then
+		self.jabWhy = "ray misses the box"
+		return false
+	end
+	if t < self.jabMin or t > self.jabMax then
+		self.jabWhy = string.format("range: ray %.2f (fire inside %.1f-%.1f)", t, self.jabMin, self.jabMax)
 		return false
 	end
 	local hit = BlockWorld.raycast(BlockGrid.shared().world, eye, look, t)
-	return hit == nil or hit >= t - 0.01
+	if hit and hit < t - 0.01 then
+		self.jabWhy = string.format("occluded at %.2f", hit)
+		return false
+	end
+	self.jabWhy = "ok"
+	return true
 end
 
 function AF:log(rig, result, why, damage)
@@ -2587,7 +2598,9 @@ function AF:frame(s, now)
 			if self.phase == "STRIKE" then
 				local tv = (snap.prevPos and tp - snap.prevPos) or Vector3.zero
 				local horiz = math.sqrt((tp.X - pos.X) ^ 2 + (tp.Z - pos.Z) ^ 2)
-				local pred = tp + tv * (horiz / math.max(speed, 0.8) + 1) -- where the target will be at the pass
+				-- a SMALL lead only: the game hit-tests where the target is now (box half-width 0.625), so a
+				-- full flight-time lead aims the ray about a block ahead of it and the jab never fires
+				local pred = tp + tv * math.clamp(horiz / math.max(speed, 0.8) + 1, 1, 3)
 				local eye = pos + Vector3.new(0, s.eyeHeight or 1.62, 0)
 				local toAim = Vector3.new(pred.X, pred.Y + 0.9, pred.Z) - eye
 				local remaining = toAim.Magnitude
