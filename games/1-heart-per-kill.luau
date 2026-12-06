@@ -974,16 +974,23 @@ local farmTab = Window:AddTab("Farm", "wheat")
 local miscTab = Window:AddTab("Misc", "settings")
 
 local serverSec = mainTab:AddSection("Server")
-serverSec:AddButton({ Text = "Server Hop", Tooltip = "Leaves for a different server. Refused while you are in the combat log - leaving then wipes your loot", Callback = function()
+local function leaveRefused(title, r)
+	EZ:Notify({
+		Title = title,
+		Content = r.secondsLeft and ("Combat log - " .. r.secondsLeft .. "s left (leaving wipes loot)") or "No other server found - try again",
+		Type = "warning",
+	})
+end
+serverSec:AddButton({ Text = "Server Hop", Tooltip = "Joins one of the quietest other servers. Refused while you are in the combat log - leaving then wipes your loot", Callback = function()
 	local r = getgenv().SafeRejoin and getgenv().SafeRejoin(false)
 	if r and not r.ok then
-		EZ:Notify({ Title = "Server Hop", Content = "Combat log - " .. r.secondsLeft .. "s left (leaving wipes loot)", Type = "warning" })
+		leaveRefused("Server Hop", r)
 	end
 end })
 serverSec:AddButton({ Text = "Rejoin Server", Tooltip = "Rejoins this same server. Refused while you are in the combat log - leaving then wipes your loot", Callback = function()
 	local r = getgenv().SafeRejoin and getgenv().SafeRejoin(true)
 	if r and not r.ok then
-		EZ:Notify({ Title = "Rejoin Server", Content = "Combat log - " .. r.secondsLeft .. "s left (leaving wipes loot)", Type = "warning" })
+		leaveRefused("Rejoin Server", r)
 	end
 end })
 
@@ -1158,7 +1165,7 @@ local safetySec = miscTab:AddSection("Safety")
 safetySec:AddButton({ Text = "Safe Rejoin (blocks during combat log)", Callback = function()
 	local r = getgenv().SafeRejoin and getgenv().SafeRejoin(true)
 	if r and not r.ok then
-		EZ:Notify({ Title = "SafeRejoin", Content = "Combat log - " .. r.secondsLeft .. "s left (leaving wipes loot)", Type = "warning" })
+		leaveRefused("SafeRejoin", r)
 	end
 end })
 
@@ -3306,6 +3313,7 @@ end)
 -- every rejoin checks the tag first. getgenv().CombatTagged() = seconds left (0 = clear).
 
 local TeleportService = game:GetService("TeleportService")
+local HttpService = game:GetService("HttpService")
 local PLACE_ID = game.PlaceId
 
 local function secondsTagged()
@@ -3321,18 +3329,59 @@ local function secondsTagged()
 end
 getgenv().CombatTagged = secondsTagged
 
+-- Server hop: Roblox's plain Teleport() is free to drop you back in the instance
+-- you just left, so the hop picks a different server from the public list and
+-- joins it by id (the list endpoint Infinite Yield uses). Ascending order puts
+-- the quietest servers first; the pick is random among the 10 quietest.
+local HOP_POOL = 10
+local function findOtherServer()
+	local ok, body = pcall(function()
+		return game:HttpGet(("https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Asc&limit=100&excludeFullGames=true"):format(PLACE_ID))
+	end)
+	if not ok or type(body) ~= "string" then
+		return nil
+	end
+	local okDecode, data = pcall(function()
+		return HttpService:JSONDecode(body)
+	end)
+	if not okDecode or type(data) ~= "table" or type(data.data) ~= "table" then
+		return nil
+	end
+	local list = {}
+	for _, server in ipairs(data.data) do
+		if type(server) == "table" and type(server.id) == "string" and server.id ~= game.JobId and tonumber(server.playing) and tonumber(server.maxPlayers) and server.playing < server.maxPlayers then
+			list[#list + 1] = { id = server.id, playing = server.playing }
+		end
+	end
+	if #list == 0 then
+		return nil
+	end
+	table.sort(list, function(a, b)
+		if a.playing ~= b.playing then
+			return a.playing < b.playing
+		end
+		return a.id < b.id
+	end)
+	return list[math.random(1, math.min(#list, HOP_POOL))].id
+end
+
 getgenv().SafeRejoin = function(sameServer)
 	local left = secondsTagged()
 	if left > 0 then
 		warn("[SafeRejoin] REFUSED - combat log, " .. left .. "s left (leaving wipes loot)")
 		return { ok = false, secondsLeft = left }
 	end
+	local target
+	if sameServer == true then
+		target = game.JobId ~= "" and game.JobId or nil
+	else
+		target = findOtherServer()
+	end
+	if not target then
+		return { ok = false, reason = sameServer == true and "no server id" or "no other server" }
+	end
 	task.spawn(function()
-		if sameServer == true and game.JobId ~= "" then
-			TeleportService:TeleportToPlaceInstance(PLACE_ID, game.JobId, LocalPlayer)
-		else
-			TeleportService:Teleport(PLACE_ID, LocalPlayer)
-		end
+		TeleportService:TeleportToPlaceInstance(PLACE_ID, target, LocalPlayer)
 	end)
 	return { ok = true }
 end
