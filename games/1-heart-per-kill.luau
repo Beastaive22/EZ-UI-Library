@@ -2280,7 +2280,8 @@ function AF:emergency(s, now)
 			-- two ticks out along the current nose (walls only - the floor is just a
 			-- landing): react before it becomes the next tick
 			local sp = math.max(speed, 0.4)
-			danger = self:simClear(s.pos, vel, BlockWorld.lookVector(s.yaw, s.pitch), sp, 2, 0.05, 0.35) < sp * 1.8
+			local _, wallSoon = self:simClear(s.pos, vel, BlockWorld.lookVector(s.yaw, s.pitch), sp, 2, 0.05, 0.35)
+			danger = wallSoon -- Blocked, not short: at hop speed a clear look-ahead is legitimately short
 			if danger then self.lastDanger = "two ticks ahead" end
 		end
 	end
@@ -2294,7 +2295,7 @@ function AF:emergency(s, now)
 	for _, turn in ipairs(AF_ESC) do
 		local dir = BlockWorld.lookVector(headYaw + math.rad(turn), -0.2)
 		local sim = math.clamp(speed, 0.4, 1.2)
-		local c, blocked = self:simClear(s.pos, vel, dir, sim, 4, 0.05)
+		local c, blocked = self:simClear(s.pos, vel, dir, sim, 4, 0.05, 0.35) -- walls only: the floor is a landing, not a crash
 		local score = c - math.abs(turn) * 0.02
 		if not blocked and score > bestScore then -- clear for the whole 4-tick look-ahead, however short
 			best, bestScore = dir, score
