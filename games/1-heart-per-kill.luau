@@ -72,6 +72,10 @@ local State = {
 	FarmSpeed = 1.8, -- governor target while farming (Dive Speed slider)
 	FarmClimb = 2.0, -- seconds of climb between kills when no target is available
 	FarmDiveAlt = 10, -- blocks above the target required before diving
+	PatrolOn = false, -- elytra patrol: orbit the arena perimeter, swoop on targets, never touch the floor
+	PatrolAltitude = 14, -- cruise altitude above the ground plane (blocks; the wall tops out ~18)
+	PatrolRadius = 95, -- orbit radius from arena center (blocks; the wall is at ~120)
+	PatrolSpeed = 1.4, -- governor target while cruising (b/t; swoops use Dive Speed)
 	ComboStormbreaker = false, -- OFF = aim-only with the Stormbreaker (keeps manual charge tech)
 	AutoTrashOn = false, -- auto-drop selected trash items from the inventory
 	AutoTotem = false, -- auto-equip totem_of_undying into the offhand
@@ -693,6 +697,10 @@ local smoothHandle = combatSec:AddSlider("LockSmoothness", { Text = "Smoothness"
 local farmSec = farmTab:AddSection("Damage Farm")
 local farmHandle = farmSec:AddToggle("FarmOn", { Text = "Damage Farm", Default = State.FarmOn, Tooltip = "Auto lock -> swoop -> impale -> climb -> repeat", Callback = function(v)
 	State.FarmOn = v
+	if v then
+		State.PatrolOn = false
+		patrolHandle:Set(false, true)
+	end
 	local vg = getgenv().VelGov
 	if vg then vg.on = v end
 end })
@@ -703,6 +711,18 @@ local farmSpeedHandle = farmSec:AddSlider("FarmSpeed", { Text = "Dive Speed", Mi
 end })
 local farmAltHandle = farmSec:AddSlider("FarmDiveAlt", { Text = "Dive Altitude", Min = 4, Max = 40, Increment = 1, Default = State.FarmDiveAlt, Suffix = " blocks", Callback = function(v) State.FarmDiveAlt = v end })
 local farmClimbHandle = farmSec:AddSlider("FarmClimb", { Text = "Climb Time", Min = 0.5, Max = 6, Increment = 0.1, Default = State.FarmClimb, Suffix = "s", Callback = function(v) State.FarmClimb = v end })
+local patrolHandle = farmSec:AddToggle("PatrolOn", { Text = "Elytra Patrol", Default = State.PatrolOn, Tooltip = "Orbits the arena perimeter at cruise altitude and swoops on the first live target through the lock/combo machinery, then climbs back to cruise. Never touches the floor; can even force the glide back on after a crash, combat tag or not", Callback = function(v)
+	State.PatrolOn = v
+	if v then
+		State.FarmOn = false
+		farmHandle:Set(false, true)
+	end
+	local vg = getgenv().VelGov
+	if vg then vg.on = v end
+end })
+farmSec:AddSlider("PatrolAltitude", { Text = "Cruise Altitude", Min = 6, Max = 17, Increment = 1, Default = State.PatrolAltitude, Suffix = " blocks", Tooltip = "Height held while orbiting - the outer wall tops out around 18 blocks", Callback = function(v) State.PatrolAltitude = v end })
+farmSec:AddSlider("PatrolRadius", { Text = "Orbit Radius", Min = 50, Max = 115, Increment = 5, Default = State.PatrolRadius, Suffix = " blocks", Tooltip = "Distance from arena center while orbiting - the wall is at ~120, the safe zone at ~44", Callback = function(v) State.PatrolRadius = v end })
+farmSec:AddSlider("PatrolSpeed", { Text = "Cruise Speed", Min = 0.6, Max = 2, Increment = 0.05, Default = State.PatrolSpeed, Suffix = " b/t", Tooltip = "Governor target while orbiting - swoops still use the Dive Speed slider", Callback = function(v) State.PatrolSpeed = v end })
 
 local invSec = farmTab:AddSection("Inventory")
 local trashHandle = invSec:AddToggle("AutoTrash", { Text = "Auto Trash", Default = State.AutoTrashOn, Tooltip = "Throws out every stack of the selected items as it appears (drops are refused in the lobby)", Callback = function(v) State.AutoTrashOn = v end })
@@ -774,6 +794,7 @@ local function refreshUI()
 	distHandle:Set(State.MaxTextDistance, true)
 	lockHandle:Set(State.LockOnEnabled, true)
 	farmHandle:Set(State.FarmOn, true)
+	patrolHandle:Set(State.PatrolOn, true)
 	trashHandle:Set(State.AutoTrashOn, true)
 	totemHandle:Set(State.AutoTotem, true)
 	dropsHandle:Set(State.AutoDropsOn, true)
@@ -809,6 +830,7 @@ if next(State.TrashItems) then
 end
 
 QuickBar:Pin("FarmOn", { Icon = "wheat" })
+QuickBar:Pin("PatrolOn", { Icon = "radar" })
 QuickBar:Pin("ComboOn", { Icon = "crosshair" })
 
 -- Configs/Theme live in AutoSettings' built-in Settings tab (managers are bound
@@ -1172,6 +1194,7 @@ local function unloadAll()
 	State.LockActive = false
 		if releaseStance then releaseStance(true) end
 		State.FarmOn = false
+		State.PatrolOn = false
 	LockedRig = nil
 
 	-- restore the game's camera function
@@ -1477,6 +1500,39 @@ getgenv().DropsAuto = {
 	end,
 }
 
+-- patrol console API: getgenv().Patrol.Toggle(nil|true|false), .Alt(n), .Radius(n), .Speed(n), .Info()
+getgenv().Patrol = {
+	Toggle = function(v)
+		if v == nil then
+			v = not State.PatrolOn
+		end
+		patrolHandle:Set(v)
+	end,
+	Alt = function(n)
+		State.PatrolAltitude = math.clamp(tonumber(n) or 14, 6, 17)
+	end,
+	Radius = function(n)
+		State.PatrolRadius = math.clamp(tonumber(n) or 95, 50, 115)
+	end,
+	Speed = function(n)
+		State.PatrolSpeed = math.clamp(tonumber(n) or 1.4, 0.6, 2)
+	end,
+	Info = function()
+		local s = hookState.state
+		return {
+			on = State.PatrolOn,
+			gliding = s and s.gliding or nil,
+			onGround = s and s.onGround or nil,
+			tagged = s and s.combatTagged or nil,
+			pos = s and s.pos and string.format("%.1f, %.1f, %.1f", s.pos.X, s.pos.Y, s.pos.Z) or nil,
+			speed = s and s.vel and string.format("%.2f b/t", s.vel.Magnitude) or nil,
+			target = (State.LockActive and LockedRig and LockedRig.Parent) and LockedRig.Name or nil,
+			cruise = State.PatrolAltitude,
+			radius = State.PatrolRadius,
+		}
+	end,
+}
+
 local function dropsTick(now)
 	if dropsStalls >= 10 then
 		dropsStop("Shop rejected every action - turned off (open the shop once, then retry)")
@@ -1512,6 +1568,9 @@ local function dropsTick(now)
 end
 
 
+
+local patrolPauseUntil = 0 -- seconds to keep orbiting after a strike before reacquiring
+local nextGroundHop = 0 -- ground-escape jump throttle
 
 table.insert(Connections, RunService.RenderStepped:Connect(function()
 	-- lock maintenance: NEVER self-unlock. If the target is gone or confirmed dead,
@@ -1630,6 +1689,108 @@ table.insert(Connections, RunService.RenderStepped:Connect(function()
 				s.pitch = s.pitch + (-0.85 - s.pitch) * 0.12
 			end
 			if os.clock() >= (farmClimbUntil or 0) then
+				local t = acquireTarget()
+				if t and not isDead(t) then
+					LockedRig = t
+					State.LockActive = true
+				end
+			end
+		end
+	end
+
+	-- elytra patrol: orbit the arena perimeter at cruise altitude, swoop on the
+	-- first live target through the normal lock/combo machinery, then climb back
+	-- to cruise and keep orbiting. Floor safety in layers: altitude-hold steering,
+	-- a down-ray hard guard (dive abort at 4 blocks), and the force-refly hack -
+	-- MovementController only blocks the jump-edge takeoff while combat-tagged,
+	-- it never CLEARS state.gliding mid-air, so an executor write sticks.
+	if State.PatrolOn and hookState.state and not hookState.state.dead
+		and Config.isElytra(hookState.state.armor and hookState.state.armor[2])
+		and not hookState.state.elytraBroken then
+		local s = hookState.state
+		local now = os.clock()
+		local locked = State.LockActive and LockedRig and LockedRig.Parent
+		local vg = getgenv().VelGov
+		if vg then
+			vg.on = true
+			vg.mode = "boost"
+			vg.target = locked and (State.FarmSpeed or 1.8) or (State.PatrolSpeed or 1.4)
+		end
+
+		-- force-refly: airborne + elytra + not gliding = re-engage. Works through
+		-- the combat lock (the game only gates the jump edge, never resets the
+		-- flag mid-air). On the ground the game force-clears gliding every tick,
+		-- so hop instead and this picks it up the frame we leave the floor.
+		if not s.gliding and not s.onGround then
+			s.gliding = true
+		end
+		if s.onGround and now >= nextGroundHop then
+			nextGroundHop = now + 0.6
+			pcall(function()
+				local VIM = game:GetService("VirtualInputManager")
+				VIM:SendKeyEvent(true, Enum.KeyCode.Space, false, game)
+				task.delay(0.08, function()
+					VIM:SendKeyEvent(false, Enum.KeyCode.Space, false, game)
+				end)
+			end)
+		end
+
+		if locked then
+			-- swoop maintenance: kill or bad geometry releases the lock; a hard
+			-- floor reading aborts the dive outright
+			local anchor = LockedRig:FindFirstChild("Torso") or rigAnchor(LockedRig)
+			local eye2 = eyePosition()
+			local distB = anchor and eye2 and ((anchor.Position - eye2).Magnitude / BLOCK) or math.huge
+			local altOk = true
+			if anchor and s.pos then
+				altOk = s.pos.Y >= anchor.Position.Y / BLOCK + (State.FarmDiveAlt or 10)
+			end
+			local ground = s.pos and BlockWorld.raycast(BlockGrid.shared().world, s.pos, Vector3.new(0, -1, 0), 40)
+			if isDead(LockedRig) then
+				State.LockActive = false
+				LockedRig = nil
+				patrolPauseUntil = now + (State.FarmClimb or 2)
+			elseif not altOk and distB > 12 and s.gliding then
+				State.LockActive = false
+				LockedRig = nil
+				patrolPauseUntil = now + 0.6
+			elseif ground and ground < 4 then
+				State.LockActive = false
+				LockedRig = nil
+				patrolPauseUntil = now + 1
+			end
+		end
+		locked = State.LockActive and LockedRig and LockedRig.Parent
+		if not locked then
+			-- cruise: orbit the perimeter + hold altitude
+			if s.gliding and s.pos then
+				local R = math.clamp(State.PatrolRadius or 95, 30, 114)
+				local dx, dz = s.pos.X, s.pos.Z
+				local dist = math.sqrt(dx * dx + dz * dz)
+				if dist > 1 then
+					local theta = math.atan2(dz, dx)
+					-- aim ~14 blocks of arc ahead, biased to pull the orbit back to R
+					local aimR = math.clamp(R + (R - dist) * 0.6, 30, 114)
+					local ahead = math.clamp(14 / dist, 0.06, 0.5)
+					local tx = math.cos(theta + ahead) * aimR
+					local tz = math.sin(theta + ahead) * aimR
+					local dir = Vector3.new(tx - dx, 0, tz - dz)
+					if dir.Magnitude > 0.01 then
+						dir = dir.Unit
+						s.yaw += shortestArcDelta(s.yaw, math.atan2(-dir.X, dir.Z)) * 0.1
+					end
+				end
+				local ground = BlockWorld.raycast(BlockGrid.shared().world, s.pos, Vector3.new(0, -1, 0), 40)
+				local altErr = (State.PatrolAltitude or 14) - s.pos.Y
+				local wantPitch = math.clamp(-altErr * 0.13, -0.5, 0.45)
+				local blend = 0.1
+				if ground and ground < 3.5 then
+					wantPitch = -0.65
+					blend = 0.25
+				end
+				s.pitch = s.pitch + (wantPitch - s.pitch) * blend
+			end
+			if now >= patrolPauseUntil then
 				local t = acquireTarget()
 				if t and not isDead(t) then
 					LockedRig = t
