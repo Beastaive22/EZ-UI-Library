@@ -654,6 +654,43 @@ function releaseStance(silent)
 		end
 end
 
+-- patrol stance via REAL right-click: the injected UseStart path can be
+-- rejected by the server after a slot switch, so the patrol presses the actual
+-- mouse button instead - the game's own use system runs natively (pose,
+-- UseStart, charge). Falls back to the injected path if VIM is unavailable.
+local patrolStanceHeld = false
+local patrolVimBroken = false
+
+local function patrolVimStance(down)
+	if patrolStanceHeld == down then
+		return
+	end
+	patrolStanceHeld = down
+	if patrolVimBroken then
+		if down then
+			holdStance()
+		else
+			releaseStance(true)
+		end
+		return
+	end
+	local ok = pcall(function()
+		local VIM = game:GetService("VirtualInputManager")
+		local cam = workspace.CurrentCamera
+		local v = cam and cam.ViewportSize
+		local x, y = v and v.X / 2 or 500, v and v.Y / 2 or 500
+		VIM:SendMouseButtonEvent(x, y, 1, down, game, false) -- button 1 = right
+	end)
+	if not ok then
+		patrolVimBroken = true
+		if down then
+			holdStance()
+		else
+			releaseStance(true)
+		end
+	end
+end
+
 -- patrol spear arming: the impale combo only engages when the HELD item is a
 -- spear, so the swoop selects one automatically (hotbar first, else swap it up
 -- from the backpack with the inventory's own move op) and restores your slot
@@ -723,7 +760,7 @@ local function patrolDisarmSpear(s)
 	end
 	patrolHeldRestore = nil
 	patrolArmAt = nil
-	releaseStance(true)
+	patrolVimStance(false)
 	dbg("patrol: disarmed spear")
 end
 
@@ -828,6 +865,7 @@ local patrolHandle = farmSec:AddToggle("PatrolOn", { Text = "Elytra Patrol", Def
 		if st and st.gliding and st.pitch then
 			st.pitch = st.pitch * 0.25
 		end
+		patrolVimStance(false)
 	end
 	local vg = getgenv().VelGov
 	if vg then vg.on = v end
@@ -1640,6 +1678,8 @@ getgenv().Patrol = {
 			speed = s and s.vel and string.format("%.2f b/t", s.vel.Magnitude) or nil,
 			held = s and s.hotbar and s.hotbar[s.heldSlot] or nil,
 			target = (State.LockActive and LockedRig and LockedRig.Parent) and LockedRig.Name or nil,
+			stance = stanceOn or patrolStanceHeld or false,
+			useSlot = s and s.useSlot or nil,
 			cruise = State.PatrolAltitude,
 			radius = State.PatrolRadius,
 		}
@@ -1875,7 +1915,9 @@ table.insert(Connections, RunService.RenderStepped:Connect(function()
 			if isDead(LockedRig) then
 				peel = true
 				pauseAfter = State.FarmClimb or 2
-			elseif ground and ground < 4 then
+			elseif ground and ground < 1.8 then
+				-- a dive at a ground target is SUPPOSED to lose altitude - only
+				-- abort when the floor is actually about to eat us (crash damage)
 				peel = true
 				pauseAfter = 1
 			else
@@ -1884,11 +1926,11 @@ table.insert(Connections, RunService.RenderStepped:Connect(function()
 				end
 				if patrolStruckAt and s.vel and anchor and eye2 then
 					local toT = anchor.Position - eye2
-					if toT:Dot(s.vel) < 0 and distB > 3.5 then
-						peel = true -- flew past the target: break off
+					if toT:Dot(s.vel) < 0 and distB > 2 then
+						peel = true -- flew PAST the target (contact range is ~1.2) - break off
 					end
 				end
-				if patrolStruckAt and now - patrolStruckAt > 0.6 then
+				if patrolStruckAt and now - patrolStruckAt > 0.9 then
 					peel = true
 				end
 				-- safe zone: all damage is blocked inside - if we drift in or the
@@ -1915,29 +1957,32 @@ table.insert(Connections, RunService.RenderStepped:Connect(function()
 						pauseAfter = 1
 					end
 				end
-				-- strike: patrol drives the spear itself (independent of the
-				-- Impale Combo toggle). Stance held on the approach, lunge-jab at
-				-- reach, contact impale does the rest at speed.
-				local heldDef = ItemDefs.items[s.hotbar and s.hotbar[s.heldSlot] or ""]
-				local heldUse = heldDef and heldDef.use
-				local armed = heldUse == "spear" or (heldUse == "stormbreaker" and State.ComboStormbreaker)
-				if armed and not peel then
-					if not isDead(LockedRig) and distB <= 4.3 and (now - lastAutoJab) > 1.2 then
-						lastAutoJab = now
-						releaseStance(true)
-						local atkUid = rigInfo(LockedRig).uid or 0
-						task.delay(0.06, function()
-							pcall(function()
-								Remotes.Attack:FireServer(atkUid)
-							end)
+			-- strike: patrol drives the spear itself (independent of the
+			-- Impale Combo toggle). Real right-click hold on the approach
+			-- (native use system), lunge-jab at reach, contact impale does
+			-- the rest at speed.
+			local heldDef = ItemDefs.items[s.hotbar and s.hotbar[s.heldSlot] or ""]
+			local heldUse = heldDef and heldDef.use
+			local armed = heldUse == "spear" or (heldUse == "stormbreaker" and State.ComboStormbreaker)
+			if armed and not peel then
+				if not isDead(LockedRig) and distB <= 4.5 and (now - lastAutoJab) > 1.2 then
+					lastAutoJab = now
+					patrolVimStance(false) -- can't jab while the spear is out
+					local atkUid = rigInfo(LockedRig).uid or 0
+					task.delay(0.06, function()
+						pcall(function()
+							Remotes.Attack:FireServer(atkUid)
 						end)
-						dbg("patrol: lunge-jab uid=" .. tostring(atkUid))
-					elseif patrolArmAt == nil or now - patrolArmAt > 0.25 then
-						-- let the server's heldSlot view catch up after an auto-arm
-						-- slot switch before firing UseStart, or it rejects the stance
-						holdStance()
-					end
+					end)
+					dbg("patrol: lunge-jab uid=" .. tostring(atkUid))
+				elseif patrolArmAt == nil or now - patrolArmAt > 0.25 then
+					-- let the server's heldSlot view catch up after an auto-arm
+					-- slot switch before engaging the use system
+					patrolVimStance(true)
 				end
+			elseif not armed then
+				patrolVimStance(false)
+			end
 			end
 			if peel then
 				State.LockActive = false
