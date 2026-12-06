@@ -78,7 +78,7 @@ local State = {
 	DropInterval = 0.4, -- seconds between auto-trash stack drops (0.05 = near-instant)
 	TrashItems = {}, -- selected item ids for auto trash (persisted)
 	AutoDropsOn = false, -- auto open the lobby-shop drop queue (roll taps, open each chest)
-	DropsRollTaps = true, -- roll the free upgrade taps before opening (OFF = max open speed, base rarity)
+	DropsOpenAt = "max", -- roll upgrade taps until the chest reaches this tier, then open ("base" = skip taps, "max" = roll every tap)
 	DropsBuy = "Off", -- auto-buy this rarity when the queue is empty ("Off" = drain queue only)
 	DropsBundle = 10, -- drops per auto-buy (1 / 3 / 10; the 10-pack is 20% off)
 	DropsKeep = 0, -- auto-buy refuses purchases that would take the currency below this
@@ -717,8 +717,16 @@ local totemHandle = invSec:AddToggle("AutoTotem", { Text = "Auto Totem", Default
 
 local dropsSec = farmTab:AddSection("Drops (Lobby Shop)")
 local dropsStatus = dropsSec:AddLabel("Drops: off")
-local dropsHandle = dropsSec:AddToggle("AutoDrops", { Text = "Auto Open Drops", Default = State.AutoDropsOn, Tooltip = "Drains the drop queue: rolls every free tap for a higher rarity, then opens each chest. One action in flight, paced by the server's own ShopSync confirm", Callback = function(v) State.AutoDropsOn = v end })
-local dropsRollHandle = dropsSec:AddToggle("DropsRollTaps", { Text = "Roll Upgrade Taps", Default = State.DropsRollTaps ~= false, Tooltip = "OFF = maximum speed: open every chest instantly without tapping. Taps are what roll the rarity up (common -> epic ...), so skipping keeps base rarity", Callback = function(v) State.DropsRollTaps = v end })
+local dropsHandle = dropsSec:AddToggle("AutoDrops", { Text = "Auto Open Drops", Default = State.AutoDropsOn, Tooltip = "Drains the drop queue: rolls taps up to the 'Open At' rarity, then opens each chest. One action in flight, paced by the server's own ShopSync confirm", Callback = function(v) State.AutoDropsOn = v end })
+local dropsOpenAtHandle = dropsSec:AddDropdown("DropsOpenAt", { Text = "Open At", Values = { "Base (fastest)", "Uncommon", "Rare", "Epic", "Legendary", "Max (all taps)" }, Default = (function()
+	local v = State.DropsOpenAt or "max"
+	if v == "base" then return "Base (fastest)" end
+	if v == "max" then return "Max (all taps)" end
+	return v:gsub("^%l", string.upper)
+end)(), Tooltip = "Tap-roll the chest only while it is BELOW this rarity, then open it instantly. 'Rare' on uncommon drops = most of the upgrade value at ~20% less time; 'Base' = skip all rolls; 'Max' = roll every tap", Callback = function(v)
+	local lv = v:lower()
+	State.DropsOpenAt = lv:find("base") and "base" or (lv:find("max") and "max" or lv)
+end })
 local dropsBuyHandle = dropsSec:AddDropdown("DropsBuy", { Text = "Auto-Buy Rarity", Values = { "Off", "Common", "Uncommon", "Rare", "Epic", "Legendary", "Ultra" }, Default = (State.DropsBuy == "Off" or not State.DropsBuy) and "Off" or State.DropsBuy:gsub("^%l", string.upper), Tooltip = "Buy drops when the queue runs dry - common/uncommon cost coins, rare and above cost gems", Callback = function(v) State.DropsBuy = v == "Off" and "Off" or v:lower() end })
 local dropsBundleHandle = dropsSec:AddDropdown("DropsBundle", { Text = "Buy Bundle", Values = { "1", "3", "10" }, Default = tostring(State.DropsBundle or 10), Tooltip = "Drops per auto-buy - the 10-pack is 20% off", Callback = function(v) State.DropsBundle = tonumber(v) or 10 end })
 local dropsKeepHandle = dropsSec:AddSlider("DropsKeep", { Text = "Keep Balance", Min = 0, Max = 50000, Increment = 250, Default = State.DropsKeep or 0, Suffix = " (spent currency)", Tooltip = "Auto-buy refuses a purchase that would take coins/gems below this", Callback = function(v) State.DropsKeep = v end })
@@ -769,7 +777,7 @@ local function refreshUI()
 	trashHandle:Set(State.AutoTrashOn, true)
 	totemHandle:Set(State.AutoTotem, true)
 	dropsHandle:Set(State.AutoDropsOn, true)
-	dropsRollHandle:Set(State.DropsRollTaps ~= false, true)
+	dropsOpenAtHandle:Set(State.DropsOpenAt == "base" and "Base (fastest)" or (State.DropsOpenAt == "max" and "Max (all taps)" or tostring(State.DropsOpenAt):gsub("^%l", string.upper)), true)
 	dropsBuyHandle:Set((State.DropsBuy == "Off" or not State.DropsBuy) and "Off" or State.DropsBuy:gsub("^%l", string.upper), true)
 	dropsBundleHandle:Set(tostring(State.DropsBundle or 10), true)
 	dropsKeepHandle:Set(State.DropsKeep or 0, true)
@@ -1351,6 +1359,15 @@ local function nextDropTier(tier)
 	return nil
 end
 
+local function tierIndex(tier)
+	for i = 1, #DROP_TIERS do
+		if DROP_TIERS[i] == tier then
+			return i
+		end
+	end
+	return nil
+end
+
 local function chestKey(c)
 	return c and string.format("%s:%s:%s:%s", tostring(c.tier), tostring(c.tapsLeft), tostring(c.left), tostring(c.total)) or "none"
 end
@@ -1366,11 +1383,19 @@ local function tryAutoDrops(now)
 	local chest = DropsState.chest
 	dropsPrevKey = chestKey(chest)
 	if chest then
-		if State.DropsRollTaps ~= false and (chest.tapsLeft or 0) > 0 and nextDropTier(chest.tier) then
+		-- tap-roll only while the chest is below the 'Open At' target
+		local target = State.DropsOpenAt or "max"
+		local canTap = false
+		if target ~= "base" then
+			local want = target == "max" and 99 or tierIndex(target) or 99
+			local idx = tierIndex(chest.tier)
+			canTap = (chest.tapsLeft or 0) > 0 and idx ~= nil and idx < want and nextDropTier(chest.tier) ~= nil
+		end
+		if canTap then
 			pcall(function()
 				Remotes.ShopBuy:FireServer("chest_tap")
 			end)
-			dbg("auto drops: tap " .. tostring(chest.tier) .. " (" .. chest.tapsLeft .. " left)")
+			dbg("auto drops: tap " .. tostring(chest.tier) .. " (" .. chest.tapsLeft .. " left, target " .. target .. ")")
 		else
 			pcall(function()
 				Remotes.ShopBuy:FireServer("chest_open")
@@ -1414,7 +1439,7 @@ local function tryAutoDrops(now)
 end
 
 -- console API, same pattern as VelGov/SafeRejoin:
--- getgenv().DropsAuto.Toggle(nil|true|false), .Buy("Off"|"common"|..., bundle?, keep?), .Info()
+-- getgenv().DropsAuto.Toggle(nil|true|false), .Buy("Off"|"common"|..., bundle?, keep?), .OpenAt("base"|"rare"|...|"max"), .Info()
 getgenv().DropsAuto = {
 	Toggle = function(v)
 		if v == nil then
@@ -1434,9 +1459,10 @@ getgenv().DropsAuto = {
 		dropsBundleHandle:Set(tostring(State.DropsBundle), true)
 		dropsKeepHandle:Set(State.DropsKeep, true)
 	end,
-	Roll = function(v)
-		State.DropsRollTaps = v ~= false
-		dropsRollHandle:Set(State.DropsRollTaps, true)
+	OpenAt = function(v)
+		local lv = tostring(v or "max"):lower()
+		State.DropsOpenAt = lv:find("base") and "base" or (lv:find("max") and "max" or lv)
+		dropsOpenAtHandle:Set(State.DropsOpenAt == "base" and "Base (fastest)" or (State.DropsOpenAt == "max" and "Max (all taps)" or State.DropsOpenAt:gsub("^%l", string.upper)), true)
 	end,
 	Info = function()
 		local c = DropsState.chest
@@ -1444,7 +1470,7 @@ getgenv().DropsAuto = {
 			on = State.AutoDropsOn,
 			buy = State.DropsBuy,
 			bundle = State.DropsBundle,
-			rollTaps = State.DropsRollTaps ~= false,
+			openAt = State.DropsOpenAt,
 			balances = DropsState.balances,
 			chest = c and { tier = c.tier, tapsLeft = c.tapsLeft, left = c.left, total = c.total } or nil,
 		}
