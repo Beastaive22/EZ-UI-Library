@@ -2,6 +2,7 @@
 -- chunk because the main module hit Luau's 200-local register limit. The main
 -- module calls render(dbg, state, block, ringH, cruise, enabled) every frame
 -- and destroy() on teardown. Fixed Drawing pool, built once, all-or-nothing.
+if game.GameId ~= 10769069172 then return end
 
 local objs = nil
 local trail = {}
