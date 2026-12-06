@@ -2770,7 +2770,15 @@ local function updateAutoFarm()
 			return
 		end
 	end
-	AF:frame(s, now)
+	-- a brain error must never leave the autopilot half-driving: stand down and switch off
+	local ok, err = pcall(AF.frame, AF, s, now)
+	if not ok then
+		AF.flying = false
+		patrolStandDown(s)
+		State.PatrolOn = false
+		setToggle(patrolHandle, false)
+		warn("[1HPK] Auto Farm stopped - brain error: " .. tostring(err))
+	end
 end
 
 local function updateInventoryAutomation()
