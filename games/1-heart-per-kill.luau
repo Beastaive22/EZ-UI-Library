@@ -74,7 +74,7 @@ local State = {
 	FarmDiveAlt = 10, -- blocks above the target required before diving
 	PatrolOn = false, -- elytra patrol: orbit the arena perimeter, swoop on targets, never touch the floor
 	PatrolAltitude = 14, -- cruise altitude above the ground plane (blocks; the wall tops out ~18)
-	PatrolRadius = 85, -- half-side of the square patrol path (blocks; the spawn ring sits at ~84-107)
+	PatrolRadius = 47, -- half-side of the square patrol path (blocks; hugs the safe-zone wall at 44)
 	PatrolSpeed = 1.4, -- governor target while cruising (b/t; swoops use Dive Speed)
 	ComboStormbreaker = false, -- OFF = aim-only with the Stormbreaker (keeps manual charge tech)
 	AutoTrashOn = false, -- auto-drop selected trash items from the inventory
@@ -576,6 +576,35 @@ local function acquireTarget()
 	return fallback
 end
 
+-- patrol target picker: nearest live rig by WORLD distance - bots AND players
+-- both farm, and anything inside the safe zone is skipped (all damage is
+-- blocked in there, so chasing in is wasted flight). Not crosshair-based: the
+-- autopilot has no aim. The training dummy is skipped too (no loot).
+local function patrolAcquire()
+	local best, bestDist = nil, math.huge
+	local s = hookState.state
+	for rig in pairs(ActiveESP) do
+		if rig and rig.Parent and not isDead(rig) then
+			local info = rigInfo(rig)
+			if not info.isLocal and info.uid ~= -1 then
+				local part = rig:FindFirstChild("Torso") or rig:FindFirstChild("Head") or rigAnchor(rig)
+				if part and s and s.pos then
+					local bp = part.Position / BLOCK
+					local safe = Config.LOBBY and Config.LOBBY.inSafe and Config.LOBBY.inSafe(bp)
+					if not safe then
+						local d = (bp - s.pos).Magnitude
+						if d < bestDist then
+							bestDist = d
+							best = rig
+						end
+					end
+				end
+			end
+		end
+	end
+	return best
+end
+
 -- GUI ------------------------------------------------------------------------
 
 
@@ -804,7 +833,7 @@ local patrolHandle = farmSec:AddToggle("PatrolOn", { Text = "Elytra Patrol", Def
 	if vg then vg.on = v end
 end })
 farmSec:AddSlider("PatrolAltitude", { Text = "Cruise Altitude", Min = 6, Max = 17, Increment = 1, Default = State.PatrolAltitude, Suffix = " blocks", Tooltip = "Height held while orbiting - the outer wall tops out around 18 blocks", Callback = function(v) State.PatrolAltitude = v end })
-farmSec:AddSlider("PatrolRadius", { Text = "Patrol Ring", Min = 50, Max = 116, Increment = 3, Default = State.PatrolRadius, Suffix = " blocks", Tooltip = "Half-side of the square patrol path - 85 circles the spawn ring where the fights are, 116 rides the outer wall face (wall at 120)", Callback = function(v) State.PatrolRadius = v end })
+farmSec:AddSlider("PatrolRadius", { Text = "Patrol Ring", Min = 46, Max = 116, Increment = 1, Default = State.PatrolRadius, Suffix = " blocks", Tooltip = "Half-side of the square patrol path - 47 hugs the safe-zone wall (safe zone ends at 44, damage is blocked inside it), higher = wider loops toward the outer ring", Callback = function(v) State.PatrolRadius = v end })
 farmSec:AddSlider("PatrolSpeed", { Text = "Cruise Speed", Min = 0.6, Max = 2, Increment = 0.05, Default = State.PatrolSpeed, Suffix = " b/t", Tooltip = "Governor target while orbiting - swoops still use the Dive Speed slider", Callback = function(v) State.PatrolSpeed = v end })
 
 local invSec = farmTab:AddSection("Inventory")
@@ -1595,7 +1624,7 @@ getgenv().Patrol = {
 		State.PatrolAltitude = math.clamp(tonumber(n) or 14, 6, 17)
 	end,
 	Radius = function(n)
-		State.PatrolRadius = math.clamp(tonumber(n) or 85, 50, 116)
+		State.PatrolRadius = math.clamp(tonumber(n) or 47, 46, 116)
 	end,
 	Speed = function(n)
 		State.PatrolSpeed = math.clamp(tonumber(n) or 1.4, 0.6, 2)
@@ -1862,7 +1891,18 @@ table.insert(Connections, RunService.RenderStepped:Connect(function()
 				if patrolStruckAt and now - patrolStruckAt > 0.6 then
 					peel = true
 				end
-				-- bounded swoop: a pass that bleeds low without reaching strike
+				-- safe zone: all damage is blocked inside - if we drift in or the
+			-- target runs in, drop the fight immediately
+			if not peel and s.pos and Config.LOBBY and Config.LOBBY.inSafe then
+				if Config.LOBBY.inSafe(s.pos) then
+					peel = true
+					pauseAfter = 1.5
+				elseif anchor and Config.LOBBY.inSafe(anchor.Position / BLOCK) then
+					peel = true
+					pauseAfter = 1.5
+				end
+			end
+			-- bounded swoop: a pass that bleeds low without reaching strike
 				-- range gets cut - retry from cruise with a fresh intercept.
 				-- Far targets need real travel time (6s ≈ 40+ blocks at swoop
 				-- speed), so the cap is generous; the low-chase cut is the sharp one
@@ -1978,7 +2018,7 @@ table.insert(Connections, RunService.RenderStepped:Connect(function()
 				s.pitch = s.pitch + (wantPitch - s.pitch) * blend
 			end
 			if now >= patrolPauseUntil then
-				local t = acquireTarget()
+				local t = patrolAcquire()
 				if t and not isDead(t) then
 					LockedRig = t
 					State.LockActive = true
