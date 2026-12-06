@@ -1725,6 +1725,7 @@ end
 local patrolPauseUntil = 0 -- seconds to keep orbiting after a strike before reacquiring
 local patrolStruckAt = nil -- os.clock() when the current pass entered strike range
 local patrolSwoopAt = nil -- os.clock() when the current swoop started
+local patrolBrokenWarned = false -- one-shot notify when the elytra durability dies
 local nextGroundHop = 0 -- ground-escape jump throttle
 
 table.insert(Connections, RunService.RenderStepped:Connect(function()
@@ -1850,6 +1851,18 @@ table.insert(Connections, RunService.RenderStepped:Connect(function()
 					State.LockActive = true
 				end
 			end
+		end
+	end
+
+	-- elytra-broken warning: the patrol flies constantly, so durability drains
+	-- 1 per 20 ticks (prismatic 432 = ~7 min) - when it dies the server locks gliding
+	local patSt = hookState.state
+	if State.PatrolOn and patSt then
+		if patSt.elytraBroken and not patrolBrokenWarned then
+			patrolBrokenWarned = true
+			EZ:Notify({ Title = "Elytra Patrol", Content = "Elytra broke (durability 0) - rejoin to refresh the kit, gliding is locked", Type = "error", Duration = 6 })
+		elseif not patSt.elytraBroken then
+			patrolBrokenWarned = false
 		end
 	end
 
