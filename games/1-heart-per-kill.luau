@@ -1130,7 +1130,7 @@ end })
 farmSec:AddSlider("PatrolAltitude", { Text = "Cruise Altitude", Min = 6, Max = 17, Increment = 1, Default = State.PatrolAltitude, Suffix = " blocks", Tooltip = "Height held while orbiting - the outer wall tops out around 18 blocks", Callback = function(v) State.PatrolAltitude = v end })
 farmSec:AddSlider("PatrolRadius", { Text = "Patrol Ring", Min = 46, Max = 116, Increment = 1, Default = State.PatrolRadius, Suffix = " blocks", Tooltip = "Half-side of the square patrol path - 47 hugs the safe-zone wall (safe zone ends at 44, damage is blocked inside it), higher = wider loops toward the outer ring", Callback = function(v) State.PatrolRadius = v end })
 farmSec:AddSlider("PatrolSpeed", { Text = "Cruise Speed", Min = 0.6, Max = 2, Increment = 0.05, Default = State.PatrolSpeed, Suffix = " b/t", Tooltip = "Governor target while orbiting - swoops still use the Dive Speed slider", Callback = function(v) State.PatrolSpeed = v end })
-farmSec:AddToggle("PatrolVision", { Text = "Patrol Vision (debug)", Default = State.PatrolVision, Tooltip = "Live overlay: the planned ring path, your flown trail, the actual collision rays, the target + strike ring, and the patrol's state machine with the reason for every decision", Callback = function(v)
+local visionHandle = farmSec:AddToggle("PatrolVision", { Text = "Patrol Vision (debug)", Default = State.PatrolVision, Tooltip = "Live overlay: the planned ring path, your flown trail, the actual collision rays, the target + strike ring, and the patrol's state machine with the reason for every decision", Callback = function(v)
 	State.PatrolVision = v
 	if not v then
 		visionDestroy()
