@@ -78,6 +78,7 @@ local State = {
 	DropInterval = 0.4, -- seconds between auto-trash stack drops (0.05 = near-instant)
 	TrashItems = {}, -- selected item ids for auto trash (persisted)
 	AutoDropsOn = false, -- auto open the lobby-shop drop queue (roll taps, open each chest)
+	DropsRollTaps = true, -- roll the free upgrade taps before opening (OFF = max open speed, base rarity)
 	DropsBuy = "Off", -- auto-buy this rarity when the queue is empty ("Off" = drain queue only)
 	DropsBundle = 10, -- drops per auto-buy (1 / 3 / 10; the 10-pack is 20% off)
 	DropsKeep = 0, -- auto-buy refuses purchases that would take the currency below this
@@ -717,6 +718,7 @@ local totemHandle = invSec:AddToggle("AutoTotem", { Text = "Auto Totem", Default
 local dropsSec = farmTab:AddSection("Drops (Lobby Shop)")
 local dropsStatus = dropsSec:AddLabel("Drops: off")
 local dropsHandle = dropsSec:AddToggle("AutoDrops", { Text = "Auto Open Drops", Default = State.AutoDropsOn, Tooltip = "Drains the drop queue: rolls every free tap for a higher rarity, then opens each chest. One action in flight, paced by the server's own ShopSync confirm", Callback = function(v) State.AutoDropsOn = v end })
+local dropsRollHandle = dropsSec:AddToggle("DropsRollTaps", { Text = "Roll Upgrade Taps", Default = State.DropsRollTaps ~= false, Tooltip = "OFF = maximum speed: open every chest instantly without tapping. Taps are what roll the rarity up (common -> epic ...), so skipping keeps base rarity", Callback = function(v) State.DropsRollTaps = v end })
 local dropsBuyHandle = dropsSec:AddDropdown("DropsBuy", { Text = "Auto-Buy Rarity", Values = { "Off", "Common", "Uncommon", "Rare", "Epic", "Legendary", "Ultra" }, Default = (State.DropsBuy == "Off" or not State.DropsBuy) and "Off" or State.DropsBuy:gsub("^%l", string.upper), Tooltip = "Buy drops when the queue runs dry - common/uncommon cost coins, rare and above cost gems", Callback = function(v) State.DropsBuy = v == "Off" and "Off" or v:lower() end })
 local dropsBundleHandle = dropsSec:AddDropdown("DropsBundle", { Text = "Buy Bundle", Values = { "1", "3", "10" }, Default = tostring(State.DropsBundle or 10), Tooltip = "Drops per auto-buy - the 10-pack is 20% off", Callback = function(v) State.DropsBundle = tonumber(v) or 10 end })
 local dropsKeepHandle = dropsSec:AddSlider("DropsKeep", { Text = "Keep Balance", Min = 0, Max = 50000, Increment = 250, Default = State.DropsKeep or 0, Suffix = " (spent currency)", Tooltip = "Auto-buy refuses a purchase that would take coins/gems below this", Callback = function(v) State.DropsKeep = v end })
@@ -767,6 +769,7 @@ local function refreshUI()
 	trashHandle:Set(State.AutoTrashOn, true)
 	totemHandle:Set(State.AutoTotem, true)
 	dropsHandle:Set(State.AutoDropsOn, true)
+	dropsRollHandle:Set(State.DropsRollTaps ~= false, true)
 	dropsBuyHandle:Set((State.DropsBuy == "Off" or not State.DropsBuy) and "Off" or State.DropsBuy:gsub("^%l", string.upper), true)
 	dropsBundleHandle:Set(tostring(State.DropsBundle or 10), true)
 	dropsKeepHandle:Set(State.DropsKeep or 0, true)
@@ -1363,7 +1366,7 @@ local function tryAutoDrops(now)
 	local chest = DropsState.chest
 	dropsPrevKey = chestKey(chest)
 	if chest then
-		if (chest.tapsLeft or 0) > 0 and nextDropTier(chest.tier) then
+		if State.DropsRollTaps ~= false and (chest.tapsLeft or 0) > 0 and nextDropTier(chest.tier) then
 			pcall(function()
 				Remotes.ShopBuy:FireServer("chest_tap")
 			end)
@@ -1375,8 +1378,15 @@ local function tryAutoDrops(now)
 			dbg("auto drops: open " .. tostring(chest.tier))
 		end
 		dropsPendingAt = now
-		nextDropAction = now + 0.25
+		nextDropAction = now + 0.1
 		return
+	end
+	-- queue empty: keep polling (kills add drops to the queue and balances move;
+	-- with the shop UI closed nothing else fires ShopSync for us)
+	if now - DropsState.at > 2 then
+		pcall(function()
+			Remotes.ShopSync:FireServer()
+		end)
 	end
 	local rarity = State.DropsBuy
 	if rarity == "Off" or not rarity or rarity == "" then
@@ -1400,7 +1410,7 @@ local function tryAutoDrops(now)
 	end)
 	dbg("auto drops: buy " .. n .. "x " .. rarity .. " (" .. price .. " " .. def.currency .. ")")
 	dropsPendingAt = now
-	nextDropAction = now + 0.5
+	nextDropAction = now + 0.2
 end
 
 -- console API, same pattern as VelGov/SafeRejoin:
@@ -1424,12 +1434,17 @@ getgenv().DropsAuto = {
 		dropsBundleHandle:Set(tostring(State.DropsBundle), true)
 		dropsKeepHandle:Set(State.DropsKeep, true)
 	end,
+	Roll = function(v)
+		State.DropsRollTaps = v ~= false
+		dropsRollHandle:Set(State.DropsRollTaps, true)
+	end,
 	Info = function()
 		local c = DropsState.chest
 		return {
 			on = State.AutoDropsOn,
 			buy = State.DropsBuy,
 			bundle = State.DropsBundle,
+			rollTaps = State.DropsRollTaps ~= false,
 			balances = DropsState.balances,
 			chest = c and { tier = c.tier, tapsLeft = c.tapsLeft, left = c.left, total = c.total } or nil,
 		}
@@ -1437,7 +1452,7 @@ getgenv().DropsAuto = {
 }
 
 local function dropsTick(now)
-	if dropsStalls >= 6 then
+	if dropsStalls >= 10 then
 		dropsStop("Shop rejected every action - turned off (open the shop once, then retry)")
 		return
 	end
