@@ -606,10 +606,35 @@ local function patrolAcquire()
 	return best
 end
 
--- PATROL VISION --------------------------------------------------------------
--- Debug overlay: planned ring path, flown trail, the real collision rays, the
--- target + strike ring, and a "thoughts" panel (state machine + the reason for
--- the last decision). Fixed Drawing pool built once, updated per frame.
+-- PATROL VISION lives in games/_1hpk-vision.luau as its own chunk - the main
+-- chunk blew Luau's 200-local register limit and the loader refused to compile
+-- the module at all. This file only owns the loader + thin wrappers.
+local visionMod = nil
+
+local function visionDestroy()
+	if visionMod then
+		pcall(function()
+			visionMod.destroy()
+		end)
+	end
+end
+
+local function visionEnsure()
+	if visionMod then
+		return true
+	end
+	local ok, mod = pcall(function()
+		return loadstring(game:HttpGet("https://raw.githubusercontent.com/Beastaive22/EZ-UI-Library/main/games/_1hpk-vision.luau"))()
+	end)
+	if ok and type(mod) == "table" then
+		visionMod = mod
+		return true
+	end
+	warn("[1HPK] vision module failed to load: " .. tostring(mod))
+	return false
+end
+
+-- the patrol's live brain-state, fed every frame and rendered by the vision chunk
 local patrolDbg = {
 	state = "OFF", note = "-", noteAt = 0,
 	tgt = nil, tgtBot = false, tdist = 0,
@@ -618,249 +643,6 @@ local patrolDbg = {
 	downHit = nil, fwdHit = nil, fwdDir = nil, aim = nil,
 	kills = 0,
 }
-
-local visionObjs = nil
-local visionTrail = {}
-local visionLastSample = 0
-local VISION_PATH_SEGS = 40
-local VISION_TRAIL_MAX = 60
-
-local function visionDestroy()
-	if not visionObjs then
-		return
-	end
-	for _, d in ipairs(visionObjs.pool) do
-		pcall(function()
-			d:Remove()
-		end)
-	end
-	visionObjs = nil
-	visionTrail = {}
-end
-
-local function visionLine(color, thickness, transparency)
-	local d = Drawing.new("Line")
-	d.Color = color
-	d.Thickness = thickness
-	d.Transparency = transparency or 1
-	d.Visible = false
-	table.insert(visionObjs.pool, d)
-	return d
-end
-
-local function visionBuildPool()
-	local objs = { pool = {}, path = {}, trail = {}, texts = {} }
-	for _ = 1, VISION_PATH_SEGS do
-		table.insert(objs.path, visionLine(Color3.fromRGB(80, 190, 255), 1, 0.55))
-	end
-	for _ = 1, VISION_TRAIL_MAX do
-		table.insert(objs.trail, visionLine(Color3.fromRGB(110, 255, 170), 1, 0.5))
-	end
-	objs.rayDown = visionLine(Color3.fromRGB(255, 110, 110), 2)
-	objs.rayFwd = visionLine(Color3.fromRGB(255, 200, 80), 2)
-	objs.tgtLine = visionLine(Color3.fromRGB(255, 80, 80), 2)
-	objs.aimLine = visionLine(Color3.fromRGB(255, 255, 110), 1)
-	objs.tgtRing = Drawing.new("Circle")
-	objs.tgtRing.Thickness = 2
-	objs.tgtRing.NumSides = 24
-	objs.tgtRing.Filled = false
-	objs.tgtRing.Color = Color3.fromRGB(255, 80, 80)
-	objs.tgtRing.Visible = false
-	table.insert(objs.pool, objs.tgtRing)
-	objs.aimDot = Drawing.new("Circle")
-	objs.aimDot.Thickness = 1
-	objs.aimDot.NumSides = 12
-	objs.aimDot.Filled = false
-	objs.aimDot.Radius = 5
-	objs.aimDot.Color = Color3.fromRGB(255, 255, 110)
-	objs.aimDot.Visible = false
-	table.insert(objs.pool, objs.aimDot)
-	for _ = 1, 9 do
-		local t = Drawing.new("Text")
-		t.Size = 14
-		t.Center = false
-		t.Outline = true
-		t.Color = Color3.fromRGB(235, 235, 245)
-		t.Visible = false
-		table.insert(objs.texts, t)
-		table.insert(objs.pool, t)
-	end
-	return objs
-end
-
-local function visionBuild()
-	-- all-or-nothing: a half-built pool would error every frame in the renderer
-	if visionObjs or not (Drawing and Drawing.new) then
-		return
-	end
-	local ok, objs = pcall(visionBuildPool)
-	if ok and objs then
-		visionObjs = objs
-	end
-end
-
-local STATE_COLORS = {
-	CRUISE = Color3.fromRGB(90, 200, 255),
-	SWOOP = Color3.fromRGB(255, 170, 60),
-	STRIKE = Color3.fromRGB(255, 80, 80),
-	PEEL = Color3.fromRGB(255, 230, 90),
-	PAUSE = Color3.fromRGB(170, 170, 185),
-	HOP = Color3.fromRGB(200, 130, 255),
-	TRAPPED = Color3.fromRGB(255, 60, 60),
-	DEAD = Color3.fromRGB(150, 150, 150),
-	["NO ELYTRA"] = Color3.fromRGB(150, 150, 150),
-	BROKEN = Color3.fromRGB(255, 100, 100),
-	OFF = Color3.fromRGB(150, 150, 150),
-}
-
-local function visionProject(cam, wp)
-	local sp = cam:WorldToViewportPoint(wp)
-	if sp.Z <= 0 then
-		return nil
-	end
-	return Vector2.new(sp.X, sp.Y)
-end
-
-local function visionDrawLine(cam, line, a, b)
-	local sa = visionProject(cam, a)
-	if not sa then
-		line.Visible = false
-		return
-	end
-	local sb = visionProject(cam, b)
-	if not sb then
-		line.Visible = false
-		return
-	end
-	line.From = sa
-	line.To = sb
-	line.Visible = true
-end
-
-local function patrolVisionRender()
-	if not State.PatrolVision then
-		if visionObjs then
-			visionDestroy()
-		end
-		return
-	end
-	if not (Drawing and Drawing.new) then
-		return
-	end
-	visionBuild()
-	if not visionObjs then
-		return
-	end
-	local cam = workspace.CurrentCamera
-	if not cam then
-		return
-	end
-	local s = hookState.state
-	local now = os.clock()
-	-- flown trail sampling
-	if s and s.pos and now - visionLastSample > 0.1 then
-		local wp = s.pos * BLOCK
-		local last = visionTrail[#visionTrail]
-		if not last or (wp - last).Magnitude > BLOCK * 0.5 then
-			table.insert(visionTrail, wp)
-			if #visionTrail > VISION_TRAIL_MAX then
-				table.remove(visionTrail, 1)
-			end
-			visionLastSample = now
-		end
-	end
-	for _, l in ipairs(visionObjs.trail) do
-		l.Visible = false
-	end
-	for _, l in ipairs(visionObjs.path) do
-		l.Visible = false
-	end
-	visionObjs.rayDown.Visible = false
-	visionObjs.rayFwd.Visible = false
-	visionObjs.tgtLine.Visible = false
-	visionObjs.aimLine.Visible = false
-	visionObjs.tgtRing.Visible = false
-	visionObjs.aimDot.Visible = false
-	for _, t in ipairs(visionObjs.texts) do
-		t.Visible = false
-	end
-	if not (s and s.pos) then
-		return
-	end
-	local eyeW = (s.pos + Vector3.new(0, s.eyeHeight or 1.62, 0)) * BLOCK
-	-- planned ring path: the square at cruise altitude
-	local H = math.clamp(State.PatrolRadius or 47, 46, 116) * BLOCK
-	local pathY = (State.PatrolAltitude or 14) * BLOCK
-	local corners = {
-		Vector3.new(-H, pathY, -H), Vector3.new(H, pathY, -H),
-		Vector3.new(H, pathY, H), Vector3.new(-H, pathY, H),
-	}
-	local segsPerSide = VISION_PATH_SEGS / 4
-	local segIdx = 0
-	for c = 1, 4 do
-		local a = corners[c]
-		local b = corners[c % 4 + 1]
-		for k = 0, segsPerSide - 1 do
-			segIdx += 1
-			visionDrawLine(cam, visionObjs.path[segIdx], a:Lerp(b, k / segsPerSide), a:Lerp(b, (k + 1) / segsPerSide))
-		end
-	end
-	-- flown trail
-	for i = 2, #visionTrail do
-		visionDrawLine(cam, visionObjs.trail[i - 1], visionTrail[i - 1], visionTrail[i])
-	end
-	-- the real rays
-	if patrolDbg.downHit then
-		visionDrawLine(cam, visionObjs.rayDown, s.pos * BLOCK, (s.pos + Vector3.new(0, -math.min(patrolDbg.downHit, 40), 0)) * BLOCK)
-	end
-	if patrolDbg.fwdHit and patrolDbg.fwdDir then
-		local o = (s.pos + Vector3.new(0, s.eyeHeight or 1.62, 0)) * BLOCK
-		visionDrawLine(cam, visionObjs.rayFwd, o, o + patrolDbg.fwdDir * math.min(patrolDbg.fwdHit, 40) * BLOCK)
-	end
-	-- aim point on the ring
-	if patrolDbg.aim then
-		visionDrawLine(cam, visionObjs.aimLine, eyeW, patrolDbg.aim)
-		local sap = visionProject(cam, patrolDbg.aim)
-		if sap then
-			visionObjs.aimDot.Position = sap
-			visionObjs.aimDot.Visible = true
-		end
-	end
-	-- target line + strike ring
-	if patrolDbg.tgt and patrolDbg.tgt.Parent then
-		local anchor = patrolDbg.tgt:FindFirstChild("Torso") or patrolDbg.tgt:FindFirstChild("Head")
-		if anchor then
-			visionDrawLine(cam, visionObjs.tgtLine, eyeW, anchor.Position)
-			local tsp = visionProject(cam, anchor.Position)
-			if tsp then
-				visionObjs.tgtRing.Position = tsp
-				visionObjs.tgtRing.Radius = math.clamp(2600 / math.max(patrolDbg.tdist, 1), 10, 70)
-				visionObjs.tgtRing.Visible = true
-			end
-		end
-	end
-	-- thoughts panel
-	local lines = {
-		("PATROL: %s"):format(patrolDbg.state),
-		("tgt: %s%s"):format(patrolDbg.tgt and patrolDbg.tgt.Name or "-", patrolDbg.tgt and patrolDbg.tgtBot and " [BOT]" or ""),
-		("dist %s  alt %.1f/%d  spd %.2f"):format(patrolDbg.tgt and ("%.1fb"):format(patrolDbg.tdist) or "-", patrolDbg.alt, State.PatrolAltitude or 14, patrolDbg.speed),
-		("ring %db  arc %d%%"):format(patrolDbg.ringH, patrolDbg.arcTotal > 0 and math.floor(patrolDbg.arc / patrolDbg.arcTotal * 100 + 0.5) or 0),
-		("ray-down %s  ray-fwd %s"):format(patrolDbg.downHit and ("%.1fb"):format(patrolDbg.downHit) or "clear", patrolDbg.fwdHit and ("%.1fb"):format(patrolDbg.fwdHit) or "clear"),
-		("held %s  stance %s"):format(tostring(patrolDbg.held), patrolDbg.stance and "ON" or "off"),
-		("kills %d"):format(patrolDbg.kills),
-		("> %s"):format(patrolDbg.note),
-	}
-	local panelX = cam.ViewportSize and (cam.ViewportSize.X - 260) or 14
-	for i, t in ipairs(visionObjs.texts) do
-		local txt = lines[i]
-		if txt then
-			t.Text = txt
-			t.Position = Vector2.new(panelX, 140 + (i - 1) * 17)
-			t.Color = (i == 1) and (STATE_COLORS[patrolDbg.state] or t.Color) or t.Color
-			t.Visible = true
-		end
-	end
-end
 
 -- GUI ------------------------------------------------------------------------
 
@@ -2477,7 +2259,11 @@ table.insert(Connections, RunService.RenderStepped:Connect(function()
 		end
 	end
 
-	patrolVisionRender()
+	if State.PatrolVision and visionEnsure() then
+		visionMod.render(patrolDbg, hookState.state, BLOCK, State.PatrolRadius or 47, State.PatrolAltitude or 14, true)
+	else
+		visionDestroy()
+	end
 
 	if fovCircle then
 		fovCircle.Visible = State.ShowFov and State.LockOnEnabled and not State.LockActive
