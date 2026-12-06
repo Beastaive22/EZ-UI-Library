@@ -2095,7 +2095,7 @@ local function updateElytraWarning()
 	if State.PatrolOn and patSt then
 		if patSt.elytraBroken and not P.brokenWarned then
 			P.brokenWarned = true
-			EZ:Notify({ Title = "Auto Farm", Content = "Elytra broke (durability 0) - rejoin to refresh the kit, gliding is locked", Type = "error", Duration = 6 })
+			EZ:Notify({ Title = "Auto Farm", Content = "Elytra broke (durability 0) - Auto Farm keeps flying on it, like Damage Farm does; rejoin to refresh the kit", Type = "error", Duration = 6 })
 		elseif not patSt.elytraBroken then
 			P.brokenWarned = false
 		end
@@ -2253,7 +2253,7 @@ function AF:emergency(s, now)
 		-- walls only: anything we would merely step onto (<= 0.3 above the feet) is a landing
 		local b = self.box
 		b.x0, b.y0, b.z0, b.x1, b.y1, b.z1 = x - 0.3, y + 0.3, z - 0.3, x + 0.3, y + 1.6, z + 0.3
-		danger = world:collidesAny(b) or self:keepOut3(x, y, z)
+		danger = world:collidesAny(b) or (not self.inKeep and self:keepOut3(x, y, z))
 		if danger then self.lastDanger = "next-tick box / keep-out" end
 		if not danger and v1.Magnitude > 0.3 then
 			-- thin walls between here and there: centre, both sides, and low centre
@@ -2517,7 +2517,7 @@ function AF:label(s)
 		return "DEAD"
 	elseif not Config.isElytra(s.armor and s.armor[2]) then
 		return "NO ELYTRA"
-	elseif s.elytraBroken then
+	elseif s.elytraBroken and not s.gliding then
 		return "BROKEN"
 	elseif not s.gliding then
 		return "HOP"
@@ -2534,6 +2534,7 @@ function AF:frame(s, now)
 	local speed = vel.Magnitude
 	self.simTurn = (now < self.holdUntil) and 0.15 or 0.5 -- unboosted glide turns far slower
 	local spd = State.PatrolSpeed or 1.4
+	self.inKeep = self:keepOut3(pos.X, pos.Y, pos.Z) -- already inside the safe-wall margin
 	local want
 	local instant = false
 	self.jabWanted = false
@@ -2651,7 +2652,7 @@ function AF:frame(s, now)
 		local pitch
 		if altErr > 0 then
 			-- ease the nose flat as we near cruise height: a max-pitch climb coasts past it
-			pitch = -math.min(0.5, math.max(0.08, altErr * 0.07))
+			pitch = -math.min(0.85, math.max(0.12, altErr * 0.09)) -- steep: this is the climb-out
 		else
 			pitch = math.clamp(-altErr * 0.13, 0, 0.45)
 		end
@@ -2682,6 +2683,20 @@ function AF:frame(s, now)
 		end
 	end
 
+	if self.inKeep then
+		-- took off beside the solid safe wall: go up and straight away from it
+		local edge = Config.LOBBY.SAFE_HALF - (self.inside and 1.2 or 0)
+		local ax = math.abs(pos.X) >= edge and (self.inside and -math.sign(pos.X) or math.sign(pos.X)) or 0
+		local az = math.abs(pos.Z) >= edge and (self.inside and -math.sign(pos.Z) or math.sign(pos.Z)) or 0
+		if ax ~= 0 or az ~= 0 then
+			want = BlockWorld.lookVector(math.atan2(-ax, az), -0.7)
+			instant = true
+		end
+		self.free = math.huge
+	end
+	if pos.Y < 3 then
+		self.free = math.huge -- nothing to plan around yet; the hard wall layer still guards
+	end
 	self:finish(s, now, want, spd, instant)
 end
 
@@ -2746,11 +2761,10 @@ end
 
 local function updateAutoFarm()
 	local s = hookState.state
-	-- not flying (toggled off, dead, no/broken elytra): put everything down - a
+	-- not flying (toggled off, dead, no elytra): put everything down - a
 	-- held right-click or an auto-armed slot must never outlive the autopilot
 	if not (State.PatrolOn and s and not s.dead
-		and Config.isElytra(s.armor and s.armor[2])
-		and not s.elytraBroken) then
+		and Config.isElytra(s.armor and s.armor[2])) then
 		AF.flying = false
 		patrolStandDown(s)
 		return
@@ -2785,7 +2799,7 @@ local function updateAutoFarm()
 			AF:setPhase("CRUISE", now)
 			local R = (AF.tagged and AF.inside and 30) or math.clamp(State.PatrolRadius or 47, 46, 116)
 			local gx, gz = AF:ringGoal(s, R, 0)
-			afNose(s, BlockWorld.lookVector(math.atan2(-(gx - s.pos.X), gz - s.pos.Z), -0.5), false)
+			afNose(s, BlockWorld.lookVector(math.atan2(-(gx - s.pos.X), gz - s.pos.Z), -0.9), false)
 			AF.holdUntil = 0 -- full boost the moment we leave the ground
 			if VelGov then VelGov.holdUntil = 0 end
 			return
