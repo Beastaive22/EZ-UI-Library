@@ -1898,6 +1898,7 @@ getgenv().Patrol = {
 			radius = State.PatrolRadius,
 			strikeSpeed = State.StrikeSpeed,
 			clear = AF.clear,
+			danger = AF.lastDanger, holding = AF.holdUntil > os.clock(),
 		}
 	end,
 	Stats = function()
@@ -2114,7 +2115,7 @@ end
 -- collision) * 10 - 3 PER TICK: a boosted wall touch costs ~14 of 20 HP and the
 -- boost re-accelerates into the wall every tick. A touch below 0.3 b/t is free.
 
-local AF_TURNS = { -30, 30, -60, 60, -90, 90 } -- soft-avoidance yaw offsets (degrees) from the goal
+local AF_TURNS = { 0, -30, 30, -60, 60, -90, 90 } -- soft-avoidance yaw offsets (degrees); 0 = straight, for the pure climbs
 local AF_PITCH = { 0, -0.6, -1.1 } -- 0 = the goal's own pitch, then two climb angles
 local AF_ESC = { 35, -35, 70, -70, 110, -110, 150, -150, 180 } -- hard-escape yaw offsets
 local AF_LANES = { 0, 45, -45, 90, -90, 135, -135, 180 } -- attack lanes around a target
@@ -2253,6 +2254,7 @@ function AF:emergency(s, now)
 		local b = self.box
 		b.x0, b.y0, b.z0, b.x1, b.y1, b.z1 = x - 0.3, y + 0.3, z - 0.3, x + 0.3, y + 1.6, z + 0.3
 		danger = world:collidesAny(b) or self:keepOut3(x, y, z)
+		if danger then self.lastDanger = "next-tick box / keep-out" end
 		if not danger and v1.Magnitude > 0.3 then
 			-- thin walls between here and there: centre, both sides, and low centre
 			local d = v1.Unit
@@ -2271,17 +2273,21 @@ function AF:emergency(s, now)
 			end
 			danger = wallRay(mid) or wallRay(mid + Vector3.new(rx, 0.3, rz)) or wallRay(mid - Vector3.new(rx, 0, rz))
 				or wallRay(mid - Vector3.new(0, 0.6, 0))
+			if danger then self.lastDanger = "thin wall" end
 		end
 		if not danger and speed >= 0.12 then
 			-- two ticks out along the current nose (walls only - the floor is just a
 			-- landing): react before it becomes the next tick
 			local sp = math.max(speed, 0.4)
 			danger = self:simClear(s.pos, vel, BlockWorld.lookVector(s.yaw, s.pitch), sp, 2, 0.05, 0.35) < sp * 1.8
+			if danger then self.lastDanger = "two ticks ahead" end
 		end
 	end
 	if not danger then
+		self.lastDanger = nil
 		return nil
 	end
+	self.lastDanger = self.lastDanger or "scraped"
 	local headYaw = speed >= 0.12 and math.atan2(-vel.X, vel.Z) or s.yaw
 	local best, bestScore = nil, -1e9
 	for _, turn in ipairs(AF_ESC) do
@@ -2295,6 +2301,7 @@ function AF:emergency(s, now)
 	end
 	if best then
 		self.evadeUntil = now + 0.4
+		self.lastDanger = (self.lastDanger or "?") .. " -> hard turn"
 		return best
 	end
 	-- boxed in: brake below the crash threshold (a wall touch under 0.3 b/t is free)
@@ -2306,6 +2313,7 @@ function AF:emergency(s, now)
 	if now - self.brakeAt > 0.5 then
 		self.brakeAt = now
 		self.stats.brakes += 1
+		self.lastDanger = (self.lastDanger or "?") .. " -> brake"
 		patrolDbg.note, patrolDbg.noteAt = "boxed in - braking", now
 	end
 	return nil
@@ -2703,8 +2711,14 @@ function AF:finish(s, now, want, spd, instant)
 			end)
 		end
 	end
-	-- slow down when the way ahead is short: (clear - 2) / 6 blocks per tick
-	self:speedTo(s, math.min(spd, math.clamp((clear - 2) / 6, 0.5, 3)), now)
+	-- slow down when a WALL is close ahead: (clear - 2) / 6 blocks per tick. The floor
+	-- does not count (lift 0.35): near the ground it is always "ahead", and holding
+	-- the boost there is what kept the first live runs from ever taking off.
+	local cap = 3
+	if clear < 1e8 then
+		cap = math.clamp((self:simClear(s.pos, s.vel, dir, math.max(s.vel.Magnitude, 0.6), self.planTicks, self.margin, 0.35) - 2) / 6, 0.5, 3)
+	end
+	self:speedTo(s, math.min(spd, cap), now)
 end
 
 local function feedPatrolDbg()
@@ -2749,7 +2763,7 @@ local function updateAutoFarm()
 	AF.tagged = s.combatTagged == true
 	AF.inside = Config.LOBBY.inSafe(s.pos)
 
-	if not s.gliding then
+	if s.onGround or not s.gliding then -- a stale gliding flag means nothing while grounded
 		-- force-refly: airborne + not gliding = re-engage. Works through the combat
 		-- lock (the game only gates the jump edge, never resets the flag mid-air). On
 		-- the ground the game force-clears gliding every tick, so hop instead and
@@ -2766,13 +2780,14 @@ local function updateAutoFarm()
 				end)
 			end)
 		end
-		if not s.gliding then
+		if s.onGround or not s.gliding then
 			-- waiting for the glide to catch: nose up toward the ring
 			AF:setPhase("CRUISE", now)
 			local R = (AF.tagged and AF.inside and 30) or math.clamp(State.PatrolRadius or 47, 46, 116)
 			local gx, gz = AF:ringGoal(s, R, 0)
 			afNose(s, BlockWorld.lookVector(math.atan2(-(gx - s.pos.X), gz - s.pos.Z), -0.5), false)
-			AF:speedTo(s, 0.9, now)
+			AF.holdUntil = 0 -- full boost the moment we leave the ground
+			if VelGov then VelGov.holdUntil = 0 end
 			return
 		end
 	end
