@@ -2592,6 +2592,8 @@ function AF:frame(s, now)
 				local toAim = Vector3.new(pred.X, pred.Y + 0.9, pred.Z) - eye
 				local remaining = toAim.Magnitude
 				local horizRem = math.sqrt(toAim.X * toAim.X + toAim.Z * toAim.Z)
+				local toNow = Vector3.new(tp.X, tp.Y + 0.9, tp.Z) - eye -- the lead is only for aiming
+				local distNow = toNow.Magnitude
 				self.targetDist = remaining
 				patrolArmSpear(s)
 				spd = State.StrikeSpeed or 1.7
@@ -2600,7 +2602,9 @@ function AF:frame(s, now)
 					self:endStrike(s, "flew past")
 				elseif now - self.startAt > 2.6 then
 					self:endStrike(s, "strike timed out")
-				elseif remaining > 2.8 and not self:lineClear(eye, eye + toAim * (1 - 0.7 / remaining), 0.1) then
+				elseif distNow > 3 and BlockWorld.raycast(BlockGrid.shared().world, eye, toNow.Unit, distNow - 0.6) then
+					-- a thin ray to where the target IS: the spear only needs that line. A fat box to the
+					-- predicted point aborted every live strike (the lead lands the point in nearby blocks)
 					self:endStrike(s, "line to the target blocked")
 				elseif remaining > 6.5 then
 					-- straight run to the pass point (the line was verified clear at hand-off), spear held out
