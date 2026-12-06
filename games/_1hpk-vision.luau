@@ -170,12 +170,25 @@ local function render(dbg, s, block, ringH, cruise, enabled)
 	}
 	local perSide = PATH_SEGS / 4
 	local idx = 0
+	local px, pz = s.pos.X * block, s.pos.Z * block
+	local maxSeg = 45 * block
+	local maxSeg2 = maxSeg * maxSeg
 	for c = 1, 4 do
 		local a = corners[c]
 		local b = corners[c % 4 + 1]
 		for k = 0, perSide - 1 do
 			idx += 1
-			drawLine(cam, objs.path[idx], a:Lerp(b, k / perSide), a:Lerp(b, (k + 1) / perSide))
+			local l = objs.path[idx]
+			local p1 = a:Lerp(b, k / perSide)
+			local p2 = a:Lerp(b, (k + 1) / perSide)
+			-- only draw ring segments near the player: distant segments cross the
+			-- view as meaningless lines when you are flying on the path yourself
+			local mx, mz = (p1.X + p2.X) * 0.5, (p1.Z + p2.Z) * 0.5
+			if (mx - px) * (mx - px) + (mz - pz) * (mz - pz) <= maxSeg2 then
+				drawLine(cam, l, p1, p2)
+			else
+				l.Visible = false
+			end
 		end
 	end
 	-- flown trail

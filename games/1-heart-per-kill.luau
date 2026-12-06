@@ -581,22 +581,51 @@ end
 -- both farm, and anything inside the safe zone is skipped (all damage is
 -- blocked in there, so chasing in is wasted flight). Not crosshair-based: the
 -- autopilot has no aim. The training dummy is skipped too (no loot).
+-- does the 2D segment cross the closed safe-zone box? Sampled because the box
+-- is convex and segments are short; margin keeps us off the wall itself.
+local function crossesSafeBox(x1, z1, x2, z2, margin)
+	local h = 44 + (margin or 2)
+	for i = 0, 8 do
+		local t = i / 8
+		local x = x1 + (x2 - x1) * t
+		local z = z1 + (z2 - z1) * t
+		if math.abs(x) <= h and math.abs(z) <= h then
+			return true
+		end
+	end
+	return false
+end
+
+-- sweep params for the workspace ray (catches non-block obstacles like the
+-- combat safe-zone wall, which is a Part and invisible to the block ray)
+local sweepParams = RaycastParams.new()
+sweepParams.FilterType = Enum.RaycastFilterType.Exclude
+
 local function patrolAcquire()
 	local best, bestDist = nil, math.huge
 	local s = hookState.state
+	if not s or not s.pos then
+		return nil
+	end
+	local tagged = s.combatTagged
 	for rig in pairs(ActiveESP) do
 		if rig and rig.Parent and not isDead(rig) then
 			local info = rigInfo(rig)
 			if not info.isLocal and info.uid ~= -1 then
 				local part = rig:FindFirstChild("Torso") or rig:FindFirstChild("Head") or rigAnchor(rig)
-				if part and s and s.pos then
+				if part and s.pos then
 					local bp = part.Position / BLOCK
 					local safe = Config.LOBBY and Config.LOBBY.inSafe and Config.LOBBY.inSafe(bp)
 					if not safe then
-						local d = (bp - s.pos).Magnitude
-						if d < bestDist then
-							bestDist = d
-							best = rig
+						-- tagged: a target whose straight path crosses the closed
+						-- safe wall is unreachable - the wall is solid and leaving
+						-- the safe zone counts as a death
+						if not (tagged and crossesSafeBox(s.pos.X, s.pos.Z, bp.X, bp.Z, 2)) then
+							local d = (bp - s.pos).Magnitude
+							if d < bestDist then
+								bestDist = d
+								best = rig
+							end
 						end
 					end
 				end
@@ -1780,6 +1809,7 @@ end
 local patrolPauseUntil = 0 -- seconds to keep orbiting after a strike before reacquiring
 local patrolStruckAt = nil -- os.clock() when the current pass entered strike range
 local patrolSwoopAt = nil -- os.clock() when the current swoop started
+local patrolStuckAt = nil -- os.clock() when we last were pressed at zero speed
 local patrolBrokenWarned = false -- one-shot notify when the elytra durability dies
 local nextGroundHop = 0 -- ground-escape jump throttle
 
@@ -1989,6 +2019,25 @@ table.insert(Connections, RunService.RenderStepped:Connect(function()
 			end)
 		end
 
+		-- stuck detector: pressed against something at zero speed while gliding
+		-- (the closed safe wall, a structure) -> drop the pass, retry from cruise
+		if s.gliding and s.vel and s.vel.Magnitude < 0.25 then
+			patrolStuckAt = patrolStuckAt or now
+			if now - patrolStuckAt > 0.6 then
+				patrolStuckAt = nil
+				State.LockActive = false
+				LockedRig = nil
+				patrolDisarmSpear(s)
+				patrolStruckAt = nil
+				patrolPauseUntil = now + 1.5
+				patrolDbg.state = "PEEL"
+				patrolDbg.note = "stuck on something - retrying from cruise"
+				patrolDbg.noteAt = now
+			end
+		else
+			patrolStuckAt = nil
+		end
+
 		if locked then
 			patrolDbg.state = "SWOOP"
 			patrolDbg.tgt = LockedRig
@@ -2065,6 +2114,14 @@ table.insert(Connections, RunService.RenderStepped:Connect(function()
 					pauseAfter = 1.5
 					peelWhy = s.combatTagged and "target ran into the CLOSED safe zone - dropped" or "target ran into the safe zone - dropped"
 				end
+			end
+			-- tagged: if the path to the target now crosses the closed safe wall,
+			-- give up the pass (the target ran to the far side of the zone)
+			if not peel and s.combatTagged and anchor and s.pos
+				and crossesSafeBox(s.pos.X, s.pos.Z, anchor.Position.X / BLOCK, anchor.Position.Z / BLOCK, 2) then
+				peel = true
+				pauseAfter = 1.5
+				peelWhy = "path to target crosses the closed safe wall - dropped"
 			end
 			-- bounded swoop: a pass that bleeds low without reaching strike
 				-- range gets cut - retry from cruise with a fresh intercept.
@@ -2204,6 +2261,18 @@ table.insert(Connections, RunService.RenderStepped:Connect(function()
 						wantPitch = -0.7
 						blend = 0.3
 						patrolFlareUntil = now + 0.3
+					end
+					-- workspace sweep: non-block obstacles the block ray cannot see
+					-- (the combat safe-zone wall is a Part, not a block)
+					local char = LocalPlayer.Character
+					if char then
+						sweepParams.FilterDescendantsInstances = { char }
+						local wh = workspace:Raycast(eyeBlock * BLOCK, fwdDir * speed * 20 * BLOCK, sweepParams)
+						if wh and wh.Distance <= speed * 6 * BLOCK then
+							wantPitch = -0.7
+							blend = 0.3
+							patrolFlareUntil = now + 0.3
+						end
 					end
 				end
 				s.pitch = s.pitch + (wantPitch - s.pitch) * blend
