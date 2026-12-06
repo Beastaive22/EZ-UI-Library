@@ -17,6 +17,7 @@ local STATE_COLORS = {
 	PEEL = Color3.fromRGB(255, 230, 90),
 	PAUSE = Color3.fromRGB(170, 170, 185),
 	TRANSIT = Color3.fromRGB(120, 200, 140),
+	CLIMB = Color3.fromRGB(140, 220, 255),
 	PULL = Color3.fromRGB(255, 230, 90),
 	ESCAPE = Color3.fromRGB(200, 170, 255),
 	HOP = Color3.fromRGB(200, 130, 255),

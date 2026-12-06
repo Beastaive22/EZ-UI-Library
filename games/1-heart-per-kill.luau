@@ -2172,18 +2172,18 @@ function AF:simClear(pos, vel, dir, speed, ticks, margin, lift)
 		local step = math.sqrt(vx * vx + vy * vy + vz * vz)
 		travelled += step
 		if self:blocked(nx, ny, nz, margin, lift) then
-			return travelled - step
+			return travelled - step, true
 		end
 		if step > 0.7 then
 			-- thin walls between two samples
 			local hit = BlockWorld.raycast(world, Vector3.new(px, py + 0.9, pz), Vector3.new(vx, vy, vz).Unit, step + 0.3)
 			if hit then
-				return travelled - step + hit
+				return travelled - step + hit, true
 			end
 		end
 		px, py, pz = nx, ny, nz
 	end
-	return travelled
+	return travelled, false
 end
 
 function AF:lineClear(a, b, margin)
@@ -2265,10 +2265,12 @@ function AF:emergency(s, now)
 				rx, rz = 0, 0
 			end
 			local mid = s.pos + Vector3.new(0, 0.9, 0)
-			danger = BlockWorld.raycast(world, mid, d, reach) ~= nil
-				or BlockWorld.raycast(world, mid + Vector3.new(rx, 0.3, rz), d, reach) ~= nil
-				or BlockWorld.raycast(world, mid - Vector3.new(rx, 0, rz), d, reach) ~= nil
-				or BlockWorld.raycast(world, mid - Vector3.new(0, 0.6, 0), d, reach) ~= nil
+			local function wallRay(origin)
+				local hit = BlockWorld.raycast(world, origin, d, reach)
+				return hit ~= nil and (origin + d * hit).Y > y + 0.3 -- at/below the feet is a landing, not a wall
+			end
+			danger = wallRay(mid) or wallRay(mid + Vector3.new(rx, 0.3, rz)) or wallRay(mid - Vector3.new(rx, 0, rz))
+				or wallRay(mid - Vector3.new(0, 0.6, 0))
 		end
 		if not danger and speed >= 0.12 then
 			-- two ticks out along the current nose (walls only - the floor is just a
@@ -2284,9 +2286,10 @@ function AF:emergency(s, now)
 	local best, bestScore = nil, -1e9
 	for _, turn in ipairs(AF_ESC) do
 		local dir = BlockWorld.lookVector(headYaw + math.rad(turn), -0.2)
-		local c = self:simClear(s.pos, vel, dir, math.clamp(speed, 0.4, 1.2), 4, 0.05)
+		local sim = math.clamp(speed, 0.4, 1.2)
+		local c, blocked = self:simClear(s.pos, vel, dir, sim, 4, 0.05)
 		local score = c - math.abs(turn) * 0.02
-		if c > 3.2 and score > bestScore then
+		if not blocked and score > bestScore then -- clear for the whole 4-tick look-ahead, however short
 			best, bestScore = dir, score
 		end
 	end
@@ -2510,6 +2513,8 @@ function AF:label(s)
 		return "BROKEN"
 	elseif not s.gliding then
 		return "HOP"
+	elseif self.phase == "CRUISE" and s.pos.Y < math.max(4, (State.PatrolAltitude or 14) * 0.45) then
+		return "CLIMB"
 	elseif self.tagged and self.inside then
 		return "TRAPPED"
 	end
@@ -2648,7 +2653,8 @@ function AF:frame(s, now)
 		if self.toCorner < 4.2 + speed then
 			spd = math.min(spd, (self.tagged and not self.inside) and 1.0 or 1.3)
 		end
-		if now >= P.pauseUntil and now >= self.nextAcquire then
+		local climbAlt = math.max(4, (State.PatrolAltitude or 14) * 0.45) -- no strikes from ankle height
+		if pos.Y >= climbAlt and now >= P.pauseUntil and now >= self.nextAcquire then
 			self.nextAcquire = now + 0.25
 			local target, snap = self:acquire(s, now)
 			if target then
