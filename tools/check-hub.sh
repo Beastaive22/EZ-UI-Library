@@ -35,7 +35,7 @@ fi
 # Modules that are deliberately NOT in the catalog: dev diagnostics you reach
 # with getgenv().EZHubForceGame = "<slug>". They still need a game guard, but
 # they are not shown to users, so they are exempt from check 1.
-EXTRAS="levelmoba-kill-aura levelmoba-combat-capture 1hpk-vision"
+EXTRAS="levelmoba-kill-aura levelmoba-combat-capture _1hpk-vision"
 
 is_extra() {
 	printf '%s\n' $EXTRAS | grep -qx "$1"
