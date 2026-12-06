@@ -76,6 +76,7 @@ local State = {
 	PatrolAltitude = 14, -- cruise altitude above the ground plane (blocks; the wall tops out ~18)
 	PatrolRadius = 47, -- half-side of the square patrol path (blocks; hugs the safe-zone wall at 44)
 	PatrolSpeed = 1.4, -- governor target while cruising (b/t; swoops use Dive Speed)
+	PatrolVision = false, -- debug overlay: ring path, trail, rays, target, thoughts panel
 	ComboStormbreaker = false, -- OFF = aim-only with the Stormbreaker (keeps manual charge tech)
 	AutoTrashOn = false, -- auto-drop selected trash items from the inventory
 	AutoTotem = false, -- auto-equip totem_of_undying into the offhand
@@ -605,6 +606,262 @@ local function patrolAcquire()
 	return best
 end
 
+-- PATROL VISION --------------------------------------------------------------
+-- Debug overlay: planned ring path, flown trail, the real collision rays, the
+-- target + strike ring, and a "thoughts" panel (state machine + the reason for
+-- the last decision). Fixed Drawing pool built once, updated per frame.
+local patrolDbg = {
+	state = "OFF", note = "-", noteAt = 0,
+	tgt = nil, tgtBot = false, tdist = 0,
+	alt = 0, speed = 0, held = nil, stance = false,
+	ringH = 0, arc = 0, arcTotal = 0,
+	downHit = nil, fwdHit = nil, fwdDir = nil, aim = nil,
+	kills = 0,
+}
+
+local visionObjs = nil
+local visionTrail = {}
+local visionLastSample = 0
+local VISION_PATH_SEGS = 40
+local VISION_TRAIL_MAX = 60
+
+local function visionDestroy()
+	if not visionObjs then
+		return
+	end
+	for _, d in ipairs(visionObjs.pool) do
+		pcall(function()
+			d:Remove()
+		end)
+	end
+	visionObjs = nil
+	visionTrail = {}
+end
+
+local function visionLine(color, thickness, transparency)
+	local d = Drawing.new("Line")
+	d.Color = color
+	d.Thickness = thickness
+	d.Transparency = transparency or 1
+	d.Visible = false
+	table.insert(visionObjs.pool, d)
+	return d
+end
+
+local function visionBuildPool()
+	local objs = { pool = {}, path = {}, trail = {}, texts = {} }
+	for _ = 1, VISION_PATH_SEGS do
+		table.insert(objs.path, visionLine(Color3.fromRGB(80, 190, 255), 1, 0.55))
+	end
+	for _ = 1, VISION_TRAIL_MAX do
+		table.insert(objs.trail, visionLine(Color3.fromRGB(110, 255, 170), 1, 0.5))
+	end
+	objs.rayDown = visionLine(Color3.fromRGB(255, 110, 110), 2)
+	objs.rayFwd = visionLine(Color3.fromRGB(255, 200, 80), 2)
+	objs.tgtLine = visionLine(Color3.fromRGB(255, 80, 80), 2)
+	objs.aimLine = visionLine(Color3.fromRGB(255, 255, 110), 1)
+	objs.tgtRing = Drawing.new("Circle")
+	objs.tgtRing.Thickness = 2
+	objs.tgtRing.NumSides = 24
+	objs.tgtRing.Filled = false
+	objs.tgtRing.Color = Color3.fromRGB(255, 80, 80)
+	objs.tgtRing.Visible = false
+	table.insert(objs.pool, objs.tgtRing)
+	objs.aimDot = Drawing.new("Circle")
+	objs.aimDot.Thickness = 1
+	objs.aimDot.NumSides = 12
+	objs.aimDot.Filled = false
+	objs.aimDot.Radius = 5
+	objs.aimDot.Color = Color3.fromRGB(255, 255, 110)
+	objs.aimDot.Visible = false
+	table.insert(objs.pool, objs.aimDot)
+	for _ = 1, 9 do
+		local t = Drawing.new("Text")
+		t.Size = 14
+		t.Center = false
+		t.Outline = true
+		t.Color = Color3.fromRGB(235, 235, 245)
+		t.Visible = false
+		table.insert(objs.texts, t)
+		table.insert(objs.pool, t)
+	end
+	return objs
+end
+
+local function visionBuild()
+	-- all-or-nothing: a half-built pool would error every frame in the renderer
+	if visionObjs or not (Drawing and Drawing.new) then
+		return
+	end
+	local ok, objs = pcall(visionBuildPool)
+	if ok and objs then
+		visionObjs = objs
+	end
+end
+
+local STATE_COLORS = {
+	CRUISE = Color3.fromRGB(90, 200, 255),
+	SWOOP = Color3.fromRGB(255, 170, 60),
+	STRIKE = Color3.fromRGB(255, 80, 80),
+	PEEL = Color3.fromRGB(255, 230, 90),
+	PAUSE = Color3.fromRGB(170, 170, 185),
+	HOP = Color3.fromRGB(200, 130, 255),
+	TRAPPED = Color3.fromRGB(255, 60, 60),
+	DEAD = Color3.fromRGB(150, 150, 150),
+	["NO ELYTRA"] = Color3.fromRGB(150, 150, 150),
+	BROKEN = Color3.fromRGB(255, 100, 100),
+	OFF = Color3.fromRGB(150, 150, 150),
+}
+
+local function visionProject(cam, wp)
+	local sp = cam:WorldToViewportPoint(wp)
+	if sp.Z <= 0 then
+		return nil
+	end
+	return Vector2.new(sp.X, sp.Y)
+end
+
+local function visionDrawLine(cam, line, a, b)
+	local sa = visionProject(cam, a)
+	if not sa then
+		line.Visible = false
+		return
+	end
+	local sb = visionProject(cam, b)
+	if not sb then
+		line.Visible = false
+		return
+	end
+	line.From = sa
+	line.To = sb
+	line.Visible = true
+end
+
+local function patrolVisionRender()
+	if not State.PatrolVision then
+		if visionObjs then
+			visionDestroy()
+		end
+		return
+	end
+	if not (Drawing and Drawing.new) then
+		return
+	end
+	visionBuild()
+	if not visionObjs then
+		return
+	end
+	local cam = workspace.CurrentCamera
+	if not cam then
+		return
+	end
+	local s = hookState.state
+	local now = os.clock()
+	-- flown trail sampling
+	if s and s.pos and now - visionLastSample > 0.1 then
+		local wp = s.pos * BLOCK
+		local last = visionTrail[#visionTrail]
+		if not last or (wp - last).Magnitude > BLOCK * 0.5 then
+			table.insert(visionTrail, wp)
+			if #visionTrail > VISION_TRAIL_MAX then
+				table.remove(visionTrail, 1)
+			end
+			visionLastSample = now
+		end
+	end
+	for _, l in ipairs(visionObjs.trail) do
+		l.Visible = false
+	end
+	for _, l in ipairs(visionObjs.path) do
+		l.Visible = false
+	end
+	visionObjs.rayDown.Visible = false
+	visionObjs.rayFwd.Visible = false
+	visionObjs.tgtLine.Visible = false
+	visionObjs.aimLine.Visible = false
+	visionObjs.tgtRing.Visible = false
+	visionObjs.aimDot.Visible = false
+	for _, t in ipairs(visionObjs.texts) do
+		t.Visible = false
+	end
+	if not (s and s.pos) then
+		return
+	end
+	local eyeW = (s.pos + Vector3.new(0, s.eyeHeight or 1.62, 0)) * BLOCK
+	-- planned ring path: the square at cruise altitude
+	local H = math.clamp(State.PatrolRadius or 47, 46, 116) * BLOCK
+	local pathY = (State.PatrolAltitude or 14) * BLOCK
+	local corners = {
+		Vector3.new(-H, pathY, -H), Vector3.new(H, pathY, -H),
+		Vector3.new(H, pathY, H), Vector3.new(-H, pathY, H),
+	}
+	local segsPerSide = VISION_PATH_SEGS / 4
+	local segIdx = 0
+	for c = 1, 4 do
+		local a = corners[c]
+		local b = corners[c % 4 + 1]
+		for k = 0, segsPerSide - 1 do
+			segIdx += 1
+			visionDrawLine(cam, visionObjs.path[segIdx], a:Lerp(b, k / segsPerSide), a:Lerp(b, (k + 1) / segsPerSide))
+		end
+	end
+	-- flown trail
+	for i = 2, #visionTrail do
+		visionDrawLine(cam, visionObjs.trail[i - 1], visionTrail[i - 1], visionTrail[i])
+	end
+	-- the real rays
+	if patrolDbg.downHit then
+		visionDrawLine(cam, visionObjs.rayDown, s.pos * BLOCK, (s.pos + Vector3.new(0, -math.min(patrolDbg.downHit, 40), 0)) * BLOCK)
+	end
+	if patrolDbg.fwdHit and patrolDbg.fwdDir then
+		local o = (s.pos + Vector3.new(0, s.eyeHeight or 1.62, 0)) * BLOCK
+		visionDrawLine(cam, visionObjs.rayFwd, o, o + patrolDbg.fwdDir * math.min(patrolDbg.fwdHit, 40) * BLOCK)
+	end
+	-- aim point on the ring
+	if patrolDbg.aim then
+		visionDrawLine(cam, visionObjs.aimLine, eyeW, patrolDbg.aim)
+		local sap = visionProject(cam, patrolDbg.aim)
+		if sap then
+			visionObjs.aimDot.Position = sap
+			visionObjs.aimDot.Visible = true
+		end
+	end
+	-- target line + strike ring
+	if patrolDbg.tgt and patrolDbg.tgt.Parent then
+		local anchor = patrolDbg.tgt:FindFirstChild("Torso") or patrolDbg.tgt:FindFirstChild("Head")
+		if anchor then
+			visionDrawLine(cam, visionObjs.tgtLine, eyeW, anchor.Position)
+			local tsp = visionProject(cam, anchor.Position)
+			if tsp then
+				visionObjs.tgtRing.Position = tsp
+				visionObjs.tgtRing.Radius = math.clamp(2600 / math.max(patrolDbg.tdist, 1), 10, 70)
+				visionObjs.tgtRing.Visible = true
+			end
+		end
+	end
+	-- thoughts panel
+	local lines = {
+		("PATROL: %s"):format(patrolDbg.state),
+		("tgt: %s%s"):format(patrolDbg.tgt and patrolDbg.tgt.Name or "-", patrolDbg.tgt and patrolDbg.tgtBot and " [BOT]" or ""),
+		("dist %s  alt %.1f/%d  spd %.2f"):format(patrolDbg.tgt and ("%.1fb"):format(patrolDbg.tdist) or "-", patrolDbg.alt, State.PatrolAltitude or 14, patrolDbg.speed),
+		("ring %db  arc %d%%"):format(patrolDbg.ringH, patrolDbg.arcTotal > 0 and math.floor(patrolDbg.arc / patrolDbg.arcTotal * 100 + 0.5) or 0),
+		("ray-down %s  ray-fwd %s"):format(patrolDbg.downHit and ("%.1fb"):format(patrolDbg.downHit) or "clear", patrolDbg.fwdHit and ("%.1fb"):format(patrolDbg.fwdHit) or "clear"),
+		("held %s  stance %s"):format(tostring(patrolDbg.held), patrolDbg.stance and "ON" or "off"),
+		("kills %d"):format(patrolDbg.kills),
+		("> %s"):format(patrolDbg.note),
+	}
+	local panelX = cam.ViewportSize and (cam.ViewportSize.X - 260) or 14
+	for i, t in ipairs(visionObjs.texts) do
+		local txt = lines[i]
+		if txt then
+			t.Text = txt
+			t.Position = Vector2.new(panelX, 140 + (i - 1) * 17)
+			t.Color = (i == 1) and (STATE_COLORS[patrolDbg.state] or t.Color) or t.Color
+			t.Visible = true
+		end
+	end
+end
+
 -- GUI ------------------------------------------------------------------------
 
 
@@ -873,6 +1130,14 @@ end })
 farmSec:AddSlider("PatrolAltitude", { Text = "Cruise Altitude", Min = 6, Max = 17, Increment = 1, Default = State.PatrolAltitude, Suffix = " blocks", Tooltip = "Height held while orbiting - the outer wall tops out around 18 blocks", Callback = function(v) State.PatrolAltitude = v end })
 farmSec:AddSlider("PatrolRadius", { Text = "Patrol Ring", Min = 46, Max = 116, Increment = 1, Default = State.PatrolRadius, Suffix = " blocks", Tooltip = "Half-side of the square patrol path - 47 hugs the safe-zone wall (safe zone ends at 44, damage is blocked inside it), higher = wider loops toward the outer ring", Callback = function(v) State.PatrolRadius = v end })
 farmSec:AddSlider("PatrolSpeed", { Text = "Cruise Speed", Min = 0.6, Max = 2, Increment = 0.05, Default = State.PatrolSpeed, Suffix = " b/t", Tooltip = "Governor target while orbiting - swoops still use the Dive Speed slider", Callback = function(v) State.PatrolSpeed = v end })
+farmSec:AddToggle("PatrolVision", { Text = "Patrol Vision (debug)", Default = State.PatrolVision, Tooltip = "Live overlay: the planned ring path, your flown trail, the actual collision rays, the target + strike ring, and the patrol's state machine with the reason for every decision", Callback = function(v)
+	State.PatrolVision = v
+	if not v then
+		visionDestroy()
+	elseif not (Drawing and Drawing.new) then
+		EZ:Notify({ Title = "Patrol Vision", Content = "Drawing is not available in this executor", Type = "error", Duration = 4 })
+	end
+end })
 
 local invSec = farmTab:AddSection("Inventory")
 local trashHandle = invSec:AddToggle("AutoTrash", { Text = "Auto Trash", Default = State.AutoTrashOn, Tooltip = "Throws out every stack of the selected items as it appears (drops are refused in the lobby)", Callback = function(v) State.AutoTrashOn = v end })
@@ -1345,6 +1610,7 @@ local function unloadAll()
 		if releaseStance then releaseStance(true) end
 		State.FarmOn = false
 		State.PatrolOn = false
+		visionDestroy()
 	LockedRig = nil
 
 	-- restore the game's camera function
@@ -1667,6 +1933,9 @@ getgenv().Patrol = {
 	Speed = function(n)
 		State.PatrolSpeed = math.clamp(tonumber(n) or 1.4, 0.6, 2)
 	end,
+	Vision = function(v)
+		visionHandle:Set(v ~= false)
+	end,
 	Info = function()
 		local s = hookState.state
 		return {
@@ -1680,9 +1949,13 @@ getgenv().Patrol = {
 			target = (State.LockActive and LockedRig and LockedRig.Parent) and LockedRig.Name or nil,
 			stance = stanceOn or patrolStanceHeld or false,
 			useSlot = s and s.useSlot or nil,
+			vision = State.PatrolVision,
 			cruise = State.PatrolAltitude,
 			radius = State.PatrolRadius,
 		}
+	end,
+	Dbg = function()
+		return patrolDbg
 	end,
 }
 
@@ -1866,6 +2139,34 @@ table.insert(Connections, RunService.RenderStepped:Connect(function()
 		end
 	end
 
+	-- patrol debug feed for the vision overlay
+	patrolDbg.ringH = State.PatrolRadius or 47
+	patrolDbg.held = hookState.state and hookState.state.hotbar and hookState.state.hotbar[hookState.state.heldSlot or 0] or nil
+	patrolDbg.stance = stanceOn or patrolStanceHeld or false
+	patrolDbg.downHit = nil
+	patrolDbg.fwdHit = nil
+	patrolDbg.fwdDir = nil
+	patrolDbg.aim = nil
+	patrolDbg.tgt = nil
+	patrolDbg.tdist = 0
+	patrolDbg.arc = 0
+	patrolDbg.arcTotal = 0
+	if hookState.state and hookState.state.pos then
+		patrolDbg.alt = hookState.state.pos.Y
+		patrolDbg.speed = hookState.state.vel and hookState.state.vel.Magnitude or 0
+	end
+	patrolDbg.state = State.PatrolOn and "CRUISE" or "OFF"
+	if State.PatrolOn then
+		local st0 = hookState.state
+		if not st0 or st0.dead then
+			patrolDbg.state = "DEAD"
+		elseif not Config.isElytra(st0.armor and st0.armor[2]) then
+			patrolDbg.state = "NO ELYTRA"
+		elseif st0.elytraBroken then
+			patrolDbg.state = "BROKEN"
+		end
+	end
+
 	-- elytra patrol: ride the square arena wall at cruise altitude, swoop on the
 	-- first live target, strike with the spear (stance + lunge-jab + contact
 	-- impale), peel off back to cruise. Floor safety in layers: altitude-hold
@@ -1894,6 +2195,9 @@ table.insert(Connections, RunService.RenderStepped:Connect(function()
 		end
 		if s.onGround and now >= nextGroundHop then
 			nextGroundHop = now + 0.6
+			patrolDbg.state = "HOP"
+			patrolDbg.note = "on the floor - hopping + forcing the glide"
+			patrolDbg.noteAt = now
 			pcall(function()
 				local VIM = game:GetService("VirtualInputManager")
 				VIM:SendKeyEvent(true, Enum.KeyCode.Space, false, game)
@@ -1904,6 +2208,8 @@ table.insert(Connections, RunService.RenderStepped:Connect(function()
 		end
 
 		if locked then
+			patrolDbg.state = "SWOOP"
+			patrolDbg.tgt = LockedRig
 			-- arm the spear every frame (idempotent) so the stance/jab can engage
 			patrolArmSpear(s)
 			-- swoop maintenance: kill releases; the floor guard aborts a doomed
@@ -1912,49 +2218,70 @@ table.insert(Connections, RunService.RenderStepped:Connect(function()
 			local anchor = LockedRig:FindFirstChild("Torso") or rigAnchor(LockedRig)
 			local eye2 = eyePosition()
 			local distB = anchor and eye2 and ((anchor.Position - eye2).Magnitude / BLOCK) or math.huge
+			patrolDbg.tdist = distB
 			local ground = s.pos and BlockWorld.raycast(BlockGrid.shared().world, s.pos, Vector3.new(0, -1, 0), 40)
+			patrolDbg.downHit = ground
 			-- forward ray on the swoop too: imminent impact feeds the lock's flare
 			-- (works even with ComboFlare off) instead of eating a wall mid-dive
 			if s.vel and s.vel.Magnitude > 0.3 and s.pos then
 				local eyeBlock = s.pos + Vector3.new(0, s.eyeHeight or 1.62, 0)
 				local speed = s.vel.Magnitude
-				local hit = BlockWorld.raycast(BlockGrid.shared().world, eyeBlock, s.vel.Unit, speed * 20)
+				local fwdDir = s.vel.Unit
+				local hit = BlockWorld.raycast(BlockGrid.shared().world, eyeBlock, fwdDir, speed * 20)
+				patrolDbg.fwdHit = hit
+				patrolDbg.fwdDir = fwdDir
 				if hit and hit <= speed * 4 then
 					patrolFlareUntil = now + 0.3
 				end
 			end
 			local peel = false
 			local pauseAfter = 1.2
+			local peelWhy = nil
 			if isDead(LockedRig) then
 				peel = true
 				pauseAfter = State.FarmClimb or 2
+				peelWhy = "KILL confirmed on " .. LockedRig.Name
+				patrolDbg.kills += 1
 			elseif ground and ground < 1.8 then
 				-- a dive at a ground target is SUPPOSED to lose altitude - only
 				-- abort when the floor is actually about to eat us (crash damage)
 				peel = true
 				pauseAfter = 1
+				peelWhy = ("floor abort - ground %.1fb below"):format(ground)
 			else
-				if distB <= 4.3 then
+				if distB <= 4.5 then
+					if not patrolStruckAt then
+						patrolDbg.state = "STRIKE"
+					end
 					patrolStruckAt = patrolStruckAt or now
 				end
 				if patrolStruckAt and s.vel and anchor and eye2 then
 					local toT = anchor.Position - eye2
 					if toT:Dot(s.vel) < 0 and distB > 2 then
 						peel = true -- flew PAST the target (contact range is ~1.2) - break off
+						peelWhy = "flew past the target"
 					end
 				end
 				if patrolStruckAt and now - patrolStruckAt > 0.9 then
 					peel = true
+					peelWhy = "strike window over - no connect"
 				end
-				-- safe zone: all damage is blocked inside - if we drift in or the
-			-- target runs in, drop the fight immediately
-			if not peel and s.pos and Config.LOBBY and Config.LOBBY.inSafe then
+				-- safe zone: while combat-tagged it is CLOSED (leaving = death), so the
+			-- response depends on the tag; untagged we simply bail out
+			if s.pos and Config.LOBBY and Config.LOBBY.inSafe then
 				if Config.LOBBY.inSafe(s.pos) then
 					peel = true
-					pauseAfter = 1.5
+					if s.combatTagged then
+						pauseAfter = 0.3
+						peelWhy = "in the closed safe zone - holding inside until the tag expires"
+					else
+						pauseAfter = 1.5
+						peelWhy = "drifted into the safe zone - bailing"
+					end
 				elseif anchor and Config.LOBBY.inSafe(anchor.Position / BLOCK) then
 					peel = true
 					pauseAfter = 1.5
+					peelWhy = s.combatTagged and "target ran into the CLOSED safe zone - dropped" or "target ran into the safe zone - dropped"
 				end
 			end
 			-- bounded swoop: a pass that bleeds low without reaching strike
@@ -1965,9 +2292,11 @@ table.insert(Connections, RunService.RenderStepped:Connect(function()
 					if distB > 8 and anchor and s.pos and s.pos.Y < anchor.Position.Y / BLOCK + 2 then
 						peel = true
 						pauseAfter = 1.2
+						peelWhy = "chase went low and long - retrying from cruise"
 					elseif now - (patrolSwoopAt or now) > 6 then
 						peel = true
 						pauseAfter = 1
+						peelWhy = "pass timed out - retrying"
 					end
 				end
 			-- strike: patrol drives the spear itself (independent of the
@@ -1998,6 +2327,9 @@ table.insert(Connections, RunService.RenderStepped:Connect(function()
 			end
 			end
 			if peel then
+				patrolDbg.state = "PEEL"
+				patrolDbg.note = peelWhy or "peeling off"
+				patrolDbg.noteAt = now
 				State.LockActive = false
 				LockedRig = nil
 				patrolDisarmSpear(s)
@@ -2007,10 +2339,22 @@ table.insert(Connections, RunService.RenderStepped:Connect(function()
 		end
 		locked = State.LockActive and LockedRig and LockedRig.Parent
 		if not locked then
+			if now < patrolPauseUntil then
+				patrolDbg.state = "PAUSE"
+			end
 			-- cruise: ride the SQUARE arena wall (the perimeter is a square, not a
 			-- circle - project onto the wall line and aim ~16 blocks of edge ahead)
 			if s.gliding and s.pos then
-				local H = math.clamp(State.PatrolRadius or 112, 50, 116)
+				-- TRAPPED: while combat-tagged the safe zone is CLOSED and leaving
+				-- counts as a death - if we are inside, circle an inner ring until
+				-- the tag expires instead of steering back out to the patrol ring
+				local trapped = s.combatTagged and Config.LOBBY and Config.LOBBY.inSafe and Config.LOBBY.inSafe(s.pos)
+				local H = trapped and 30 or math.clamp(State.PatrolRadius or 47, 46, 116)
+				if trapped then
+					patrolDbg.state = "TRAPPED"
+					patrolDbg.note = "safe zone is closed while tagged - circling inside until it expires"
+					patrolDbg.noteAt = now
+				end
 				local x, z = s.pos.X, s.pos.Z
 				local cx, cz = math.clamp(x, -H, H), math.clamp(z, -H, H)
 				local L = 2 * H
@@ -2027,6 +2371,8 @@ table.insert(Connections, RunService.RenderStepped:Connect(function()
 				else
 					arc = 2 * L + (H - cx)
 				end
+				patrolDbg.arc = arc
+				patrolDbg.arcTotal = 4 * L
 				local ta = (arc + 16) % (4 * L)
 				local side = math.floor(ta / L) % 4
 				local t = ta % L
@@ -2045,7 +2391,9 @@ table.insert(Connections, RunService.RenderStepped:Connect(function()
 					dir = dir.Unit
 					s.yaw += shortestArcDelta(s.yaw, math.atan2(-dir.X, dir.Z)) * 0.12
 				end
+				patrolDbg.aim = Vector3.new(tx, State.PatrolAltitude or 14, tz) * BLOCK
 				local ground = BlockWorld.raycast(BlockGrid.shared().world, s.pos, Vector3.new(0, -1, 0), 40)
+				patrolDbg.downHit = ground
 				local altErr = (State.PatrolAltitude or 14) - s.pos.Y
 				local wantPitch
 				if altErr > 0 then
@@ -2066,7 +2414,10 @@ table.insert(Connections, RunService.RenderStepped:Connect(function()
 				if s.vel and s.vel.Magnitude > 0.3 then
 					local eyeBlock = s.pos + Vector3.new(0, s.eyeHeight or 1.62, 0)
 					local speed = s.vel.Magnitude
-					local hit = BlockWorld.raycast(BlockGrid.shared().world, eyeBlock, s.vel.Unit, speed * 20)
+					local fwdDir = s.vel.Unit
+					local hit = BlockWorld.raycast(BlockGrid.shared().world, eyeBlock, fwdDir, speed * 20)
+					patrolDbg.fwdHit = hit
+					patrolDbg.fwdDir = fwdDir
 					if hit and hit <= speed * 6 then
 						wantPitch = -0.7
 						blend = 0.3
@@ -2082,6 +2433,10 @@ table.insert(Connections, RunService.RenderStepped:Connect(function()
 					State.LockActive = true
 					patrolStruckAt = nil
 					patrolSwoopAt = os.clock()
+					local inf = rigInfo(t)
+					patrolDbg.tgtBot = (inf.uid or 0) < 0
+					patrolDbg.note = "locking " .. t.Name .. (patrolDbg.tgtBot and " [bot]" or " [player]")
+					patrolDbg.noteAt = os.clock()
 				end
 			end
 		end
@@ -2121,6 +2476,8 @@ table.insert(Connections, RunService.RenderStepped:Connect(function()
 			dropsStatus:SetText(text)
 		end
 	end
+
+	patrolVisionRender()
 
 	if fovCircle then
 		fovCircle.Visible = State.ShowFov and State.LockOnEnabled and not State.LockActive
