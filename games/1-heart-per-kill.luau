@@ -2157,7 +2157,7 @@ end
 function AF:blocked(x, y, z, margin, lift)
 	local b, h = self.box, 0.3 + margin
 	b.x0, b.y0, b.z0, b.x1, b.y1, b.z1 = x - h, y + (lift or 0), z - h, x + h, y + 1.8 + margin, z + h
-	return BlockGrid.shared().world:collidesAny(b) or self:keepOut3(x, y, z)
+	return BlockGrid.shared().world:collidesAny(b) or (not self.inKeep and self:keepOut3(x, y, z))
 end
 
 -- how far the body travels before it hits something if the nose points along dir
@@ -2598,9 +2598,9 @@ function AF:frame(s, now)
 			if self.phase == "STRIKE" then
 				local tv = (snap.prevPos and tp - snap.prevPos) or Vector3.zero
 				local horiz = math.sqrt((tp.X - pos.X) ^ 2 + (tp.Z - pos.Z) ^ 2)
-				-- a SMALL lead only: the game hit-tests where the target is now (box half-width 0.625), so a
-				-- full flight-time lead aims the ray about a block ahead of it and the jab never fires
-				local pred = tp + tv * math.clamp(horiz / math.max(speed, 0.8) + 1, 1, 3)
+				-- no lead: snapshot velocity is noisy (rigs jitter by whole blocks between ticks) and the
+				-- game hit-tests where the target IS; a walker moves 0.1-0.2 blocks before the jab lands
+				local pred = tp
 				local eye = pos + Vector3.new(0, s.eyeHeight or 1.62, 0)
 				local toAim = Vector3.new(pred.X, pred.Y + 0.9, pred.Z) - eye
 				local remaining = toAim.Magnitude
