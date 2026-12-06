@@ -74,7 +74,7 @@ local State = {
 	FarmDiveAlt = 10, -- blocks above the target required before diving
 	PatrolOn = false, -- elytra patrol: orbit the arena perimeter, swoop on targets, never touch the floor
 	PatrolAltitude = 14, -- cruise altitude above the ground plane (blocks; the wall tops out ~18)
-	PatrolRadius = 95, -- orbit radius from arena center (blocks; the wall is at ~120)
+	PatrolRadius = 85, -- half-side of the square patrol path (blocks; the spawn ring sits at ~84-107)
 	PatrolSpeed = 1.4, -- governor target while cruising (b/t; swoops use Dive Speed)
 	ComboStormbreaker = false, -- OFF = aim-only with the Stormbreaker (keeps manual charge tech)
 	AutoTrashOn = false, -- auto-drop selected trash items from the inventory
@@ -417,6 +417,9 @@ end
 
 -- Aimlock: hook the game's camera pipeline ----------------------------------
 
+local flareUntil = 0 -- combo crash flare (set by the steering below + the patrol's obstacle guard)
+local patrolFlareUntil = 0 -- patrol obstacle flare - works even with ComboFlare off
+
 do
 	-- restore a stale wrapper left by a killed previous run
 	if CameraController.__RigESP_orig then
@@ -425,7 +428,6 @@ do
 	end
 
 	local comboAim = nil
-	local flareUntil = 0
 	local origRender = CameraController.render
 	local function renderHook(state, alpha)
 		hookState.state = state
@@ -472,13 +474,14 @@ do
 						-- impale priority: SPEED first. Near the target = full commit (no flare);
 						-- far from it = flare only for IMMINENT crashes (hit within ~0.2s of flight),
 						-- never for terrain grazes further out. Momentum is the damage.
-						if comboGlide and State.ComboFlare and state.vel and state.vel.Magnitude > 0.3 then
+						-- The patrol's obstacle flare bypasses the ComboFlare toggle.
+						if comboGlide and state.vel and state.vel.Magnitude > 0.3 and (State.ComboFlare or now < patrolFlareUntil) then
 							local now = os.clock()
 							local speed = state.vel.Magnitude
 							local distToAim = (aimPos - eye).Magnitude / BLOCK
 							local noFlare = math.max(8, speed * 6)
-							if now < flareUntil then
-								targetPitch = math.min(targetPitch, -0.35)
+							if now < flareUntil or now < patrolFlareUntil then
+								targetPitch = math.min(targetPitch, -0.45)
 							elseif distToAim > noFlare then
 								local eyeBlock = state.pos + Vector3.new(0, state.eyeHeight or 1.62, 0)
 								local pathDir = aimPos - eye
@@ -622,6 +625,79 @@ function releaseStance(silent)
 		end
 end
 
+-- patrol spear arming: the impale combo only engages when the HELD item is a
+-- spear, so the swoop selects one automatically (hotbar first, else swap it up
+-- from the backpack with the inventory's own move op) and restores your slot
+-- after the strike. Idempotent - the patrol calls it every locked frame.
+local patrolHeldRestore = nil -- heldSlot to put back after the strike
+local patrolSwap = nil -- { held = hotbar slot we swapped into, pack = backpack slot the spear came from }
+local patrolSwapAt = 0
+local patrolArmAt = nil -- os.clock() of the last heldSlot switch (UseStart waits for the server to catch up)
+
+local function patrolArmSpear(s)
+	if not s or not s.hotbar or not s.heldSlot then
+		return
+	end
+	local heldDef = ItemDefs.items[s.hotbar[s.heldSlot] or ""]
+	local heldUse = heldDef and heldDef.use
+	if heldUse == "spear" or (heldUse == "stormbreaker" and State.ComboStormbreaker) then
+		patrolSwap = nil
+		return
+	end
+	for i = 1, 9 do
+		local def = ItemDefs.items[s.hotbar[i] or ""]
+		if def and def.use == "spear" then
+			if patrolHeldRestore == nil then
+				patrolHeldRestore = s.heldSlot
+			end
+			s.heldSlot = i
+			patrolArmAt = os.clock()
+			releaseStance(true) -- the stance re-holds once the server sees the slot
+			dbg("patrol: armed spear (slot " .. i .. ")")
+			return
+		end
+	end
+	-- not on the hotbar: swap it up from the backpack (whole-stack swap, same op
+	-- the auto-totem uses); give the inventory sync ~0.5s before retrying
+	for i = 10, 36 do
+		local def = ItemDefs.items[s.hotbar[i] or ""]
+		if def and def.use == "spear" then
+			if not patrolSwap and os.clock() - patrolSwapAt > 2 then
+				patrolSwap = { held = s.heldSlot, pack = i }
+				patrolSwapAt = os.clock()
+				patrolHeldRestore = s.heldSlot
+				pcall(function()
+					local r = comboRemotes()
+					if r then r.InventoryEdit:FireServer("move", i, s.heldSlot, math.max(hookState.state.counts and hookState.state.counts[i] or 0, 1)) end
+				end)
+				dbg("patrol: swapping backpack spear (slot " .. i .. " -> " .. s.heldSlot .. ")")
+			end
+			return
+		end
+	end
+end
+
+local function patrolDisarmSpear(s)
+	if not s then
+		return
+	end
+	if patrolSwap and s.heldSlot == patrolSwap.held then
+		-- put the displaced item back: the spear returns to its backpack slot
+		pcall(function()
+			local r = comboRemotes()
+			if r then r.InventoryEdit:FireServer("move", patrolSwap.held, patrolSwap.pack, 1) end
+		end)
+	end
+	patrolSwap = nil
+	if patrolHeldRestore and s.heldSlot then
+		s.heldSlot = patrolHeldRestore
+	end
+	patrolHeldRestore = nil
+	patrolArmAt = nil
+	releaseStance(true)
+	dbg("patrol: disarmed spear")
+end
+
 -- EZ UI ----------------------------------------------------------------------
 local repo = "https://raw.githubusercontent.com/Beastaive22/EZ-UI-Library/main/"
 local EZ = loadstring(game:HttpGet(repo .. "Library.lua"))()
@@ -716,12 +792,19 @@ local patrolHandle = farmSec:AddToggle("PatrolOn", { Text = "Elytra Patrol", Def
 	if v then
 		State.FarmOn = false
 		farmHandle:Set(false, true)
+	else
+		-- hand the nose back level: a frozen up-pitch turns into an uncontrolled
+		-- rocket climb the moment the autopilot stops writing it
+		local st = hookState.state
+		if st and st.gliding and st.pitch then
+			st.pitch = st.pitch * 0.25
+		end
 	end
 	local vg = getgenv().VelGov
 	if vg then vg.on = v end
 end })
 farmSec:AddSlider("PatrolAltitude", { Text = "Cruise Altitude", Min = 6, Max = 17, Increment = 1, Default = State.PatrolAltitude, Suffix = " blocks", Tooltip = "Height held while orbiting - the outer wall tops out around 18 blocks", Callback = function(v) State.PatrolAltitude = v end })
-farmSec:AddSlider("PatrolRadius", { Text = "Orbit Radius", Min = 50, Max = 115, Increment = 5, Default = State.PatrolRadius, Suffix = " blocks", Tooltip = "Distance from arena center while orbiting - the wall is at ~120, the safe zone at ~44", Callback = function(v) State.PatrolRadius = v end })
+farmSec:AddSlider("PatrolRadius", { Text = "Patrol Ring", Min = 50, Max = 116, Increment = 3, Default = State.PatrolRadius, Suffix = " blocks", Tooltip = "Half-side of the square patrol path - 85 circles the spawn ring where the fights are, 116 rides the outer wall face (wall at 120)", Callback = function(v) State.PatrolRadius = v end })
 farmSec:AddSlider("PatrolSpeed", { Text = "Cruise Speed", Min = 0.6, Max = 2, Increment = 0.05, Default = State.PatrolSpeed, Suffix = " b/t", Tooltip = "Governor target while orbiting - swoops still use the Dive Speed slider", Callback = function(v) State.PatrolSpeed = v end })
 
 local invSec = farmTab:AddSection("Inventory")
@@ -1512,7 +1595,7 @@ getgenv().Patrol = {
 		State.PatrolAltitude = math.clamp(tonumber(n) or 14, 6, 17)
 	end,
 	Radius = function(n)
-		State.PatrolRadius = math.clamp(tonumber(n) or 95, 50, 115)
+		State.PatrolRadius = math.clamp(tonumber(n) or 85, 50, 116)
 	end,
 	Speed = function(n)
 		State.PatrolSpeed = math.clamp(tonumber(n) or 1.4, 0.6, 2)
@@ -1526,6 +1609,7 @@ getgenv().Patrol = {
 			tagged = s and s.combatTagged or nil,
 			pos = s and s.pos and string.format("%.1f, %.1f, %.1f", s.pos.X, s.pos.Y, s.pos.Z) or nil,
 			speed = s and s.vel and string.format("%.2f b/t", s.vel.Magnitude) or nil,
+			held = s and s.hotbar and s.hotbar[s.heldSlot] or nil,
 			target = (State.LockActive and LockedRig and LockedRig.Parent) and LockedRig.Name or nil,
 			cruise = State.PatrolAltitude,
 			radius = State.PatrolRadius,
@@ -1570,6 +1654,8 @@ end
 
 
 local patrolPauseUntil = 0 -- seconds to keep orbiting after a strike before reacquiring
+local patrolStruckAt = nil -- os.clock() when the current pass entered strike range
+local patrolSwoopAt = nil -- os.clock() when the current swoop started
 local nextGroundHop = 0 -- ground-escape jump throttle
 
 table.insert(Connections, RunService.RenderStepped:Connect(function()
@@ -1698,12 +1784,12 @@ table.insert(Connections, RunService.RenderStepped:Connect(function()
 		end
 	end
 
-	-- elytra patrol: orbit the arena perimeter at cruise altitude, swoop on the
-	-- first live target through the normal lock/combo machinery, then climb back
-	-- to cruise and keep orbiting. Floor safety in layers: altitude-hold steering,
-	-- a down-ray hard guard (dive abort at 4 blocks), and the force-refly hack -
-	-- MovementController only blocks the jump-edge takeoff while combat-tagged,
-	-- it never CLEARS state.gliding mid-air, so an executor write sticks.
+	-- elytra patrol: ride the square arena wall at cruise altitude, swoop on the
+	-- first live target, strike with the spear (stance + lunge-jab + contact
+	-- impale), peel off back to cruise. Floor safety in layers: altitude-hold
+	-- steering, a down-ray hard guard (dive abort at 4 blocks), and the
+	-- force-refly hack - MovementController only blocks the jump-edge takeoff
+	-- while combat-tagged, it never CLEARS state.gliding mid-air.
 	if State.PatrolOn and hookState.state and not hookState.state.dead
 		and Config.isElytra(hookState.state.armor and hookState.state.armor[2])
 		and not hookState.state.elytraBroken then
@@ -1736,57 +1822,158 @@ table.insert(Connections, RunService.RenderStepped:Connect(function()
 		end
 
 		if locked then
-			-- swoop maintenance: kill or bad geometry releases the lock; a hard
-			-- floor reading aborts the dive outright
+			-- arm the spear every frame (idempotent) so the stance/jab can engage
+			patrolArmSpear(s)
+			-- swoop maintenance: kill releases; the floor guard aborts a doomed
+			-- dive; once the pass enters strike range it gets ~0.6s (jab + contact
+			-- impale) and then breaks off back to cruise instead of dogfighting
 			local anchor = LockedRig:FindFirstChild("Torso") or rigAnchor(LockedRig)
 			local eye2 = eyePosition()
 			local distB = anchor and eye2 and ((anchor.Position - eye2).Magnitude / BLOCK) or math.huge
-			local altOk = true
-			if anchor and s.pos then
-				altOk = s.pos.Y >= anchor.Position.Y / BLOCK + (State.FarmDiveAlt or 10)
-			end
 			local ground = s.pos and BlockWorld.raycast(BlockGrid.shared().world, s.pos, Vector3.new(0, -1, 0), 40)
+			-- forward ray on the swoop too: imminent impact feeds the lock's flare
+			-- (works even with ComboFlare off) instead of eating a wall mid-dive
+			if s.vel and s.vel.Magnitude > 0.3 and s.pos then
+				local eyeBlock = s.pos + Vector3.new(0, s.eyeHeight or 1.62, 0)
+				local speed = s.vel.Magnitude
+				local hit = BlockWorld.raycast(BlockGrid.shared().world, eyeBlock, s.vel.Unit, speed * 20)
+				if hit and hit <= speed * 4 then
+					patrolFlareUntil = now + 0.3
+				end
+			end
+			local peel = false
+			local pauseAfter = 1.2
 			if isDead(LockedRig) then
-				State.LockActive = false
-				LockedRig = nil
-				patrolPauseUntil = now + (State.FarmClimb or 2)
-			elseif not altOk and distB > 12 and s.gliding then
-				State.LockActive = false
-				LockedRig = nil
-				patrolPauseUntil = now + 0.6
+				peel = true
+				pauseAfter = State.FarmClimb or 2
 			elseif ground and ground < 4 then
+				peel = true
+				pauseAfter = 1
+			else
+				if distB <= 4.3 then
+					patrolStruckAt = patrolStruckAt or now
+				end
+				if patrolStruckAt and s.vel and anchor and eye2 then
+					local toT = anchor.Position - eye2
+					if toT:Dot(s.vel) < 0 and distB > 3.5 then
+						peel = true -- flew past the target: break off
+					end
+				end
+				if patrolStruckAt and now - patrolStruckAt > 0.6 then
+					peel = true
+				end
+				-- bounded swoop: a pass that bleeds low without reaching strike
+				-- range gets cut - retry from cruise with a fresh intercept.
+				-- Far targets need real travel time (6s ≈ 40+ blocks at swoop
+				-- speed), so the cap is generous; the low-chase cut is the sharp one
+				if not peel and not patrolStruckAt then
+					if distB > 8 and anchor and s.pos and s.pos.Y < anchor.Position.Y / BLOCK + 2 then
+						peel = true
+						pauseAfter = 1.2
+					elseif now - (patrolSwoopAt or now) > 6 then
+						peel = true
+						pauseAfter = 1
+					end
+				end
+				-- strike: patrol drives the spear itself (independent of the
+				-- Impale Combo toggle). Stance held on the approach, lunge-jab at
+				-- reach, contact impale does the rest at speed.
+				local heldDef = ItemDefs.items[s.hotbar and s.hotbar[s.heldSlot] or ""]
+				local heldUse = heldDef and heldDef.use
+				local armed = heldUse == "spear" or (heldUse == "stormbreaker" and State.ComboStormbreaker)
+				if armed and not peel then
+					if not isDead(LockedRig) and distB <= 4.3 and (now - lastAutoJab) > 1.2 then
+						lastAutoJab = now
+						releaseStance(true)
+						local atkUid = rigInfo(LockedRig).uid or 0
+						task.delay(0.06, function()
+							pcall(function()
+								Remotes.Attack:FireServer(atkUid)
+							end)
+						end)
+						dbg("patrol: lunge-jab uid=" .. tostring(atkUid))
+					elseif patrolArmAt == nil or now - patrolArmAt > 0.25 then
+						-- let the server's heldSlot view catch up after an auto-arm
+						-- slot switch before firing UseStart, or it rejects the stance
+						holdStance()
+					end
+				end
+			end
+			if peel then
 				State.LockActive = false
 				LockedRig = nil
-				patrolPauseUntil = now + 1
+				patrolDisarmSpear(s)
+				patrolStruckAt = nil
+				patrolPauseUntil = now + pauseAfter
 			end
 		end
 		locked = State.LockActive and LockedRig and LockedRig.Parent
 		if not locked then
-			-- cruise: orbit the perimeter + hold altitude
+			-- cruise: ride the SQUARE arena wall (the perimeter is a square, not a
+			-- circle - project onto the wall line and aim ~16 blocks of edge ahead)
 			if s.gliding and s.pos then
-				local R = math.clamp(State.PatrolRadius or 95, 30, 114)
-				local dx, dz = s.pos.X, s.pos.Z
-				local dist = math.sqrt(dx * dx + dz * dz)
-				if dist > 1 then
-					local theta = math.atan2(dz, dx)
-					-- aim ~14 blocks of arc ahead, biased to pull the orbit back to R
-					local aimR = math.clamp(R + (R - dist) * 0.6, 30, 114)
-					local ahead = math.clamp(14 / dist, 0.06, 0.5)
-					local tx = math.cos(theta + ahead) * aimR
-					local tz = math.sin(theta + ahead) * aimR
-					local dir = Vector3.new(tx - dx, 0, tz - dz)
-					if dir.Magnitude > 0.01 then
-						dir = dir.Unit
-						s.yaw += shortestArcDelta(s.yaw, math.atan2(-dir.X, dir.Z)) * 0.1
-					end
+				local H = math.clamp(State.PatrolRadius or 112, 50, 116)
+				local x, z = s.pos.X, s.pos.Z
+				local cx, cz = math.clamp(x, -H, H), math.clamp(z, -H, H)
+				local L = 2 * H
+				-- nearest edge -> arc position around the perimeter
+				local dE, dW, dS, dN = H - cx, cx + H, cz + H, H - cz
+				local dmin = math.min(dE, dW, dS, dN)
+				local arc
+				if dmin == dE then
+					arc = L + (cz + H)
+				elseif dmin == dW then
+					arc = 3 * L + (H - cz)
+				elseif dmin == dS then
+					arc = cx + H
+				else
+					arc = 2 * L + (H - cx)
+				end
+				local ta = (arc + 16) % (4 * L)
+				local side = math.floor(ta / L) % 4
+				local t = ta % L
+				local tx, tz
+				if side == 0 then
+					tx, tz = -H + t, -H
+				elseif side == 1 then
+					tx, tz = H, -H + t
+				elseif side == 2 then
+					tx, tz = H - t, H
+				else
+					tx, tz = -H, H - t
+				end
+				local dir = Vector3.new(tx - x, 0, tz - z)
+				if dir.Magnitude > 0.01 then
+					dir = dir.Unit
+					s.yaw += shortestArcDelta(s.yaw, math.atan2(-dir.X, dir.Z)) * 0.12
 				end
 				local ground = BlockWorld.raycast(BlockGrid.shared().world, s.pos, Vector3.new(0, -1, 0), 40)
 				local altErr = (State.PatrolAltitude or 14) - s.pos.Y
-				local wantPitch = math.clamp(-altErr * 0.13, -0.5, 0.45)
+				local wantPitch
+				if altErr > 0 then
+					-- ease the nose flat as we near cruise height: a max-pitch climb
+					-- at the target altitude coasts dozens of blocks past it
+					wantPitch = -math.min(0.5, math.max(0.08, altErr * 0.07))
+				else
+					wantPitch = math.clamp(-altErr * 0.13, 0, 0.45)
+				end
 				local blend = 0.1
-				if ground and ground < 3.5 then
+				if ground and ground < 4.5 then
 					wantPitch = -0.65
 					blend = 0.25
+				end
+				-- forward obstacle ray along the velocity: anything within ~0.3s of
+				-- flight path = flare over it (catches roofs/walls/trees ahead, not
+				-- just what is directly below)
+				if s.vel and s.vel.Magnitude > 0.3 then
+					local eyeBlock = s.pos + Vector3.new(0, s.eyeHeight or 1.62, 0)
+					local speed = s.vel.Magnitude
+					local hit = BlockWorld.raycast(BlockGrid.shared().world, eyeBlock, s.vel.Unit, speed * 20)
+					if hit and hit <= speed * 6 then
+						wantPitch = -0.7
+						blend = 0.3
+						patrolFlareUntil = now + 0.3
+					end
 				end
 				s.pitch = s.pitch + (wantPitch - s.pitch) * blend
 			end
@@ -1795,6 +1982,8 @@ table.insert(Connections, RunService.RenderStepped:Connect(function()
 				if t and not isDead(t) then
 					LockedRig = t
 					State.LockActive = true
+					patrolStruckAt = nil
+					patrolSwoopAt = os.clock()
 				end
 			end
 		end
