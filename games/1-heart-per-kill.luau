@@ -45,6 +45,7 @@ local CameraController = require(PS:WaitForChild("CameraController"))
 local RigAnimator = require(PS:WaitForChild("RigAnimator"))
 local BlockWorld = require(Shared:WaitForChild("BlockWorld"))
 local BlockGrid = require(Shared:WaitForChild("BlockGrid"))
+local ShopConfig = require(Shared:WaitForChild("ShopConfig")) -- drop prices/bundles for Auto Open Drops
 
 -- Config / State
 local State = {
@@ -76,6 +77,10 @@ local State = {
 	AutoTotem = false, -- auto-equip totem_of_undying into the offhand
 	DropInterval = 0.4, -- seconds between auto-trash stack drops (0.05 = near-instant)
 	TrashItems = {}, -- selected item ids for auto trash (persisted)
+	AutoDropsOn = false, -- auto open the lobby-shop drop queue (roll taps, open each chest)
+	DropsBuy = "Off", -- auto-buy this rarity when the queue is empty ("Off" = drain queue only)
+	DropsBundle = 10, -- drops per auto-buy (1 / 3 / 10; the 10-pack is 20% off)
+	DropsKeep = 0, -- auto-buy refuses purchases that would take the currency below this
 	Minimized = false,
 }
 
@@ -709,6 +714,13 @@ local trashListHandle = invSec:AddDropdown("TrashItems", { Text = "Trash Items",
 end })
 local totemHandle = invSec:AddToggle("AutoTotem", { Text = "Auto Totem", Default = State.AutoTotem, Tooltip = "Keeps a totem in the offhand: refills when it pops/empties, and swaps out anything else you put there (the displaced item returns to inventory)", Callback = function(v) State.AutoTotem = v end })
 
+local dropsSec = farmTab:AddSection("Drops (Lobby Shop)")
+local dropsStatus = dropsSec:AddLabel("Drops: off")
+local dropsHandle = dropsSec:AddToggle("AutoDrops", { Text = "Auto Open Drops", Default = State.AutoDropsOn, Tooltip = "Drains the drop queue: rolls every free tap for a higher rarity, then opens each chest. One action in flight, paced by the server's own ShopSync confirm", Callback = function(v) State.AutoDropsOn = v end })
+local dropsBuyHandle = dropsSec:AddDropdown("DropsBuy", { Text = "Auto-Buy Rarity", Values = { "Off", "Common", "Uncommon", "Rare", "Epic", "Legendary", "Ultra" }, Default = (State.DropsBuy == "Off" or not State.DropsBuy) and "Off" or State.DropsBuy:gsub("^%l", string.upper), Tooltip = "Buy drops when the queue runs dry - common/uncommon cost coins, rare and above cost gems", Callback = function(v) State.DropsBuy = v == "Off" and "Off" or v:lower() end })
+local dropsBundleHandle = dropsSec:AddDropdown("DropsBundle", { Text = "Buy Bundle", Values = { "1", "3", "10" }, Default = tostring(State.DropsBundle or 10), Tooltip = "Drops per auto-buy - the 10-pack is 20% off", Callback = function(v) State.DropsBundle = tonumber(v) or 10 end })
+local dropsKeepHandle = dropsSec:AddSlider("DropsKeep", { Text = "Keep Balance", Min = 0, Max = 50000, Increment = 250, Default = State.DropsKeep or 0, Suffix = " (spent currency)", Tooltip = "Auto-buy refuses a purchase that would take coins/gems below this", Callback = function(v) State.DropsKeep = v end })
+
 local govSec = miscTab:AddSection("Fast Fly (Governor)")
 local govInfo = govSec:AddLabel("Boost: double-Space arms it, Space cancels the glide and pauses it")
 local fastFlyHandle = govSec:AddToggle("FastFly", { Text = "Fast Fly", Default = true, Tooltip = "Sustained firework-boost physics while gliding - no fireworks used", Callback = function(v)
@@ -754,6 +766,10 @@ local function refreshUI()
 	farmHandle:Set(State.FarmOn, true)
 	trashHandle:Set(State.AutoTrashOn, true)
 	totemHandle:Set(State.AutoTotem, true)
+	dropsHandle:Set(State.AutoDropsOn, true)
+	dropsBuyHandle:Set((State.DropsBuy == "Off" or not State.DropsBuy) and "Off" or State.DropsBuy:gsub("^%l", string.upper), true)
+	dropsBundleHandle:Set(tostring(State.DropsBundle or 10), true)
+	dropsKeepHandle:Set(State.DropsKeep or 0, true)
 	local status = (not State.LockOnEnabled and "DISABLED" or (State.LockActive and "LOCKED" or "READY")) .. (State.ComboOn and " [IMP]" or "")
 	lockStatus:SetText("Lock: " .. status)
 end
@@ -1298,6 +1314,162 @@ local function tryEquipTotem()
 	dbg("auto totem: InventoryEdit move slot " .. slot .. " -> offhand x" .. tostring(count))
 end
 
+-- Auto Open Drops: the lobby shop keeps earned/bought drops in a queue
+-- (ShopSync.chest = {id, tier, tapsLeft, left, total}). "chest_tap" burns one
+-- tap for a chance to roll the tier up (TIER_RULES[tier].upgrade chance),
+-- "chest_open" grants the loot and pops the next chest. The server pushes a
+-- ShopSync after each action, so the loop keeps one action in flight and only
+-- re-fires once the state confirms it (explicit sync request as fallback).
+-- Buys reuse the shop's own bundle ids: "drop:<rarity>:<n>", n = 1/3/10.
+local DropsState = { chest = nil, balances = nil, at = 0 }
+
+table.insert(Connections, Remotes.ShopSync.OnClientEvent:Connect(function(payload)
+	DropsState.chest = payload.chest
+	DropsState.balances = payload.balances
+	DropsState.at = os.clock()
+end))
+
+local nextDropAction = 0
+local nextDropsStatusAt = 0
+local dropsPendingAt = nil -- os.clock() of the last unconfirmed action
+local dropsSyncReqAt = nil
+local dropsStalls = 0
+local dropsPrevKey = nil
+local dropsStatusCache = nil
+
+local DROP_TIERS = { "common", "uncommon", "rare", "epic", "legendary", "ultra" }
+
+local function nextDropTier(tier)
+	for i = 1, #DROP_TIERS do
+		if DROP_TIERS[i] == tier then
+			return DROP_TIERS[i + 1]
+		end
+	end
+	return nil
+end
+
+local function chestKey(c)
+	return c and string.format("%s:%s:%s:%s", tostring(c.tier), tostring(c.tapsLeft), tostring(c.left), tostring(c.total)) or "none"
+end
+
+local function dropsStop(msg)
+	State.AutoDropsOn = false
+	dropsStalls = 0
+	dropsHandle:Set(false, true)
+	EZ:Notify({ Title = "Auto Drops", Content = msg, Type = "error", Duration = 4 })
+end
+
+local function tryAutoDrops(now)
+	local chest = DropsState.chest
+	dropsPrevKey = chestKey(chest)
+	if chest then
+		if (chest.tapsLeft or 0) > 0 and nextDropTier(chest.tier) then
+			pcall(function()
+				Remotes.ShopBuy:FireServer("chest_tap")
+			end)
+			dbg("auto drops: tap " .. tostring(chest.tier) .. " (" .. chest.tapsLeft .. " left)")
+		else
+			pcall(function()
+				Remotes.ShopBuy:FireServer("chest_open")
+			end)
+			dbg("auto drops: open " .. tostring(chest.tier))
+		end
+		dropsPendingAt = now
+		nextDropAction = now + 0.25
+		return
+	end
+	local rarity = State.DropsBuy
+	if rarity == "Off" or not rarity or rarity == "" then
+		nextDropAction = now + 1.0
+		return
+	end
+	local def = ShopConfig.drop(rarity)
+	local n = math.clamp(State.DropsBundle or 10, 1, 10)
+	local price = def and ShopConfig.dropPrice(rarity, n)
+	if not price then
+		nextDropAction = now + 1.0
+		return
+	end
+	local bal = (DropsState.balances and DropsState.balances[def.currency]) or 0
+	if bal < price + (State.DropsKeep or 0) then
+		nextDropAction = now + 1.0
+		return -- budget spent; idle (the queue may refill from kills)
+	end
+	pcall(function()
+		Remotes.ShopBuy:FireServer(("drop:%s:%d"):format(rarity, n), 1)
+	end)
+	dbg("auto drops: buy " .. n .. "x " .. rarity .. " (" .. price .. " " .. def.currency .. ")")
+	dropsPendingAt = now
+	nextDropAction = now + 0.5
+end
+
+-- console API, same pattern as VelGov/SafeRejoin:
+-- getgenv().DropsAuto.Toggle(nil|true|false), .Buy("Off"|"common"|..., bundle?, keep?), .Info()
+getgenv().DropsAuto = {
+	Toggle = function(v)
+		if v == nil then
+			v = not State.AutoDropsOn
+		end
+		dropsHandle:Set(v)
+	end,
+	Buy = function(rarity, bundle, keep)
+		State.DropsBuy = (not rarity or rarity == "Off") and "Off" or string.lower(tostring(rarity))
+		if bundle then
+			State.DropsBundle = math.clamp(tonumber(bundle) or 10, 1, 10)
+		end
+		if keep then
+			State.DropsKeep = tonumber(keep) or 0
+		end
+		dropsBuyHandle:Set(State.DropsBuy == "Off" and "Off" or State.DropsBuy:gsub("^%l", string.upper), true)
+		dropsBundleHandle:Set(tostring(State.DropsBundle), true)
+		dropsKeepHandle:Set(State.DropsKeep, true)
+	end,
+	Info = function()
+		local c = DropsState.chest
+		return {
+			on = State.AutoDropsOn,
+			buy = State.DropsBuy,
+			bundle = State.DropsBundle,
+			balances = DropsState.balances,
+			chest = c and { tier = c.tier, tapsLeft = c.tapsLeft, left = c.left, total = c.total } or nil,
+		}
+	end,
+}
+
+local function dropsTick(now)
+	if dropsStalls >= 6 then
+		dropsStop("Shop rejected every action - turned off (open the shop once, then retry)")
+		return
+	end
+	if dropsPendingAt then
+		if DropsState.at >= dropsPendingAt then
+			-- confirmed by a ShopSync push; unchanged chest key = the action did nothing
+			if chestKey(DropsState.chest) == dropsPrevKey then
+				dropsStalls += 1
+			else
+				dropsStalls = 0
+			end
+			dropsPendingAt = nil
+			dropsSyncReqAt = nil
+		elseif not dropsSyncReqAt and now - dropsPendingAt > 0.3 then
+			dropsSyncReqAt = now
+			pcall(function()
+				Remotes.ShopSync:FireServer()
+			end)
+			return
+		elseif now - dropsPendingAt > 4 then
+			dropsStalls += 1
+			dropsPendingAt = nil
+			dropsSyncReqAt = nil
+			nextDropAction = now + 2
+			return
+		else
+			return
+		end
+	end
+	tryAutoDrops(now)
+end
+
 
 
 table.insert(Connections, RunService.RenderStepped:Connect(function()
@@ -1435,6 +1607,29 @@ table.insert(Connections, RunService.RenderStepped:Connect(function()
 		end
 		if State.AutoTotem and os.clock() >= nextTotemAt then
 			tryEquipTotem()
+		end
+	end
+
+	-- drops automation (lobby shop queue) - independent of movement state
+	local dropNow = os.clock()
+	if State.AutoDropsOn and dropNow >= nextDropAction then
+		dropsTick(dropNow)
+	end
+	if dropNow >= nextDropsStatusAt then
+		nextDropsStatusAt = dropNow + 0.5
+		local chest = DropsState.chest
+		local text
+		if not State.AutoDropsOn then
+			text = chest and ("Drops: off • " .. tostring(chest.left or 0) .. " in queue") or "Drops: off"
+		elseif chest then
+			local taps = chest.tapsLeft or 0
+			text = string.format("Drops: %s • %d tap%s%s • %d in queue", string.upper(tostring(chest.tier)), taps, taps == 1 and "" or "s", nextDropTier(chest.tier) == nil and " (MAX)" or "", chest.left or 0)
+		else
+			text = "Drops: queue empty" .. (State.DropsBuy ~= "Off" and (" • buying " .. tostring(State.DropsBuy)) or "")
+		end
+		if text ~= dropsStatusCache then
+			dropsStatusCache = text
+			dropsStatus:SetText(text)
 		end
 	end
 
