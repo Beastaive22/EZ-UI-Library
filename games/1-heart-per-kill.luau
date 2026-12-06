@@ -192,12 +192,12 @@ local AF = {
 	simTurn = 0.5, -- share of (nose * speed) blended into the velocity per game tick
 	margin = 0.4, -- planning clearance around the body (blocks)
 	planTicks = 9, -- soft-avoidance horizon (ticks)
-	jabMin = 2.9, jabMax = 4.2, -- fire the lunge jab inside this ray distance (server range 2..4.5)
+	jabMin = 2.3, jabMax = 4.3, -- fire inside this ray distance; the game's own spear reach is 2..4.5
 	jabGap = 0.35, -- seconds between jabs (hurt resistance is ~0.5s)
 	laneHeight = 9, -- an attack lane starts this far above its target
 	laneSlope = math.rad(35), -- and descends at this angle
 	phase = "CRUISE", phaseAt = 0,
-	laneYaw = 0, startAt = 0, -- strike bookkeeping
+	laneYaw = 0, startAt = 0, climbFrom = 0, passAt = nil, -- strike bookkeeping
 	target = nil, snapNow = nil, targetDist = 0, -- current target rig + its latest snapshot
 	hpBefore = nil, jabs = 0, jabWanted = false, -- jab hit detection
 	covered = {}, -- uid -> time until which the target counts as unreachable
@@ -2517,7 +2517,8 @@ function AF:endStrike(s, why)
 	LockedRig = nil
 	State.LockActive = false
 	patrolVimStance(false)
-	self:setPhase("PULL", os.clock())
+	self.climbFrom, self.passAt = s.pos.Y, s.pos
+	self:setPhase("CLIMB", os.clock())
 end
 
 function AF:label(s)
@@ -2591,6 +2592,7 @@ function AF:frame(s, now)
 						local gx, gy, gz = passPt.X - lx * run, tp.Y + self.laneHeight, passPt.Z - lz * run
 						want = self:limited(Vector3.new(gx - pos.X, gy - pos.Y, gz - pos.Z).Unit, -0.6, 0.5)
 						self.free = Vector3.new(gx - pos.X, gy - pos.Y, gz - pos.Z).Magnitude
+						spd = State.StrikeSpeed or 1.7
 						self.aimWorld = Vector3.new(gx, gy, gz) * BLOCK
 					end
 				end
@@ -2619,7 +2621,7 @@ function AF:frame(s, now)
 					-- a thin ray to where the target IS: the spear only needs that line. A fat box to the
 					-- predicted point aborted every live strike (the lead lands the point in nearby blocks)
 					self:endStrike(s, "line to the target blocked")
-				elseif remaining > 6.5 then
+				elseif remaining > 8.5 then
 					-- straight run to the pass point (the line was verified clear at hand-off), spear held out
 					want = self:limited((Vector3.new(pred.X, pred.Y + 1.2, pred.Z) - pos).Unit, -0.6, 0.9)
 					self.free = (Vector3.new(pred.X, pred.Y + 1.2, pred.Z) - pos).Magnitude
@@ -2638,7 +2640,7 @@ function AF:frame(s, now)
 						self:endStrike(s, "pass")
 					elseif self.jabs > 0 then
 						patrolVimStance(true) -- back out for the ram on the pass
-					elseif remaining < 5 and now - lastAutoJab > self.jabGap then
+					elseif remaining < 8.5 and now - lastAutoJab > self.jabGap then
 						self.jabWanted = true
 					end
 				end
@@ -2649,16 +2651,34 @@ function AF:frame(s, now)
 		end
 	end
 
-	if self.phase == "PULL" or self.phase == "ESCAPE" then
-		want = BlockWorld.lookVector(self.laneYaw, -0.5)
-		spd = 1.8
-		if self.phase == "PULL" then
-			if now - self.phaseAt > 0.3 then
-				self:setPhase("ESCAPE", now)
+	-- climb-out: straight up at one fixed speed, pick the next target on the way and
+	-- dive again the moment its line is clear - a continuous up/down cycle. Far enough
+	-- from the last pass that the server accepts a spear again; no flying off in between.
+	if self.phase == "CLIMB" then
+		want = BlockWorld.lookVector(self.laneYaw, -0.75)
+		spd = State.StrikeSpeed or 1.7
+		local risen = pos.Y - (self.climbFrom or pos.Y)
+		local clearOfLast = risen >= 5 or (self.passAt and (pos - self.passAt).Magnitude >= 9)
+		if clearOfLast and now >= self.nextAcquire then
+			self.nextAcquire = now + 0.12
+			local target, snap = self:acquire(s, now)
+			if target then
+				local ntp = snap.pos
+				local dxh, dzh = ntp.X - pos.X, ntp.Z - pos.Z
+				local horiz = math.sqrt(dxh * dxh + dzh * dzh)
+				local slope = (pos.Y - (ntp.Y + 1.2)) / math.max(horiz, 0.01)
+				if slope < 1.3 and slope > -0.35 and self:lineClear(pos, Vector3.new(ntp.X, ntp.Y + 1.2, ntp.Z), 0.3) then
+					self.target, self.snapNow = target, snap
+					self.laneYaw = math.atan2(-dxh, dzh)
+					self.jabs, self.hpBefore, self.startAt = 0, nil, now
+					LockedRig = target
+					State.LockActive = true
+					self:setPhase("STRIKE", now)
+				end
 			end
-		elseif now - self.phaseAt > 0.45 then
-			self:setPhase("CRUISE", now)
-			P.pauseUntil = now + 0.2
+		end
+		if self.phase == "CLIMB" and (now - self.phaseAt > 1.6 or risen > 14) then
+			self:setPhase("CRUISE", now) -- nothing to dive on: back to the ring
 		end
 	end
 
