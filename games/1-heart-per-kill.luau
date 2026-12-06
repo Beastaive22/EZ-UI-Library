@@ -4,6 +4,7 @@ if game.GameId ~= 10769069172 then return end
 --[[
 	"+1 Heart Per Kill" (place 82331798712738) - executor: Potassium (sUNC)
 
+	Main     server hop + rejoin (both refuse during the combat log)
 	ESP      rig glow + wrap-around labels (name, hearts, distance, held item,
 			 offhand, armor) and rare ground-drop ESP
 	Lock     aimlock that steers the game's own camera state (yaw/pitch) through
@@ -966,10 +967,25 @@ end)
 QuickBar:Bind(EZ, Window)
 NotifHistory:Bind(EZ, Window)
 
+local mainTab = Window:AddTab("Main", "house")
 local espTab = Window:AddTab("ESP", "eye")
 local combatTab = Window:AddTab("Combat", "crosshair")
 local farmTab = Window:AddTab("Farm", "wheat")
 local miscTab = Window:AddTab("Misc", "settings")
+
+local serverSec = mainTab:AddSection("Server")
+serverSec:AddButton({ Text = "Server Hop", Tooltip = "Leaves for a different server. Refused while you are in the combat log - leaving then wipes your loot", Callback = function()
+	local r = getgenv().SafeRejoin and getgenv().SafeRejoin(false)
+	if r and not r.ok then
+		EZ:Notify({ Title = "Server Hop", Content = "Combat log - " .. r.secondsLeft .. "s left (leaving wipes loot)", Type = "warning" })
+	end
+end })
+serverSec:AddButton({ Text = "Rejoin Server", Tooltip = "Rejoins this same server. Refused while you are in the combat log - leaving then wipes your loot", Callback = function()
+	local r = getgenv().SafeRejoin and getgenv().SafeRejoin(true)
+	if r and not r.ok then
+		EZ:Notify({ Title = "Rejoin Server", Content = "Combat log - " .. r.secondsLeft .. "s left (leaving wipes loot)", Type = "warning" })
+	end
+end })
 
 local espSec = espTab:AddSection("ESP")
 UI.ShowBots = espSec:AddToggle("ShowBots", { Text = "Show Bots", Default = State.ShowBots, Callback = function(v) State.ShowBots = v end })
@@ -1099,7 +1115,13 @@ end })
 local invSec = farmTab:AddSection("Inventory")
 UI.AutoTrash = invSec:AddToggle("AutoTrash", { Text = "Auto Trash", Default = State.AutoTrashOn, Tooltip = "Throws out every stack of the selected items as it appears (drops are refused in the lobby)", Callback = function(v) State.AutoTrashOn = v end })
 invSec:AddSlider("DropInterval", { Text = "Drop Interval", Min = 0.05, Max = 1, Increment = 0.05, Default = State.DropInterval, Suffix = "s", Tooltip = "Seconds between trash drops - 0.05s empties ~20 stacks per second", Callback = function(v) State.DropInterval = v end })
-UI.TrashItems = invSec:AddDropdown("TrashItems", { Text = "Trash Items", Multi = true, Searchable = true, Values = {}, Default = {}, Callback = function(m)
+local trashValues = {}
+for id, def in pairs(ItemDefs.items) do
+	if type(def.name) == "string" then
+		trashValues[id] = def.name
+	end
+end
+UI.TrashItems = invSec:AddDropdown("TrashItems", { Text = "Trash Items", Multi = true, Searchable = true, Values = trashValues, Default = {}, Callback = function(m)
 	State.TrashItems = {}
 	for id, on in pairs(m) do
 		if on then State.TrashItems[id] = true end
