@@ -83,7 +83,8 @@ local State = {
 	PatrolOn = false, -- elytra patrol: orbit the arena perimeter, swoop on targets, never touch the floor
 	PatrolAltitude = 14, -- cruise altitude above the ground plane (blocks; the wall tops out ~18)
 	PatrolRadius = 47, -- half-side of the square patrol path (blocks; hugs the safe-zone wall at 44)
-	PatrolSpeed = 1.4, -- governor target while cruising (b/t; swoops use Dive Speed)
+	PatrolSpeed = 1.4, -- cruise speed while orbiting and flying to targets (b/t)
+	StrikeSpeed = 1.7, -- approach speed on a strike run (b/t): spear damage scales with it
 	PatrolVision = false, -- debug overlay: ring path, trail, rays, target, thoughts panel
 	ComboStormbreaker = false, -- OFF = aim-only with the Stormbreaker (keeps manual charge tech)
 	AutoTrashOn = false, -- auto-drop selected trash items from the inventory
@@ -183,6 +184,29 @@ local hiddenTags = setmetatable({}, { __mode = "k" }) -- nametags we disabled vi
 local hookState = {
 	state = nil, -- MovementController state table (pos / yaw / pitch / dead / ...)
 	alpha = 0,
+}
+
+-- Auto Farm autopilot state. Declared here because the camera hook reads AF.flying.
+local AF = {
+	flying = false, -- true while the autopilot owns the nose
+	simTurn = 0.5, -- share of (nose * speed) blended into the velocity per game tick
+	margin = 0.4, -- planning clearance around the body (blocks)
+	planTicks = 9, -- soft-avoidance horizon (ticks)
+	jabMin = 2.9, jabMax = 4.2, -- fire the lunge jab inside this ray distance (server range 2..4.5)
+	jabGap = 0.35, -- seconds between jabs (hurt resistance is ~0.5s)
+	laneHeight = 9, -- an attack lane starts this far above its target
+	laneSlope = math.rad(35), -- and descends at this angle
+	phase = "CRUISE", phaseAt = 0,
+	laneYaw = 0, startAt = 0, -- strike bookkeeping
+	target = nil, snapNow = nil, targetDist = 0, -- current target rig + its latest snapshot
+	hpBefore = nil, jabs = 0, jabWanted = false, -- jab hit detection
+	covered = {}, -- uid -> time until which the target counts as unreachable
+	evadeUntil = 0, holdUntil = 0, brakeAt = 0, nextAcquire = 0, nextLane = 0,
+	tagged = false, inside = false, -- combat tag / inside the safe zone
+	clear = 0, toCorner = 0, arc = 0, arcTotal = 0, aimWorld = nil, -- debug feed
+	box = { x0 = 0, y0 = 0, z0 = 0, x1 = 0, y1 = 0, z1 = 0 }, -- scratch for block queries
+	recent = {}, -- last strikes, newest first
+	stats = { swoops = 0, jabs = 0, hits = 0, misses = 0, aborts = 0, kills = 0, brakes = 0 },
 }
 
 -- helpers ------------------------------------------------------------------
@@ -573,7 +597,8 @@ do
 		-- this runs INSIDE the game's RenderStep block: a steering error must
 		-- never stop the game's own camera render, so it is isolated + rate-limited
 		local locked = State.LockOnEnabled and State.LockActive and LockedRig and LockedRig.Parent
-		if locked and state and type(state.yaw) == "number"
+		-- while the Auto Farm autopilot flies it owns the nose: the manual lock steps aside
+		if locked and not AF.flying and state and type(state.yaw) == "number"
 			and not state.dead and not CameraController.menuOpen then
 			if comboAimRig ~= LockedRig then
 				comboAim, comboAimRig = nil, LockedRig -- new target: never swing in from the old one
@@ -583,7 +608,7 @@ do
 				lockErrorAt = os.clock()
 				warn("[1HPK] aimlock steering error: " .. tostring(err))
 			end
-		elseif not locked then
+		elseif not locked or AF.flying then
 			comboAim, comboAimRig = nil, nil
 		end
 
@@ -698,44 +723,6 @@ end
 -- combat safe-zone wall, which is a Part and invisible to the block ray)
 local sweepParams = RaycastParams.new()
 sweepParams.FilterType = Enum.RaycastFilterType.Exclude
-
--- patrol target picker: nearest live rig by WORLD distance - bots AND players
--- both farm, and anything inside the safe zone is skipped (all damage is
--- blocked in there, so chasing in is wasted flight). Not crosshair-based: the
--- autopilot has no aim. The training dummy is skipped too (no loot).
-local function patrolAcquire()
-	local best, bestDist = nil, math.huge
-	local s = hookState.state
-	if not s or not s.pos then
-		return nil
-	end
-	local tagged = s.combatTagged
-	for rig in pairs(ActiveESP) do
-		if rig and rig.Parent and not isDead(rig) then
-			local info = rigInfo(rig)
-			if not info.isLocal and info.uid ~= DUMMY_UID then
-				local part = rig:FindFirstChild("Torso") or rig:FindFirstChild("Head") or rigAnchor(rig)
-				if part then
-					local bp = part.Position / BLOCK
-					local safe = Config.LOBBY and Config.LOBBY.inSafe and Config.LOBBY.inSafe(bp)
-					if not safe then
-						-- tagged: a target whose straight path crosses the closed
-						-- safe wall is unreachable - the wall is solid and leaving
-						-- the safe zone counts as a death
-						if not (tagged and crossesSafeBox(s.pos.X, s.pos.Z, bp.X, bp.Z, 2)) then
-							local d = (bp - s.pos).Magnitude
-							if d < bestDist then
-								bestDist = d
-								best = rig
-							end
-						end
-					end
-				end
-			end
-		end
-	end
-	return best
-end
 
 -- PATROL VISION lives in games/_1hpk-vision.luau as its own chunk; this file only
 -- owns the loader + thin wrappers. The helper is fetched off the render thread
@@ -1077,8 +1064,8 @@ end })
 UI.FarmDiveAlt = farmSec:AddSlider("FarmDiveAlt", { Text = "Dive Altitude", Min = 4, Max = 40, Increment = 1, Default = State.FarmDiveAlt, Suffix = " blocks", Callback = function(v) State.FarmDiveAlt = v end })
 UI.FarmClimb = farmSec:AddSlider("FarmClimb", { Text = "Climb Time", Min = 0.5, Max = 6, Increment = 0.1, Default = State.FarmClimb, Suffix = "s", Callback = function(v) State.FarmClimb = v end })
 
-local patrolSec = farmTab:AddSection("Elytra Patrol")
-UI.PatrolOn = patrolSec:AddToggle("PatrolOn", { Text = "Elytra Patrol", Default = State.PatrolOn, Tooltip = "Orbits the arena perimeter at cruise altitude and swoops on the first live target through the lock/combo machinery, then climbs back to cruise. Never touches the floor; can even force the glide back on after a crash, combat tag or not", Callback = function(v)
+local patrolSec = farmTab:AddSection("Auto Farm")
+UI.PatrolOn = patrolSec:AddToggle("PatrolOn", { Text = "Auto Farm", Default = State.PatrolOn, Tooltip = "Rides the safe-zone wall, picks a clear attack lane for the nearest target, dives, jabs it in spear reach and climbs back out. Plans around structures, turns off walls and brakes before them instead of flying into them", Callback = function(v)
 	if uiSyncing then return end
 	State.PatrolOn = v
 	if v then
@@ -1097,14 +1084,15 @@ UI.PatrolOn = patrolSec:AddToggle("PatrolOn", { Text = "Elytra Patrol", Default 
 end })
 patrolHandle = UI.PatrolOn
 UI.PatrolAltitude = patrolSec:AddSlider("PatrolAltitude", { Text = "Cruise Altitude", Min = 6, Max = 17, Increment = 1, Default = State.PatrolAltitude, Suffix = " blocks", Tooltip = "Height held while orbiting - the outer wall tops out around 18 blocks", Callback = function(v) State.PatrolAltitude = v end })
-UI.PatrolRadius = patrolSec:AddSlider("PatrolRadius", { Text = "Patrol Ring", Min = 46, Max = 116, Increment = 1, Default = State.PatrolRadius, Suffix = " blocks", Tooltip = "Half-side of the square patrol path - 47 hugs the safe-zone wall (safe zone ends at 44, damage is blocked inside it), higher = wider loops toward the outer ring", Callback = function(v) State.PatrolRadius = v end })
-UI.PatrolSpeed = patrolSec:AddSlider("PatrolSpeed", { Text = "Cruise Speed", Min = 0.6, Max = 2, Increment = 0.05, Default = State.PatrolSpeed, Suffix = " b/t", Tooltip = "Governor target while orbiting - swoops still use the Dive Speed slider", Callback = function(v) State.PatrolSpeed = v end })
-UI.PatrolVision = patrolSec:AddToggle("PatrolVision", { Text = "Patrol Vision (debug)", Default = State.PatrolVision, Tooltip = "Live overlay: the planned ring path, your flown trail, the actual collision rays, the target + strike ring, and the patrol's state machine with the reason for every decision", Callback = function(v)
+UI.PatrolRadius = patrolSec:AddSlider("PatrolRadius", { Text = "Ring Distance", Min = 46, Max = 116, Increment = 1, Default = State.PatrolRadius, Suffix = " blocks", Tooltip = "Half-side of the square flight path - 47 hugs the safe-zone wall (safe zone ends at 44, damage is blocked inside it), higher = wider loops toward the outer ring", Callback = function(v) State.PatrolRadius = v end })
+UI.PatrolSpeed = patrolSec:AddSlider("PatrolSpeed", { Text = "Cruise Speed", Min = 0.6, Max = 2, Increment = 0.05, Default = State.PatrolSpeed, Suffix = " b/t", Tooltip = "Speed while orbiting and flying to a target; it slows by itself near walls and at ring corners", Callback = function(v) State.PatrolSpeed = v end })
+UI.StrikeSpeed = patrolSec:AddSlider("StrikeSpeed", { Text = "Strike Speed", Min = 0.9, Max = 2.2, Increment = 0.05, Default = State.StrikeSpeed, Suffix = " b/t", Tooltip = "Speed on the final dive - spear damage scales with it, a slower run leaves more room to land the jab", Callback = function(v) State.StrikeSpeed = v end })
+UI.PatrolVision = patrolSec:AddToggle("PatrolVision", { Text = "Auto Farm Vision (debug)", Default = State.PatrolVision, Tooltip = "Live overlay: the flight path, your flown trail, the obstacle rays, the target + strike ring, and the autopilot's phase with the result of every strike", Callback = function(v)
 	State.PatrolVision = v
 	if not v then
 		visionDestroy()
 	elseif not (Drawing and Drawing.new) then
-		EZ:Notify({ Title = "Patrol Vision", Content = "Drawing is not available in this executor", Type = "error", Duration = 4 })
+		EZ:Notify({ Title = "Auto Farm Vision", Content = "Drawing is not available in this executor", Type = "error", Duration = 4 })
 	end
 end })
 
@@ -1849,8 +1837,9 @@ getgenv().DropsAuto = {
 	end,
 }
 
--- console API: getgenv().Patrol.Toggle(nil|true|false), .Alt(n), .Radius(n),
--- .Speed(n), .Vision(v), .Info(), .Dbg(). The three setters move their sliders.
+-- console API (getgenv().Patrol, also aliased as getgenv().AutoFarm):
+-- Toggle(nil|true|false), Alt(n), Radius(n), Speed(n), Strike(n), Vision(v),
+-- Info(), Stats(), Log() (last strikes), Dbg(). The setters move their sliders.
 getgenv().Patrol = {
 	Toggle = function(v)
 		if tornDown then
@@ -1879,6 +1868,12 @@ getgenv().Patrol = {
 			UI.PatrolSpeed:Set(State.PatrolSpeed, true)
 		end
 	end,
+	Strike = function(n)
+		State.StrikeSpeed = math.clamp(tonumber(n) or 1.7, 0.9, 2.2)
+		if not tornDown then
+			UI.StrikeSpeed:Set(State.StrikeSpeed, true)
+		end
+	end,
 	Vision = function(v)
 		if not tornDown then
 			UI.PatrolVision:Set(v ~= false)
@@ -1888,24 +1883,38 @@ getgenv().Patrol = {
 		local s = hookState.state
 		return {
 			on = State.PatrolOn,
+			phase = AF.phase,
 			gliding = s and s.gliding or nil,
 			onGround = s and s.onGround or nil,
 			tagged = s and s.combatTagged or nil,
 			pos = s and s.pos and string.format("%.1f, %.1f, %.1f", s.pos.X, s.pos.Y, s.pos.Z) or nil,
 			speed = s and s.vel and string.format("%.2f b/t", s.vel.Magnitude) or nil,
 			held = s and s.hotbar and s.hotbar[s.heldSlot] or nil,
-			target = (State.LockActive and LockedRig and LockedRig.Parent) and LockedRig.Name or nil,
+			target = AF.target and AF.target.Name or nil,
 			stance = stanceOn or P.stanceHeld or false,
 			useSlot = s and s.useSlot or nil,
 			vision = State.PatrolVision,
 			cruise = State.PatrolAltitude,
 			radius = State.PatrolRadius,
+			strikeSpeed = State.StrikeSpeed,
+			clear = AF.clear,
 		}
+	end,
+	Stats = function()
+		local out = {}
+		for k, v in pairs(AF.stats) do
+			out[k] = v
+		end
+		return out
+	end,
+	Log = function()
+		return AF.recent
 	end,
 	Dbg = function()
 		return patrolDbg
 	end,
 }
+getgenv().AutoFarm = getgenv().Patrol
 
 local function dropsTick(now)
 	if DropsState.stalls >= 10 then
@@ -1992,7 +2001,7 @@ end
 
 local function updateCombo()
 	-- impale combo: auto impale stance while diving + lunge-jab at contact range
-	if State.ComboOn and hookState.state and not hookState.state.dead then
+	if State.ComboOn and not AF.flying and hookState.state and not hookState.state.dead then
 		local s = hookState.state
 		local diving = State.LockActive and LockedRig and LockedRig.Parent and s.gliding
 		if diving then
@@ -2085,359 +2094,683 @@ local function updateElytraWarning()
 	if State.PatrolOn and patSt then
 		if patSt.elytraBroken and not P.brokenWarned then
 			P.brokenWarned = true
-			EZ:Notify({ Title = "Elytra Patrol", Content = "Elytra broke (durability 0) - rejoin to refresh the kit, gliding is locked", Type = "error", Duration = 6 })
+			EZ:Notify({ Title = "Auto Farm", Content = "Elytra broke (durability 0) - rejoin to refresh the kit, gliding is locked", Type = "error", Duration = 6 })
 		elseif not patSt.elytraBroken then
 			P.brokenWarned = false
 		end
 	end
 end
 
-local function feedPatrolDbg()
-	-- patrol debug feed for the vision overlay
-	patrolDbg.ringH = State.PatrolRadius or 47
-	patrolDbg.held = hookState.state and hookState.state.hotbar and hookState.state.hotbar[hookState.state.heldSlot or 0] or nil
-	patrolDbg.stance = stanceOn or P.stanceHeld or false
-	patrolDbg.downHit = nil
-	patrolDbg.fwdHit = nil
-	patrolDbg.fwdDir = nil
-	patrolDbg.aim = nil
-	patrolDbg.tgt = nil
-	patrolDbg.tdist = 0
-	patrolDbg.arc = 0
-	patrolDbg.arcTotal = 0
-	if hookState.state and hookState.state.pos then
-		patrolDbg.alt = hookState.state.pos.Y
-		patrolDbg.speed = hookState.state.vel and hookState.state.vel.Magnitude or 0
+-- Auto Farm ------------------------------------------------------------------------
+-- Phases: CRUISE (ride the ring) -> TRANSIT (fly to a clear attack lane) -> STRIKE
+-- (dive, jab in spear reach, ram on the pass) -> PULL -> ESCAPE -> CRUISE.
+-- Safety, in order: plan around obstacles early (AF:steer), turn hard when the
+-- next tick would hit a wall (AF:emergency), brake below the crash threshold when
+-- boxed in. The aimlock hook and the impale combo step aside while AF.flying.
+--
+-- Flight model (MovementController + the Fast Fly governor): while boosted, every
+-- game tick the velocity moves ~50% toward (nose * 1.7 b/t), so the body follows
+-- the nose with about one tick of lag. Crash damage is (speed lost on a horizontal
+-- collision) * 10 - 3 PER TICK: a boosted wall touch costs ~14 of 20 HP and the
+-- boost re-accelerates into the wall every tick. A touch below 0.3 b/t is free.
+
+local AF_TURNS = { -30, 30, -60, 60, -90, 90 } -- soft-avoidance yaw offsets (degrees) from the goal
+local AF_PITCH = { 0, -0.6, -1.1 } -- 0 = the goal's own pitch, then two climb angles
+local AF_ESC = { 35, -35, 70, -70, 110, -110, 150, -150, 180 } -- hard-escape yaw offsets
+local AF_LANES = { 0, 45, -45, 90, -90, 135, -135, 180 } -- attack lanes around a target
+
+-- latest server snapshot of a rig: { pos, prevPos, dead, health, ... }
+local function afSnap(rig)
+	local info = rigInfo(rig)
+	local rem = info.uid and RigAnimator.remotes[info.uid]
+	return info.uid, rem and rem.s or nil
+end
+
+-- point the nose along a unit vector; slew-limited unless instant
+local function afNose(s, dir, instant)
+	local yaw = math.atan2(-dir.X, dir.Z)
+	local pitch = -math.asin(math.clamp(dir.Y, -1, 1))
+	if instant then
+		s.yaw, s.pitch = yaw, pitch
+		return
 	end
-	patrolDbg.state = State.PatrolOn and "CRUISE" or "OFF"
-	if State.PatrolOn then
-		local st0 = hookState.state
-		if not st0 or st0.dead then
-			patrolDbg.state = "DEAD"
-		elseif not Config.isElytra(st0.armor and st0.armor[2]) then
-			patrolDbg.state = "NO ELYTRA"
-		elseif st0.elytraBroken then
-			patrolDbg.state = "BROKEN"
+	s.yaw += math.clamp(shortestArcDelta(s.yaw, yaw), -0.14, 0.14)
+	s.pitch = math.clamp(s.pitch + math.clamp(pitch - s.pitch, -0.12, 0.12), -HALF_PI, HALF_PI)
+end
+
+-- the combat safe wall is a Part (invisible to block queries) and solid while tagged
+function AF:keepOut3(x, y, z)
+	local half = Config.LOBBY.SAFE_HALF
+	if not self.tagged then
+		return false
+	end
+	if self.inside then
+		return math.abs(x) > half - 1.2 or math.abs(z) > half - 1.2 -- trapped: never leave
+	end
+	return math.abs(x) < half + 1.2 and math.abs(z) < half + 1.2 and y < 18 -- outside: never enter
+end
+
+-- body box at (x, y, z) grown by margin; lift raises its floor so that low
+-- obstacles (a landing) can be ignored when looking for walls only
+function AF:blocked(x, y, z, margin, lift)
+	local b, h = self.box, 0.3 + margin
+	b.x0, b.y0, b.z0, b.x1, b.y1, b.z1 = x - h, y + (lift or 0), z - h, x + h, y + 1.8 + margin, z + h
+	return BlockGrid.shared().world:collidesAny(b) or self:keepOut3(x, y, z)
+end
+
+-- how far the body travels before it hits something if the nose points along dir
+function AF:simClear(pos, vel, dir, speed, ticks, margin, lift)
+	local world = BlockGrid.shared().world
+	local vx, vy, vz = vel.X, vel.Y, vel.Z
+	local px, py, pz = pos.X, pos.Y, pos.Z
+	local travelled = 0
+	for _ = 1, ticks do
+		vx += (dir.X * speed - vx) * self.simTurn
+		vy += (dir.Y * speed - vy) * self.simTurn
+		vz += (dir.Z * speed - vz) * self.simTurn
+		local nx, ny, nz = px + vx, py + vy, pz + vz
+		local step = math.sqrt(vx * vx + vy * vy + vz * vz)
+		travelled += step
+		if self:blocked(nx, ny, nz, margin, lift) then
+			return travelled - step
 		end
+		if step > 0.7 then
+			-- thin walls between two samples
+			local hit = BlockWorld.raycast(world, Vector3.new(px, py + 0.9, pz), Vector3.new(vx, vy, vz).Unit, step + 0.3)
+			if hit then
+				return travelled - step + hit
+			end
+		end
+		px, py, pz = nx, ny, nz
+	end
+	return travelled
+end
+
+function AF:lineClear(a, b, margin)
+	local dx, dy, dz = b.X - a.X, b.Y - a.Y, b.Z - a.Z
+	local steps = math.max(1, math.ceil(math.sqrt(dx * dx + dy * dy + dz * dz) / 0.6))
+	for i = 0, steps do
+		local t = i / steps
+		if self:blocked(a.X + dx * t, a.Y + dy * t, a.Z + dz * t, margin) then
+			return false
+		end
+	end
+	return true
+end
+
+-- same direction with the pitch (positive = down) clamped
+function AF:limited(dir, lo, hi)
+	return BlockWorld.lookVector(math.atan2(-dir.X, dir.Z), math.clamp(-math.asin(math.clamp(dir.Y, -1, 1)), lo, hi))
+end
+
+-- soft avoidance: if the goal direction is blocked inside the planning horizon,
+-- score a fan of turns/climbs around it and take the clearest one
+function AF:steer(s, want, speed, now)
+	local pos, vel = s.pos, s.vel
+	local need = speed * self.planTicks
+	local clear = self:simClear(pos, vel, want, speed, self.planTicks, self.margin)
+	local free = self.free
+	if free and (free == math.huge or clear >= free + 0.5) then
+		return want, math.huge -- and no speed cap: nothing is in the way before it
+	end
+	local best, bestClear = want, clear
+	local bestScore = math.min(clear, need) + 0.8 -- the goal keeps a bonus so we don't wiggle
+	if clear < need or now < self.evadeUntil then
+		local goalYaw = math.atan2(-want.X, want.Z)
+		local flat = math.clamp(-math.asin(math.clamp(want.Y, -1, 1)), -0.5, 0.45)
+		for _, turn in ipairs(AF_TURNS) do
+			for pi, pitch in ipairs(AF_PITCH) do
+				local dir = BlockWorld.lookVector(goalYaw + math.rad(turn), pi == 1 and flat or pitch)
+				local c = self:simClear(pos, vel, dir, speed, self.planTicks, self.margin)
+				local score = math.min(c, need) - math.abs(turn) * 0.04 - pi * 1.5
+				if score > bestScore then
+					best, bestClear, bestScore = dir, c, score
+				end
+			end
+		end
+		if best ~= want then
+			self.evadeUntil = now + 0.3
+		end
+	end
+	return best, bestClear
+end
+
+-- last line of defense: about to hit a wall next tick (or already scraped one)?
+-- turn hard toward the first clear escape, or brake below the crash threshold
+function AF:emergency(s, now)
+	local vel = s.vel
+	local speed = vel.Magnitude
+	local world = BlockGrid.shared().world
+	local danger = s.gliding and s.collidedH == true -- already scraped a wall last tick
+	if speed < 0.12 and not danger then
+		return nil
+	end
+	if not danger then
+		local nose = BlockWorld.lookVector(s.yaw, s.pitch)
+		local v1 = vel:Lerp(nose * speed, self.simTurn)
+		local x, y, z = s.pos.X + v1.X, s.pos.Y + v1.Y, s.pos.Z + v1.Z
+		-- walls only: anything we would merely step onto (<= 0.3 above the feet) is a landing
+		local b = self.box
+		b.x0, b.y0, b.z0, b.x1, b.y1, b.z1 = x - 0.3, y + 0.3, z - 0.3, x + 0.3, y + 1.6, z + 0.3
+		danger = world:collidesAny(b) or self:keepOut3(x, y, z)
+		if not danger and v1.Magnitude > 0.3 then
+			-- thin walls between here and there: centre, both sides, and low centre
+			local d = v1.Unit
+			local reach = v1.Magnitude + 0.35
+			local rx, rz = -d.Z, d.X
+			local rl = math.sqrt(rx * rx + rz * rz)
+			if rl > 0.01 then
+				rx, rz = rx / rl * 0.28, rz / rl * 0.28
+			else
+				rx, rz = 0, 0
+			end
+			local mid = s.pos + Vector3.new(0, 0.9, 0)
+			danger = BlockWorld.raycast(world, mid, d, reach) ~= nil
+				or BlockWorld.raycast(world, mid + Vector3.new(rx, 0.3, rz), d, reach) ~= nil
+				or BlockWorld.raycast(world, mid - Vector3.new(rx, 0, rz), d, reach) ~= nil
+				or BlockWorld.raycast(world, mid - Vector3.new(0, 0.6, 0), d, reach) ~= nil
+		end
+		if not danger and speed >= 0.12 then
+			-- two ticks out along the current nose (walls only - the floor is just a
+			-- landing): react before it becomes the next tick
+			local sp = math.max(speed, 0.4)
+			danger = self:simClear(s.pos, vel, BlockWorld.lookVector(s.yaw, s.pitch), sp, 2, 0.05, 0.35) < sp * 1.8
+		end
+	end
+	if not danger then
+		return nil
+	end
+	local headYaw = speed >= 0.12 and math.atan2(-vel.X, vel.Z) or s.yaw
+	local best, bestScore = nil, -1e9
+	for _, turn in ipairs(AF_ESC) do
+		local dir = BlockWorld.lookVector(headYaw + math.rad(turn), -0.2)
+		local c = self:simClear(s.pos, vel, dir, math.clamp(speed, 0.4, 1.2), 4, 0.05)
+		local score = c - math.abs(turn) * 0.02
+		if c > 3.2 and score > bestScore then
+			best, bestScore = dir, score
+		end
+	end
+	if best then
+		self.evadeUntil = now + 0.4
+		return best
+	end
+	-- boxed in: brake below the crash threshold (a wall touch under 0.3 b/t is free)
+	if speed > 0.2 then
+		s.vel = vel * (0.2 / speed)
+	end
+	s.rocketTicks = 0
+	self.holdUntil = now + 0.3
+	if now - self.brakeAt > 0.5 then
+		self.brakeAt = now
+		self.stats.brakes += 1
+		patrolDbg.note, patrolDbg.noteAt = "boxed in - braking", now
+	end
+	return nil
+end
+
+-- speed control: the boost holds ~1.7 b/t on its own, so slower flight means no
+-- boost plus a hand trim; faster targets just set the governor's pre-tick speed
+function AF:speedTo(s, target, now)
+	local speed = s.vel.Magnitude
+	if target < 1.0 then
+		self.holdUntil = now + 0.15
+		if speed > target + 0.08 then
+			s.vel = s.vel * math.max(0.8, target / speed)
+		end
+	elseif speed > target + 0.2 then
+		s.vel = s.vel * math.max(0.85, target / speed) -- bleed dive overspeed
+	end
+	if VelGov then
+		VelGov.holdUntil = self.holdUntil
+		VelGov.target = target < 1.0 and 0.4 or math.clamp(2 * (target - 0.95), 0.6, 2.2)
 	end
 end
 
-local function updatePatrol()
-	-- elytra patrol: ride the square arena wall at cruise altitude, swoop on the
-	-- first live target, strike with the spear (stance + lunge-jab + contact
-	-- impale), peel off back to cruise. Floor safety in layers: altitude-hold
-	-- steering, a down-ray hard guard (floor abort at 1.8 blocks), and the
-	-- force-refly hack - MovementController only blocks the jump-edge takeoff
-	-- while combat-tagged, it never CLEARS state.gliding mid-air.
+function AF:ringPoint(a, R)
+	local L = 2 * R
+	if a < L then
+		return -R + a, -R
+	elseif a < 2 * L then
+		return R, -R + (a - L)
+	elseif a < 3 * L then
+		return R - (a - 2 * L), R
+	end
+	return -R, R - (a - 3 * L)
+end
+
+-- next waypoint on the square ring (S -> E -> N -> W). Aims at a corner until it
+-- is one turn away, then rounds onto the next side. The old 16-block look-ahead
+-- cut every corner inward to ~42 blocks - through the solid safe wall.
+function AF:ringGoal(s, R, speed)
+	local cx = math.clamp(s.pos.X, -R, R)
+	local cz = math.clamp(s.pos.Z, -R, R)
+	local L = 2 * R
+	local arc
+	if R - cx <= math.min(cx + R, cz + R, R - cz) then
+		arc = L + (cz + R)
+	elseif cx + R <= math.min(cz + R, R - cz) then
+		arc = 3 * L + (R - cz)
+	elseif cz + R <= R - cz then
+		arc = cx + R
+	else
+		arc = 2 * L + (R - cx)
+	end
+	local arcNext = (math.floor(arc / L) + 1) * L
+	self.toCorner = arcNext - arc
+	self.arc, self.arcTotal = arc, 4 * L
+	local lookAhead = math.clamp(speed * 11, 7, 15)
+	local turnDist = 2.2 + speed
+	local goalArc
+	if self.toCorner > lookAhead then
+		goalArc = arc + lookAhead
+	elseif self.toCorner > turnDist then
+		goalArc = arcNext
+	else
+		goalArc = arcNext + (turnDist - self.toCorner) * 0.6 + 1.5
+	end
+	return self:ringPoint(goalArc % (4 * L), R)
+end
+
+-- nearest reachable target. Slow targets score best; a fast one (elytra flier) is
+-- avoided because the lead error at that speed empties the hit box.
+function AF:acquire(s, now)
+	local best, bestScore, bestSnap = nil, math.huge, nil
+	local px, py, pz = s.pos.X, s.pos.Y, s.pos.Z
+	local tagged = s.combatTagged == true
+	for rig in pairs(ActiveESP) do
+		local uid, snap = afSnap(rig)
+		local tp = snap and snap.pos
+		if uid and tp and rig.Parent and not isDead(rig) then
+			local dx, dy, dz = tp.X - px, tp.Y - py, tp.Z - pz
+			local dist = math.sqrt(dx * dx + dy * dy + dz * dz)
+			local tv = (snap.prevPos and tp - snap.prevPos) or Vector3.zero
+			local tvs = tv.Magnitude
+			-- unreachable while tagged: behind the closed safe wall
+			if dist < 140 and uid ~= DUMMY_UID and not rigInfo(rig).isLocal
+				and not Config.LOBBY.inSafe(tp)
+				and not (tagged and crossesSafeBox(px, pz, tp.X, tp.Z, 2)) then
+				local score = dist + (tvs > 0.5 and 80 or (tvs > 0.25 and 20 or 0))
+				local untilT = self.covered[uid]
+				if untilT and untilT > now then
+					score += 60
+				end
+				if score < bestScore then
+					best, bestScore, bestSnap = rig, score, snap
+				end
+			end
+		end
+	end
+	return best, bestSnap
+end
+
+-- an attack lane is a straight 35-degree descent into the target; the direct one
+-- (from our side) is tried first, then around the target. nil = under cover.
+function AF:pickLane(s, tp)
+	local run = self.laneHeight / math.tan(self.laneSlope)
+	local flyYaw = math.atan2(-(tp.X - s.pos.X), (tp.Z - s.pos.Z))
+	local best, bestScore = nil, math.huge
+	for _, off in ipairs(AF_LANES) do
+		local lane = BlockWorld.lookVector(flyYaw + math.rad(off), 0)
+		local clear = self:lineClear(
+			Vector3.new(tp.X - lane.X * run, tp.Y + self.laneHeight, tp.Z - lane.Z * run),
+			Vector3.new(tp.X - lane.X * 0.5, tp.Y + 1.2, tp.Z - lane.Z * 0.5),
+			0.3)
+		if clear then
+			local score = math.abs(off) * 1.5
+			if off ~= 0 then
+				-- cost of flying around to the far side of the target
+				score += Vector3.new(tp.X - lane.X * run - s.pos.X, 0, tp.Z - lane.Z * run - s.pos.Z).Magnitude * 0.25
+			end
+			if score < bestScore then
+				best, bestScore = lane, score
+			end
+			if off == 0 then
+				break -- the direct lane is clear: take it
+			end
+		end
+	end
+	return best
+end
+
+-- the game's own hit test (Client.pickTarget): the eye ray must enter the target's
+-- box (margin + aim forgiveness) between spear reach 2 and 4.5 with no block in front
+function AF:jabReady(s, snap)
+	local eye = s.pos + Vector3.new(0, s.eyeHeight or 1.62, 0)
+	local look = BlockWorld.lookVector(s.yaw, s.pitch)
+	local box = BlockWorld.entityBox(snap.pos, Config.SPEAR.HITBOX_MARGIN + Config.AIM_FORGIVENESS, 1.8)
+	local t = BlockWorld.rayBox(eye.X, eye.Y, eye.Z, look.X, look.Y, look.Z, box, Config.SPEAR.MAX_REACH)
+	if not t or t < self.jabMin or t > self.jabMax then
+		return false
+	end
+	local hit = BlockWorld.raycast(BlockGrid.shared().world, eye, look, t)
+	return hit == nil or hit >= t - 0.01
+end
+
+function AF:log(rig, result, why, damage)
+	local text = rig.Name .. " " .. result .. " (" .. why .. ")"
+	if damage > 0 then
+		text = text .. " -" .. string.format("%.1f", damage) .. " hp"
+	end
+	table.insert(self.recent, 1, text)
+	if #self.recent > 12 then
+		table.remove(self.recent)
+	end
+	self.note = text
+	patrolDbg.note, patrolDbg.noteAt = text, os.clock()
+end
+
+function AF:setPhase(name, now)
+	self.phase, self.phaseAt = name, now
+end
+
+-- drop the target, judge the strike, pull up
+function AF:endStrike(s, why)
+	local rig = self.target
+	self.target = nil
+	self.stats.swoops += 1
+	if rig then
+		if why == "kill" then
+			self.stats.kills += 1
+		end
+		local hp0, jabs = self.hpBefore, self.jabs
+		if jabs > 0 then
+			-- the hit registers a few ticks after the jab: judge the target's health then
+			task.delay(0.4, function()
+				local _, snap = afSnap(rig)
+				local hp = snap and snap.health
+				if (hp0 and hp and hp < hp0) or why == "kill" then
+					self.stats.hits += 1
+					self:log(rig, "hit", why, hp0 and hp and hp0 - hp or 0)
+				else
+					self.stats.misses += 1
+					self:log(rig, "miss", why, 0)
+				end
+			end)
+		else
+			self.stats.aborts += 1
+			self:log(rig, "abort", why, 0)
+		end
+	end
+	self.jabs, self.hpBefore = 0, nil
+	LockedRig = nil
+	State.LockActive = false
+	patrolVimStance(false)
+	self:setPhase("PULL", os.clock())
+end
+
+function AF:label(s)
+	if not State.PatrolOn or not s then
+		return "OFF"
+	end
+	if s.dead then
+		return "DEAD"
+	elseif not Config.isElytra(s.armor and s.armor[2]) then
+		return "NO ELYTRA"
+	elseif s.elytraBroken then
+		return "BROKEN"
+	elseif not s.gliding then
+		return "HOP"
+	elseif self.tagged and self.inside then
+		return "TRAPPED"
+	end
+	return self.phase
+end
+
+function AF:frame(s, now)
+	local pos, vel = s.pos, s.vel
+	local speed = vel.Magnitude
+	self.simTurn = (now < self.holdUntil) and 0.15 or 0.5 -- unboosted glide turns far slower
+	local spd = State.PatrolSpeed or 1.4
+	local want
+	local instant = false
+	self.jabWanted = false
+	self.free = nil -- distance to the point where the path turns anyway
+	local rig = self.target
+
+	if rig then
+		local uid, snap = afSnap(rig)
+		local tp = snap and snap.pos
+		self.snapNow = snap
+		if not (uid and tp and rig.Parent) or isDead(rig) or snap.dead then
+			self:endStrike(s, (snap.dead or isDead(rig)) and "kill" or "target gone")
+		elseif Config.LOBBY.inSafe(tp) then
+			self:endStrike(s, "target reached the safe zone")
+		else
+			self.targetDist = (tp - pos).Magnitude
+			local passPt = Vector3.new(tp.X, tp.Y + 1.2, tp.Z)
+			if self.phase == "TRANSIT" then
+				local dxh, dzh = tp.X - pos.X, tp.Z - pos.Z
+				local horiz = math.sqrt(dxh * dxh + dzh * dzh)
+				local slope = (pos.Y - passPt.Y) / math.max(horiz, 0.01)
+				-- begin the dive as soon as the body's line to the pass point is clear
+				if horiz < 50 and slope < 1.1 and slope > -0.5 and self:lineClear(pos, passPt, 0.3) then
+					self.laneYaw = math.atan2(-dxh, dzh)
+					self.jabs, self.hpBefore, self.startAt = 0, nil, now
+					self:setPhase("STRIKE", now)
+				elseif now - self.phaseAt > 9 then
+					self:endStrike(s, "could not reach the attack lane")
+				else
+					if now >= self.nextLane then
+						self.nextLane = now + 0.5
+						local lane = self:pickLane(s, tp)
+						if lane then
+							self.laneYaw = math.atan2(-lane.X, lane.Z)
+						else
+							self.covered[uid] = now + 3
+							self:endStrike(s, "no clear attack lane")
+						end
+					end
+					if self.phase == "TRANSIT" then
+						local run = self.laneHeight / math.tan(self.laneSlope)
+						local lx, lz = -math.sin(self.laneYaw), math.cos(self.laneYaw)
+						local gx, gy, gz = passPt.X - lx * run, tp.Y + self.laneHeight, passPt.Z - lz * run
+						want = self:limited(Vector3.new(gx - pos.X, gy - pos.Y, gz - pos.Z).Unit, -0.6, 0.5)
+						self.free = Vector3.new(gx - pos.X, gy - pos.Y, gz - pos.Z).Magnitude
+						self.aimWorld = Vector3.new(gx, gy, gz) * BLOCK
+					end
+				end
+			end
+			if self.phase == "STRIKE" then
+				local tv = (snap.prevPos and tp - snap.prevPos) or Vector3.zero
+				local horiz = math.sqrt((tp.X - pos.X) ^ 2 + (tp.Z - pos.Z) ^ 2)
+				local pred = tp + tv * (horiz / math.max(speed, 0.8) + 1) -- where the target will be at the pass
+				local eye = pos + Vector3.new(0, s.eyeHeight or 1.62, 0)
+				local toAim = Vector3.new(pred.X, pred.Y + 0.9, pred.Z) - eye
+				local remaining = toAim.Magnitude
+				local horizRem = math.sqrt(toAim.X * toAim.X + toAim.Z * toAim.Z)
+				self.targetDist = remaining
+				patrolArmSpear(s)
+				spd = State.StrikeSpeed or 1.7
+				local lx, lz = -math.sin(self.laneYaw), math.cos(self.laneYaw)
+				if (pred.X - pos.X) * lx + (pred.Z - pos.Z) * lz < -1.2 then
+					self:endStrike(s, "flew past")
+				elseif now - self.startAt > 2.6 then
+					self:endStrike(s, "strike timed out")
+				elseif remaining > 2.8 and not self:lineClear(eye, eye + toAim * (1 - 0.7 / remaining), 0.1) then
+					self:endStrike(s, "line to the target blocked")
+				elseif remaining > 6.5 then
+					-- straight run to the pass point (the line was verified clear at hand-off), spear held out
+					want = self:limited((Vector3.new(pred.X, pred.Y + 1.2, pred.Z) - pos).Unit, -0.6, 0.9)
+					self.free = (Vector3.new(pred.X, pred.Y + 1.2, pred.Z) - pos).Magnitude
+					if P.armAt == nil or now - P.armAt > 0.25 then
+						patrolVimStance(true)
+					end
+				else
+					-- final: nose exactly on the target (that is the jab ray), the body curves into it
+					want = toAim.Unit
+					-- the final dive is its own plan: with the nose on the target the body line hits the ground just
+					-- short of it, so the soft planner must not "correct" the dive; the hard wall layer and the pull guard it
+					self.free = math.huge
+					instant = true
+					local pull = 1.0 + speed * 0.15 -- late enough to ram the target box on the way past
+					if horizRem <= pull then
+						self:endStrike(s, "pass")
+					elseif self.jabs > 0 then
+						patrolVimStance(true) -- back out for the ram on the pass
+					elseif remaining < 5 and now - lastAutoJab > self.jabGap then
+						self.jabWanted = true
+					end
+				end
+				if self.phase == "STRIKE" then
+					self.aimWorld = eye + want * BLOCK * math.min(remaining, 12)
+				end
+			end
+		end
+	end
+
+	if self.phase == "PULL" or self.phase == "ESCAPE" then
+		want = BlockWorld.lookVector(self.laneYaw, -0.5)
+		spd = 1.8
+		if self.phase == "PULL" then
+			if now - self.phaseAt > 0.3 then
+				self:setPhase("ESCAPE", now)
+			end
+		elseif now - self.phaseAt > 0.45 then
+			self:setPhase("CRUISE", now)
+			P.pauseUntil = now + 0.2
+		end
+	end
+
+	if self.phase == "CRUISE" then
+		local R = (self.tagged and self.inside and 30) or math.clamp(State.PatrolRadius or 47, 46, 116)
+		local gx, gz = self:ringGoal(s, R, speed)
+		local altErr = (State.PatrolAltitude or 14) - pos.Y
+		local pitch
+		if altErr > 0 then
+			-- ease the nose flat as we near cruise height: a max-pitch climb coasts past it
+			pitch = -math.min(0.5, math.max(0.08, altErr * 0.07))
+		else
+			pitch = math.clamp(-altErr * 0.13, 0, 0.45)
+		end
+		want = BlockWorld.lookVector(math.atan2(-(gx - pos.X), gz - pos.Z), pitch)
+		self.aimWorld = Vector3.new(gx, State.PatrolAltitude or 14, gz) * BLOCK
+		-- tight ring corners want less speed (the safe wall is solid while tagged)
+		if self.toCorner < 4.2 + speed then
+			spd = math.min(spd, (self.tagged and not self.inside) and 1.0 or 1.3)
+		end
+		if now >= P.pauseUntil and now >= self.nextAcquire then
+			self.nextAcquire = now + 0.25
+			local target, snap = self:acquire(s, now)
+			if target then
+				local lane = self:pickLane(s, snap.pos)
+				local tuid = afSnap(target)
+				if lane then
+					self.target, self.snapNow = target, snap
+					self.laneYaw = math.atan2(-lane.X, lane.Z)
+					self.nextLane = now + 0.5
+					LockedRig = target
+					State.LockActive = true
+					self:setPhase("TRANSIT", now)
+				else
+					self.covered[tuid] = now + 3
+				end
+			end
+		end
+	end
+
+	self:finish(s, now, want, spd, instant)
+end
+
+function AF:finish(s, now, want, spd, instant)
+	if not want then
+		want = BlockWorld.lookVector(s.yaw, s.pitch) -- hold the heading
+	end
+	local esc = self:emergency(s, now)
+	if esc then
+		want, instant, spd = esc, true, math.min(spd, 1.2)
+	end
+	local dir, clear = self:steer(s, want, math.max(s.vel.Magnitude, 0.6), now)
+	self.clear = clear
+	afNose(s, dir, instant)
+	if self.jabWanted and self.snapNow and self:jabReady(s, self.snapNow) then
+		local atkUid = afSnap(self.target)
+		if atkUid then
+			lastAutoJab = now
+			self.jabs += 1
+			self.stats.jabs += 1
+			self.hpBefore = self.snapNow.health
+			patrolVimStance(false) -- can't jab while the spear is out
+			task.delay(0.04, function()
+				pcall(function()
+					Remotes.Attack:FireServer(atkUid)
+				end)
+			end)
+		end
+	end
+	-- slow down when the way ahead is short: (clear - 2) / 6 blocks per tick
+	self:speedTo(s, math.min(spd, math.clamp((clear - 2) / 6, 0.5, 3)), now)
+end
+
+local function feedPatrolDbg()
+	local s = hookState.state
+	patrolDbg.ringH = State.PatrolRadius or 47
+	patrolDbg.held = s and s.hotbar and s.hotbar[s.heldSlot or 0] or nil
+	patrolDbg.stance = stanceOn or P.stanceHeld or false
+	patrolDbg.tgt = AF.target
+	patrolDbg.tdist = AF.targetDist or 0
+	patrolDbg.arc, patrolDbg.arcTotal = AF.arc or 0, AF.arcTotal or 0
+	patrolDbg.aim = AF.aimWorld
+	patrolDbg.kills = AF.stats.kills
+	patrolDbg.downHit, patrolDbg.fwdHit, patrolDbg.fwdDir = nil, nil, nil
+	if s and s.pos then
+		patrolDbg.alt = s.pos.Y
+		patrolDbg.speed = s.vel and s.vel.Magnitude or 0
+		patrolDbg.downHit = BlockWorld.raycast(BlockGrid.shared().world, s.pos, Vector3.new(0, -1, 0), 40)
+		if AF.clear and AF.clear < 40 and s.vel and s.vel.Magnitude > 0.1 then
+			patrolDbg.fwdHit = AF.clear
+			patrolDbg.fwdDir = s.vel.Unit
+		end
+	end
+	patrolDbg.state = AF:label(s)
+end
+
+local function updateAutoFarm()
 	local s = hookState.state
 	-- not flying (toggled off, dead, no/broken elytra): put everything down - a
-	-- held right-click or an auto-armed slot must never outlive the patrol
+	-- held right-click or an auto-armed slot must never outlive the autopilot
 	if not (State.PatrolOn and s and not s.dead
 		and Config.isElytra(s.armor and s.armor[2])
 		and not s.elytraBroken) then
+		AF.flying = false
 		patrolStandDown(s)
 		return
 	end
 	local now = os.clock()
-	local locked = State.LockActive and LockedRig and LockedRig.Parent
 	if VelGov then
 		govSetOn(true)
-		VelGov.target = locked and (State.FarmSpeed or 1.8) or (State.PatrolSpeed or 1.4)
 	end
+	AF.flying = true
+	AF.tagged = s.combatTagged == true
+	AF.inside = Config.LOBBY.inSafe(s.pos)
 
-	-- force-refly: airborne + elytra + not gliding = re-engage. Works through
-	-- the combat lock (the game only gates the jump edge, never resets the
-	-- flag mid-air). On the ground the game force-clears gliding every tick,
-	-- so hop instead and this picks it up the frame we leave the floor.
-	if not s.gliding and not s.onGround then
-		s.gliding = true
-	end
-	if s.onGround and now >= P.nextHop then
-		P.nextHop = now + 0.6
-		patrolDbg.state = "HOP"
-		patrolDbg.note = "on the floor - hopping + forcing the glide"
-		patrolDbg.noteAt = now
-		pcall(function()
-			local VIM = game:GetService("VirtualInputManager")
-			VIM:SendKeyEvent(true, Enum.KeyCode.Space, false, game)
-			task.delay(0.08, function()
-				VIM:SendKeyEvent(false, Enum.KeyCode.Space, false, game)
+	if not s.gliding then
+		-- force-refly: airborne + not gliding = re-engage. Works through the combat
+		-- lock (the game only gates the jump edge, never resets the flag mid-air). On
+		-- the ground the game force-clears gliding every tick, so hop instead and
+		-- this picks it up the frame we leave the floor.
+		if not s.onGround then
+			s.gliding = true
+		elseif now >= P.nextHop then
+			P.nextHop = now + 0.6
+			pcall(function()
+				local VIM = game:GetService("VirtualInputManager")
+				VIM:SendKeyEvent(true, Enum.KeyCode.Space, false, game)
+				task.delay(0.08, function()
+					VIM:SendKeyEvent(false, Enum.KeyCode.Space, false, game)
+				end)
 			end)
-		end)
-	end
-
-	-- stuck detector: pressed against something at zero speed while gliding
-	-- (the closed safe wall, a structure) -> drop the pass, retry from cruise
-	if s.gliding and s.vel and s.vel.Magnitude < 0.25 then
-		P.stuckAt = P.stuckAt or now
-		if now - P.stuckAt > 0.6 then
-			P.stuckAt = nil
-			State.LockActive = false
-			LockedRig = nil
-			patrolDisarmSpear(s)
-			P.struckAt = nil
-			P.pauseUntil = now + 1.5
-			patrolDbg.state = "PEEL"
-			patrolDbg.note = "stuck on something - retrying from cruise"
-			patrolDbg.noteAt = now
 		end
-	else
-		P.stuckAt = nil
-	end
-
-	if locked then
-		patrolDbg.state = "SWOOP"
-		patrolDbg.tgt = LockedRig
-		-- arm the spear every frame (idempotent) so the stance/jab can engage
-		patrolArmSpear(s)
-		-- swoop maintenance: kill releases; the floor guard aborts a doomed
-		-- dive; once the pass enters strike range it gets ~0.9s (jab + contact
-		-- impale) and then breaks off back to cruise instead of dogfighting
-		local anchor = LockedRig:FindFirstChild("Torso") or rigAnchor(LockedRig)
-		local eye2 = eyePosition()
-		local distB = anchor and eye2 and ((anchor.Position - eye2).Magnitude / BLOCK) or math.huge
-		patrolDbg.tdist = distB
-		local ground = s.pos and BlockWorld.raycast(BlockGrid.shared().world, s.pos, Vector3.new(0, -1, 0), 40)
-		patrolDbg.downHit = ground
-		-- forward ray on the swoop too: imminent impact feeds the lock's flare
-		-- (works even with ComboFlare off) instead of eating a wall mid-dive
-		if s.vel and s.vel.Magnitude > 0.3 and s.pos then
-			local eyeBlock = s.pos + Vector3.new(0, s.eyeHeight or 1.62, 0)
-			local speed = s.vel.Magnitude
-			local fwdDir = s.vel.Unit
-			local hit = BlockWorld.raycast(BlockGrid.shared().world, eyeBlock, fwdDir, speed * 20)
-			patrolDbg.fwdHit = hit
-			patrolDbg.fwdDir = fwdDir
-			if hit and hit <= speed * 4 then
-				patrolFlareUntil = now + 0.3
-			end
-		end
-		local peel = false
-		local pauseAfter = 1.2
-		local peelWhy = nil
-		if isDead(LockedRig) then
-			peel = true
-			pauseAfter = State.FarmClimb or 2
-			peelWhy = "KILL confirmed on " .. LockedRig.Name
-			patrolDbg.kills += 1
-		elseif ground and ground < 1.8 then
-			-- a dive at a ground target is SUPPOSED to lose altitude - only
-			-- abort when the floor is actually about to eat us (crash damage)
-			peel = true
-			pauseAfter = 1
-			peelWhy = ("floor abort - ground %.1fb below"):format(ground)
-		else
-			if distB <= 4.5 then
-				if not P.struckAt then
-					patrolDbg.state = "STRIKE"
-				end
-				P.struckAt = P.struckAt or now
-			end
-			if P.struckAt and s.vel and anchor and eye2 then
-				local toT = anchor.Position - eye2
-				if toT:Dot(s.vel) < 0 and distB > 2 then
-					peel = true -- flew PAST the target (contact range is ~1.2) - break off
-					peelWhy = "flew past the target"
-				end
-			end
-			if P.struckAt and now - P.struckAt > 0.9 then
-				peel = true
-				peelWhy = "strike window over - no connect"
-			end
-			-- safe zone: while combat-tagged it is CLOSED (leaving = death), so the
-			-- response depends on the tag; untagged we simply bail out
-			if s.pos and Config.LOBBY and Config.LOBBY.inSafe then
-				if Config.LOBBY.inSafe(s.pos) then
-					peel = true
-					if s.combatTagged then
-						pauseAfter = 0.3
-						peelWhy = "in the closed safe zone - holding inside until the tag expires"
-					else
-						pauseAfter = 1.5
-						peelWhy = "drifted into the safe zone - bailing"
-					end
-				elseif anchor and Config.LOBBY.inSafe(anchor.Position / BLOCK) then
-					peel = true
-					pauseAfter = 1.5
-					peelWhy = s.combatTagged and "target ran into the CLOSED safe zone - dropped" or "target ran into the safe zone - dropped"
-				end
-			end
-			-- tagged: if the path to the target now crosses the closed safe wall,
-			-- give up the pass (the target ran to the far side of the zone)
-			if not peel and s.combatTagged and anchor and s.pos
-				and crossesSafeBox(s.pos.X, s.pos.Z, anchor.Position.X / BLOCK, anchor.Position.Z / BLOCK, 2) then
-				peel = true
-				pauseAfter = 1.5
-				peelWhy = "path to target crosses the closed safe wall - dropped"
-			end
-			-- bounded swoop: a pass that bleeds low without reaching strike
-			-- range gets cut - retry from cruise with a fresh intercept.
-			-- Far targets need real travel time (6s ≈ 40+ blocks at swoop
-			-- speed), so the cap is generous; the low-chase cut is the sharp one
-			if not peel and not P.struckAt then
-				if distB > 8 and anchor and s.pos and s.pos.Y < anchor.Position.Y / BLOCK + 2 then
-					peel = true
-					pauseAfter = 1.2
-					peelWhy = "chase went low and long - retrying from cruise"
-				elseif now - (P.swoopAt or now) > 6 then
-					peel = true
-					pauseAfter = 1
-					peelWhy = "pass timed out - retrying"
-				end
-			end
-			-- strike: patrol drives the spear itself (independent of the
-			-- Impale Combo toggle). Real right-click hold on the approach
-			-- (native use system), lunge-jab at reach, contact impale does
-			-- the rest at speed.
-			local heldDef = ItemDefs.items[s.hotbar and s.hotbar[s.heldSlot] or ""]
-			local heldUse = heldDef and heldDef.use
-			local armed = heldUse == "spear" or (heldUse == "stormbreaker" and State.ComboStormbreaker)
-			if armed and not peel then
-				if not isDead(LockedRig) and distB <= 4.5 and (now - lastAutoJab) > 1.2 then
-					lastAutoJab = now
-					patrolVimStance(false) -- can't jab while the spear is out
-					local atkUid = rigInfo(LockedRig).uid or 0
-					task.delay(0.06, function()
-						pcall(function()
-							Remotes.Attack:FireServer(atkUid)
-						end)
-					end)
-					dbg("patrol: lunge-jab uid=" .. tostring(atkUid))
-				elseif P.armAt == nil or now - P.armAt > 0.25 then
-					-- let the server's heldSlot view catch up after an auto-arm
-					-- slot switch before engaging the use system
-					patrolVimStance(true)
-				end
-			elseif not armed then
-				patrolVimStance(false)
-			end
-		end
-		if peel then
-			patrolDbg.state = "PEEL"
-			patrolDbg.note = peelWhy or "peeling off"
-			patrolDbg.noteAt = now
-			State.LockActive = false
-			LockedRig = nil
-			patrolDisarmSpear(s)
-			P.struckAt = nil
-			P.pauseUntil = now + pauseAfter
+		if not s.gliding then
+			-- waiting for the glide to catch: nose up toward the ring
+			AF:setPhase("CRUISE", now)
+			local R = (AF.tagged and AF.inside and 30) or math.clamp(State.PatrolRadius or 47, 46, 116)
+			local gx, gz = AF:ringGoal(s, R, 0)
+			afNose(s, BlockWorld.lookVector(math.atan2(-(gx - s.pos.X), gz - s.pos.Z), -0.5), false)
+			AF:speedTo(s, 0.9, now)
+			return
 		end
 	end
-	locked = State.LockActive and LockedRig and LockedRig.Parent
-	if not locked then
-		if now < P.pauseUntil then
-			patrolDbg.state = "PAUSE"
-		end
-		-- cruise: ride the SQUARE arena wall (the perimeter is a square, not a
-		-- circle - project onto the wall line and aim ~16 blocks of edge ahead)
-		if s.gliding and s.pos then
-			-- TRAPPED: while combat-tagged the safe zone is CLOSED and leaving
-			-- counts as a death - if we are inside, circle an inner ring until
-			-- the tag expires instead of steering back out to the patrol ring
-			local trapped = s.combatTagged and Config.LOBBY and Config.LOBBY.inSafe and Config.LOBBY.inSafe(s.pos)
-			local H = trapped and 30 or math.clamp(State.PatrolRadius or 47, 46, 116)
-			if trapped then
-				patrolDbg.state = "TRAPPED"
-				patrolDbg.note = "safe zone is closed while tagged - circling inside until it expires"
-				patrolDbg.noteAt = now
-			end
-			local x, z = s.pos.X, s.pos.Z
-			local cx, cz = math.clamp(x, -H, H), math.clamp(z, -H, H)
-			local L = 2 * H
-			-- nearest edge -> arc position around the perimeter
-			local dE, dW, dS, dN = H - cx, cx + H, cz + H, H - cz
-			local dmin = math.min(dE, dW, dS, dN)
-			local arc
-			if dmin == dE then
-				arc = L + (cz + H)
-			elseif dmin == dW then
-				arc = 3 * L + (H - cz)
-			elseif dmin == dS then
-				arc = cx + H
-			else
-				arc = 2 * L + (H - cx)
-			end
-			patrolDbg.arc = arc
-			patrolDbg.arcTotal = 4 * L
-			local ta = (arc + 16) % (4 * L)
-			local side = math.floor(ta / L) % 4
-			local t = ta % L
-			local tx, tz
-			if side == 0 then
-				tx, tz = -H + t, -H
-			elseif side == 1 then
-				tx, tz = H, -H + t
-			elseif side == 2 then
-				tx, tz = H - t, H
-			else
-				tx, tz = -H, H - t
-			end
-			local dir = Vector3.new(tx - x, 0, tz - z)
-			if dir.Magnitude > 0.01 then
-				dir = dir.Unit
-				s.yaw += shortestArcDelta(s.yaw, math.atan2(-dir.X, dir.Z)) * 0.12
-			end
-			patrolDbg.aim = Vector3.new(tx, State.PatrolAltitude or 14, tz) * BLOCK
-			local ground = BlockWorld.raycast(BlockGrid.shared().world, s.pos, Vector3.new(0, -1, 0), 40)
-			patrolDbg.downHit = ground
-			local altErr = (State.PatrolAltitude or 14) - s.pos.Y
-			local wantPitch
-			if altErr > 0 then
-				-- ease the nose flat as we near cruise height: a max-pitch climb
-				-- at the target altitude coasts dozens of blocks past it
-				wantPitch = -math.min(0.5, math.max(0.08, altErr * 0.07))
-			else
-				wantPitch = math.clamp(-altErr * 0.13, 0, 0.45)
-			end
-			local blend = 0.1
-			if ground and ground < 4.5 then
-				wantPitch = -0.65
-				blend = 0.25
-			end
-			-- forward obstacle ray along the velocity: anything within ~0.3s of
-			-- flight path = flare over it (catches roofs/walls/trees ahead, not
-			-- just what is directly below)
-			if s.vel and s.vel.Magnitude > 0.3 then
-				local eyeBlock = s.pos + Vector3.new(0, s.eyeHeight or 1.62, 0)
-				local speed = s.vel.Magnitude
-				local fwdDir = s.vel.Unit
-				local hit = BlockWorld.raycast(BlockGrid.shared().world, eyeBlock, fwdDir, speed * 20)
-				patrolDbg.fwdHit = hit
-				patrolDbg.fwdDir = fwdDir
-				if hit and hit <= speed * 6 then
-					wantPitch = -0.7
-					blend = 0.3
-					patrolFlareUntil = now + 0.3
-				end
-				-- workspace sweep: non-block obstacles the block ray cannot see
-				-- (the combat safe-zone wall is a Part, not a block)
-				local char = LocalPlayer.Character
-				if char then
-					sweepParams.FilterDescendantsInstances = { char }
-					local wh = workspace:Raycast(eyeBlock * BLOCK, fwdDir * speed * 20 * BLOCK, sweepParams)
-					if wh and wh.Distance <= speed * 6 * BLOCK then
-						wantPitch = -0.7
-						blend = 0.3
-						patrolFlareUntil = now + 0.3
-					end
-				end
-			end
-			s.pitch = s.pitch + (wantPitch - s.pitch) * blend
-		end
-		if now >= P.pauseUntil then
-			local t = patrolAcquire()
-			if t and not isDead(t) then
-				LockedRig = t
-				State.LockActive = true
-				P.struckAt = nil
-				P.swoopAt = os.clock()
-				local inf = rigInfo(t)
-				patrolDbg.tgtBot = (inf.uid or 0) < 0
-				patrolDbg.note = "locking " .. t.Name .. (patrolDbg.tgtBot and " [bot]" or " [player]")
-				patrolDbg.noteAt = os.clock()
-			end
-		end
-	end
+	AF:frame(s, now)
 end
 
 local function updateInventoryAutomation()
@@ -2679,7 +3012,7 @@ table.insert(Connections, RunService.RenderStepped:Connect(function()
 	updateFarm()
 	updateElytraWarning()
 	feedPatrolDbg()
-	updatePatrol()
+	updateAutoFarm()
 	updateInventoryAutomation()
 	updateDropsAutomation()
 	updateVision()
@@ -2749,6 +3082,7 @@ local G = {
 	rocketKeep = 20,
 	cancelCount = 0,
 	cancelTicks = 0, -- frames left to hold gliding off after a Space-cancel
+	holdUntil = 0, -- os.clock() until which the autopilot forbids boosting (brake / slow flight)
 	stats = { maxSpeed = 0, ticks = 0 },
 	state = nil, -- the MovementController state table being boosted
 	lastAge = -1,
@@ -2824,6 +3158,9 @@ G.conn = RunService.Heartbeat:Connect(function()
 	if not G.on then
 		return
 	end
+	if G.holdUntil and os.clock() < G.holdUntil then
+		return -- the autopilot is braking or flying slow: no boost, no rocket top-up
+	end
 	local state = G.state
 	if not live then
 		-- no camera hook (ESP half unloaded): re-locate the table by heap scan
@@ -2861,7 +3198,6 @@ G.conn = RunService.Heartbeat:Connect(function()
 	end
 end)
 
-
 -- Safe rejoin -------------------------------------------------------------------
 -- Leaving while combat-tagged wipes the loot (Config.COMBAT_TAG.SECONDS = 15), so
 -- every rejoin checks the tag first. getgenv().CombatTagged() = seconds left (0 = clear).
@@ -2898,12 +3234,11 @@ getgenv().SafeRejoin = function(sameServer)
 	return { ok = true }
 end
 
-
 -- teardown + boot -------------------------------------------------------------
 
 -- everything this module put into getgenv(): cleared together, so no console
 -- API is left pointing at a destroyed window or a stopped loop
-local CONSOLE_KEYS = { "RigESP", "RigESP_Unload", "DropsAuto", "Patrol", "VelGov", "VelGovStop", "CombatTagged", "SafeRejoin" }
+local CONSOLE_KEYS = { "RigESP", "RigESP_Unload", "DropsAuto", "Patrol", "VelGov", "VelGovStop", "CombatTagged", "SafeRejoin", "AutoFarm" }
 
 fullTeardown = function()
 	tornDown = true

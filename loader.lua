@@ -135,6 +135,11 @@ local GAMES = {
 		places = { 84010133451173 },              -- main (early access)
 	},
 	{
+		slug = "steal-time-swords", name = "Steal TIME for SWORDS", note = "fast case opener",
+		universes = { 5048990623 },               -- Verified Plays
+		places = { 14639856040 },                 -- main
+	},
+	{
 		slug = "1-kill-1-armor", name = "1 Kill = 1 Armor!", note = "TP-behind kill farm",
 		universes = { 8798246146 },               -- 1 Kill = 1 Armor!
 		places = { 132547252102193 },             -- main
@@ -158,6 +163,11 @@ local GAMES = {
 		slug = "1-heart-per-kill", name = "+1 Heart Per Kill", note = "Rig ESP + pipeline lock",
 		universes = { 10769069172 },              -- 1HPK
 		places = { 82331798712738 },             -- main
+	},
+	{
+		slug = "1-upgrade-per-kill", name = "+1 Upgrade Per Kill", note = "kill aura + autoplay",
+		universes = { 10776896401 },              -- Herca studio (CRATER)
+		places = { 111681148421900 },             -- main
 	},
 }
 

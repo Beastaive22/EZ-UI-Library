@@ -16,6 +16,9 @@ local STATE_COLORS = {
 	STRIKE = Color3.fromRGB(255, 80, 80),
 	PEEL = Color3.fromRGB(255, 230, 90),
 	PAUSE = Color3.fromRGB(170, 170, 185),
+	TRANSIT = Color3.fromRGB(120, 200, 140),
+	PULL = Color3.fromRGB(255, 230, 90),
+	ESCAPE = Color3.fromRGB(200, 170, 255),
 	HOP = Color3.fromRGB(200, 130, 255),
 	TRAPPED = Color3.fromRGB(255, 60, 60),
 	DEAD = Color3.fromRGB(150, 150, 150),
@@ -229,7 +232,7 @@ local function render(dbg, s, block, ringH, cruise, enabled)
 	-- defensive reads: this chunk is fetched separately from the main module, so it
 	-- has to tolerate a main module that does not (yet) send one of these fields
 	local lines = {
-		("PATROL: %s"):format(dbg.state or "?"),
+		("AUTO FARM: %s"):format(dbg.state or "?"),
 		("tgt: %s%s"):format(dbg.tgt and dbg.tgt.Name or "-", (dbg.tgt and dbg.tgtBot) and " [BOT]" or ""),
 		("dist %s  alt %.1f/%d  spd %.2f"):format(dbg.tgt and ("%.1fb"):format(dbg.tdist or 0) or "-", dbg.alt or 0, cruise or 0, dbg.speed or 0),
 		("ring %db  arc %d%%"):format(ringH or 0, (dbg.arcTotal or 0) > 0 and math.floor((dbg.arc or 0) / dbg.arcTotal * 100 + 0.5) or 0),
