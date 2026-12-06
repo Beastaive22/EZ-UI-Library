@@ -220,21 +220,23 @@ local function render(dbg, s, block, ringH, cruise, enabled)
 			local sp = project(cam, anchor.Position)
 			if sp then
 				objs.tgtRing.Position = sp
-				objs.tgtRing.Radius = math.clamp(2600 / math.max(dbg.tdist, 1), 10, 70)
+				objs.tgtRing.Radius = math.clamp(2600 / math.max(dbg.tdist or 1, 1), 10, 70)
 				objs.tgtRing.Visible = true
 			end
 		end
 	end
 	-- thoughts panel (right of the hub window)
+	-- defensive reads: this chunk is fetched separately from the main module, so it
+	-- has to tolerate a main module that does not (yet) send one of these fields
 	local lines = {
-		("PATROL: %s"):format(dbg.state),
+		("PATROL: %s"):format(dbg.state or "?"),
 		("tgt: %s%s"):format(dbg.tgt and dbg.tgt.Name or "-", (dbg.tgt and dbg.tgtBot) and " [BOT]" or ""),
-		("dist %s  alt %.1f/%d  spd %.2f"):format(dbg.tgt and ("%.1fb"):format(dbg.tdist) or "-", dbg.alt, cruise, dbg.speed),
-		("ring %db  arc %d%%"):format(ringH, dbg.arcTotal > 0 and math.floor(dbg.arc / dbg.arcTotal * 100 + 0.5) or 0),
+		("dist %s  alt %.1f/%d  spd %.2f"):format(dbg.tgt and ("%.1fb"):format(dbg.tdist or 0) or "-", dbg.alt or 0, cruise or 0, dbg.speed or 0),
+		("ring %db  arc %d%%"):format(ringH or 0, (dbg.arcTotal or 0) > 0 and math.floor((dbg.arc or 0) / dbg.arcTotal * 100 + 0.5) or 0),
 		("ray-down %s  ray-fwd %s"):format(dbg.downHit and ("%.1fb"):format(dbg.downHit) or "clear", dbg.fwdHit and ("%.1fb"):format(dbg.fwdHit) or "clear"),
 		("held %s  stance %s"):format(tostring(dbg.held), dbg.stance and "ON" or "off"),
-		("kills %d"):format(dbg.kills),
-		("> %s"):format(dbg.note),
+		("kills %d"):format(dbg.kills or 0),
+		("> %s"):format(dbg.note or "-"),
 	}
 	local panelX = cam.ViewportSize and (cam.ViewportSize.X - 260) or 14
 	for i, t in ipairs(objs.texts) do

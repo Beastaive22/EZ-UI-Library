@@ -2,23 +2,21 @@
 if game.GameId ~= 10769069172 then return end
 
 --[[
-	RIG ESP + PIPELINE LOCK — for "⚡ +1 Heart Per Kill" (place 82331798712738)
-	Executor: Potassium (sUNC)
+	"+1 Heart Per Kill" (place 82331798712738) - executor: Potassium (sUNC)
 
-	FIXES vs the old version:
-	- Aimlock no longer writes Camera.CFrame (the game's CameraController rebuilds it
-	  from its own state every frame, which caused the desync). Instead we hook
-	  CameraController.render and steer state.yaw / state.pitch — the exact values
-	  the game's camera, viewmodel arms, body yaw and aim all read. Lock is now
-	  pixel-tight and releases with zero snap-back.
-	- Yaw/pitch math matches the game's own convention (yaw = atan2(-dx, dz),
-	  pitch = -asin(dy), positive pitch = looking down).
-	- Armor is read from the source instance's "ArmorPieces" attribute (EntityInfo
-	  pattern, same as the game's RigAnimator) and shown as real item names from
-	  ItemDefs ("Diamond Chestplate"), color-coded by material — instead of the
-	  wrong "Armor" / raw-id text.
-	- Labels now show: name, hearts (kill count), bounty flag, distance, main item
-	  display name, offhand, and full armor pieces.
+	ESP      rig glow + wrap-around labels (name, hearts, distance, held item,
+			 offhand, armor) and rare ground-drop ESP
+	Lock     aimlock that steers the game's own camera state (yaw/pitch) through
+			 a CameraController.render hook - never writes Camera.CFrame
+	Combat   impale combo: body lock, intercept lead, structure flare, auto stance/jab
+	Farm     damage farm, elytra patrol (orbit + swoop state machine), auto trash,
+			 auto totem, lobby-shop drop queue
+	Misc     Fast Fly governor (sustained glide boost), safe rejoin
+
+	Read top to bottom: helpers, camera hook, target pickers, stance/spear
+	control, UI, ESP, inventory + shop automation, per-frame systems, governor,
+	teardown. Yaw/pitch follow the game's own convention:
+	yaw = atan2(-dx, dz), pitch = -asin(dy), positive pitch = looking down.
 ]]
 
 local Players = game:GetService("Players")
@@ -28,6 +26,8 @@ local CoreGui = game:GetService("CoreGui")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
 local LocalPlayer = Players.LocalPlayer
+
+local repo = "https://raw.githubusercontent.com/Beastaive22/EZ-UI-Library/main/"
 
 -- Clean up a previous run of this script
 if getgenv and getgenv().RigESP_Unload then
@@ -47,6 +47,14 @@ local BlockWorld = require(Shared:WaitForChild("BlockWorld"))
 local BlockGrid = require(Shared:WaitForChild("BlockGrid"))
 local ShopConfig = require(Shared:WaitForChild("ShopConfig")) -- drop prices/bundles for Auto Open Drops
 
+-- everything the module waits for happens BEFORE the window is built
+local Remotes = ReplicatedStorage:WaitForChild("Remotes", 15)
+if not Remotes then
+	warn("[1HPK] ReplicatedStorage.Remotes never appeared - module not loaded")
+	return
+end
+local DROP_FOLDER = workspace:FindFirstChild("DroppedItems") or workspace:WaitForChild("DroppedItems", 5)
+
 -- Config / State
 local State = {
 	ShowBots = true, -- most entities in this game are bots; hiding them hides everything
@@ -63,11 +71,11 @@ local State = {
 	MaxTextDistance = 3000,
 	LockSmoothness = 0.55,
 	Debug = false, -- prints lock decisions to the dev console (F9)
-		ComboOn = true, -- impale combo: body lock + intercept lead + flare + auto stance/jab
-		ComboLead = 1.0, -- intercept lead multiplier (0 = aim where the target is now)
-		ComboStance = true, -- auto hold the impale stance (right-click) while diving
-		ComboAutoJab = true, -- auto lunge-jab when the target enters spear reach
-		ComboFlare = true, -- structure look-ahead + auto-flare before impact
+	ComboOn = true, -- impale combo: body lock + intercept lead + flare + auto stance/jab
+	ComboLead = 1.0, -- intercept lead multiplier (0 = aim where the target is now)
+	ComboStance = true, -- auto hold the impale stance (right-click) while diving
+	ComboAutoJab = true, -- auto lunge-jab when the target enters spear reach
+	ComboFlare = true, -- structure look-ahead + auto-flare before impact
 	FarmOn = false, -- damage farm: auto lock -> swoop -> impale -> climb -> repeat
 	FarmSpeed = 1.8, -- governor target while farming (Dive Speed slider)
 	FarmClimb = 2.0, -- seconds of climb between kills when no target is available
@@ -96,6 +104,56 @@ local function dbg(msg)
 	end
 end
 
+local VelGov = nil -- the Fast Fly governor table (built near the bottom; also getgenv().VelGov)
+local UI = {} -- every EZ element handle, keyed by element id
+local tornDown = false -- the window was destroyed: console APIs go quiet
+local uiSyncing = false -- true while the script itself moves a handle: callbacks stay quiet
+
+-- Move a toggle WITHOUT re-entering its callback. Toggle handles have no silent
+-- Set (the second argument is ignored and the callback always fires), so every
+-- programmatic toggle write goes through here; side-effecting callbacks return
+-- early while uiSyncing is set.
+local function setToggle(handle, v)
+	if not handle then
+		return
+	end
+	uiSyncing = true
+	local ok, err = pcall(handle.Set, handle, v)
+	uiSyncing = false
+	if not ok then
+		warn("[1HPK] toggle sync failed: " .. tostring(err))
+	end
+end
+
+-- every change to the governor's on/off goes through here so the Fast Fly
+-- toggle always shows the truth (double-Space, Space-cancel, farm, patrol)
+local function govSetOn(v)
+	if VelGov then
+		VelGov.on = v
+	end
+	if UI.FastFly and UI.FastFly:Get() ~= v then
+		setToggle(UI.FastFly, v)
+	end
+end
+
+local function openAtLabel(v) -- "base" | tier | "max" -> the Open At dropdown's label
+	if v == "base" then return "Base (fastest)" end
+	if v == "max" then return "Max (all taps)" end
+	return (tostring(v):gsub("^%l", string.upper))
+end
+
+local function openAtValue(label) -- Open At dropdown label -> "base" | tier | "max"
+	local lv = tostring(label or "max"):lower()
+	if lv:find("base", 1, true) then return "base" end
+	if lv:find("max", 1, true) then return "max" end
+	return lv
+end
+
+local function buyLabel(v) -- "common" -> "Common"; "Off"/nil -> "Off"
+	if v == "Off" or not v then return "Off" end
+	return (v:gsub("^%l", string.upper))
+end
+
 local OFFHAND_IDS = {
 	shield = true,
 	totem_of_undying = true,
@@ -117,10 +175,9 @@ local HALF_PI = 1.5707963267948966
 local ActiveESP = {}
 local Connections = {}
 local LockedRig = nil
-local activeSlider = nil
 local deadTicks = 0
 local giveUpTicks = 0
-local hiddenTags = {} -- nametags we disabled via Hide Game Tags (restored on unload)
+local hiddenTags = setmetatable({}, { __mode = "k" }) -- nametags we disabled via Hide Game Tags (restored on unload)
 
 -- Live game state, captured from the CameraController.render hook every frame
 local hookState = {
@@ -417,6 +474,9 @@ local function eyePosition()
 end
 
 -- Aimlock: hook the game's camera pipeline ----------------------------------
+-- The game rebuilds Camera.CFrame from state.yaw/pitch every frame, so writing
+-- the camera directly is stomped. The lock steers those two values right before
+-- the game's own render runs; camera, viewmodel arms and body follow along.
 
 local flareUntil = 0 -- combo crash flare (set by the steering below + the patrol's obstacle guard)
 local patrolFlareUntil = 0 -- patrol obstacle flare - works even with ComboFlare off
@@ -428,84 +488,104 @@ do
 		CameraController.__RigESP_orig = nil
 	end
 
-	local comboAim = nil
+	local comboAim = nil -- smoothed intercept point (world studs)
+	local comboAimRig = nil -- the rig comboAim was smoothed for
+	local lockErrorAt = 0
+
+	-- steer state.yaw / state.pitch onto the locked rig
+	local function steerLock(state)
+		local comboGlide = State.ComboOn and state.gliding
+		-- impale combo: BODY lock while gliding (torso, not head — keeps the dive
+		-- shallow and fast; 2-4.5 spear reach makes head precision a speed tax)
+		local aimPart = (comboGlide and (LockedRig:FindFirstChild("Torso") or LockedRig:FindFirstChild("Head")))
+			or LockedRig:FindFirstChild("Head")
+		aimPart = aimPart or rigAnchor(LockedRig)
+		if not aimPart then
+			return
+		end
+		local eye = eyePosition()
+		local aimPos = aimPart.Position
+		local now = os.clock()
+		-- cut people off: aim where the target WILL be (intercept lead)
+		if comboGlide and State.ComboLead > 0 then
+			local info = rigInfo(LockedRig)
+			local rem = info.uid and RigAnimator.remotes[info.uid]
+			local snap = rem and rem.s
+			if snap and snap.pos and snap.prevPos and state.vel and state.pos then
+				local tvel = snap.pos - snap.prevPos
+				if tvel.Magnitude > 0.001 then
+					local mySpeed = math.max(state.vel.Magnitude, 0.05)
+					local tPos = snap.pos + Vector3.new(0, 0.9, 0)
+					local eyeBlock = state.pos + Vector3.new(0, state.eyeHeight or 1.62, 0)
+					local closing = Vector3.new(tPos.X - eyeBlock.X, 0, tPos.Z - eyeBlock.Z).Magnitude
+					local t = math.clamp(closing / mySpeed, 0, 40) * State.ComboLead
+					local want = (tPos + tvel * t) * BLOCK
+					-- ease toward the predicted point (snapshots update at 20Hz;
+					-- aiming at them raw twitches the camera)
+					comboAim = comboAim and comboAim:Lerp(want, 0.25) or want
+					aimPos = comboAim
+				end
+			end
+		end
+		local dir = aimPos - eye
+		if dir.Magnitude > 0.001 then
+			dir = dir.Unit
+			local targetYaw = math.atan2(-dir.X, dir.Z)
+			local targetPitch = -math.asin(math.clamp(dir.Y, -1, 1))
+			-- impale priority: SPEED first. Near the target = full commit (no flare);
+			-- far from it = flare only for IMMINENT crashes (hit within ~0.2s of flight),
+			-- never for terrain grazes further out. Momentum is the damage.
+			-- The patrol's obstacle flare bypasses the ComboFlare toggle.
+			if comboGlide and state.vel and state.vel.Magnitude > 0.3 and (State.ComboFlare or now < patrolFlareUntil) then
+				local speed = state.vel.Magnitude
+				local distToAim = (aimPos - eye).Magnitude / BLOCK
+				local noFlare = math.max(8, speed * 6)
+				if now < flareUntil or now < patrolFlareUntil then
+					targetPitch = math.min(targetPitch, -0.45)
+				elseif distToAim > noFlare then
+					local eyeBlock = state.pos + Vector3.new(0, state.eyeHeight or 1.62, 0)
+					local pathDir = aimPos - eye
+					if pathDir.Magnitude > 0.001 then
+						pathDir = pathDir.Unit
+						local ahead = BlockWorld.raycast(BlockGrid.shared().world, eyeBlock, pathDir, math.min(speed * 20, distToAim - 0.5))
+						if ahead and ahead <= speed * 4 then
+							flareUntil = now + 0.25
+							targetPitch = math.min(targetPitch, -0.35)
+						end
+					end
+				end
+			end
+			if State.LockSmoothness >= 0.995 then
+				state.yaw = targetYaw
+				state.pitch = math.clamp(targetPitch, -HALF_PI, HALF_PI)
+			else
+				state.yaw += shortestArcDelta(state.yaw, targetYaw) * State.LockSmoothness
+				state.pitch = math.clamp(state.pitch + (targetPitch - state.pitch) * State.LockSmoothness, -HALF_PI, HALF_PI)
+			end
+		end
+	end
+
 	local origRender = CameraController.render
 	local function renderHook(state, alpha)
 		hookState.state = state
 		hookState.alpha = alpha or 0
 
-			if State.LockOnEnabled and State.LockActive and LockedRig and LockedRig.Parent
-				and state and type(state.yaw) == "number"
-				and not state.dead and not CameraController.menuOpen then
-				local comboGlide = State.ComboOn and state.gliding
-				-- impale combo: BODY lock while gliding (torso, not head — keeps the dive
-				-- shallow and fast; 2-4.5 spear reach makes head precision a speed tax)
-				local aimPart = (comboGlide and (LockedRig:FindFirstChild("Torso") or LockedRig:FindFirstChild("Head")))
-					or LockedRig:FindFirstChild("Head")
-				aimPart = aimPart or rigAnchor(LockedRig)
-				if aimPart then
-					local eye = eyePosition()
-					local aimPos = aimPart.Position
-					-- cut people off: aim where the target WILL be (intercept lead)
-					if comboGlide and State.ComboLead > 0 then
-						local info = rigInfo(LockedRig)
-						local rem = info.uid and RigAnimator.remotes[info.uid]
-						local snap = rem and rem.s
-						if snap and snap.pos and snap.prevPos and state.vel then
-							local tvel = snap.pos - snap.prevPos
-							if tvel.Magnitude > 0.001 then
-								local mySpeed = math.max(state.vel.Magnitude, 0.05)
-								local tPos = snap.pos + Vector3.new(0, 0.9, 0)
-								local eyeBlock = state.pos + Vector3.new(0, state.eyeHeight or 1.62, 0)
-								local closing = Vector3.new(tPos.X - eyeBlock.X, 0, tPos.Z - eyeBlock.Z).Magnitude
-								local t = math.clamp(closing / mySpeed, 0, 40) * State.ComboLead
-									local want = (tPos + tvel * t) * BLOCK
-									-- ease toward the predicted point (snapshots update at 20Hz;
-									-- aiming at them raw twitches the camera)
-									comboAim = comboAim and comboAim:Lerp(want, 0.25) or want
-									aimPos = comboAim
-							end
-						end
-					end
-					local dir = aimPos - eye
-					if dir.Magnitude > 0.001 then
-						dir = dir.Unit
-						local targetYaw = math.atan2(-dir.X, dir.Z)
-						local targetPitch = -math.asin(math.clamp(dir.Y, -1, 1))
-						-- impale priority: SPEED first. Near the target = full commit (no flare);
-						-- far from it = flare only for IMMINENT crashes (hit within ~0.2s of flight),
-						-- never for terrain grazes further out. Momentum is the damage.
-						-- The patrol's obstacle flare bypasses the ComboFlare toggle.
-						if comboGlide and state.vel and state.vel.Magnitude > 0.3 and (State.ComboFlare or now < patrolFlareUntil) then
-							local now = os.clock()
-							local speed = state.vel.Magnitude
-							local distToAim = (aimPos - eye).Magnitude / BLOCK
-							local noFlare = math.max(8, speed * 6)
-							if now < flareUntil or now < patrolFlareUntil then
-								targetPitch = math.min(targetPitch, -0.45)
-							elseif distToAim > noFlare then
-								local eyeBlock = state.pos + Vector3.new(0, state.eyeHeight or 1.62, 0)
-								local pathDir = aimPos - eye
-								if pathDir.Magnitude > 0.001 then
-									pathDir = pathDir.Unit
-									local ahead = BlockWorld.raycast(BlockGrid.shared().world, eyeBlock, pathDir, math.min(speed * 20, distToAim - 0.5))
-									if ahead and ahead <= speed * 4 then
-										flareUntil = now + 0.25
-										targetPitch = math.min(targetPitch, -0.35)
-									end
-								end
-							end
-						end
-						if State.LockSmoothness >= 0.995 then
-							state.yaw = targetYaw
-							state.pitch = math.clamp(targetPitch, -HALF_PI, HALF_PI)
-						else
-							state.yaw += shortestArcDelta(state.yaw, targetYaw) * State.LockSmoothness
-							state.pitch = math.clamp(state.pitch + (targetPitch - state.pitch) * State.LockSmoothness, -HALF_PI, HALF_PI)
-						end
-					end
-				end
+		-- this runs INSIDE the game's RenderStep block: a steering error must
+		-- never stop the game's own camera render, so it is isolated + rate-limited
+		local locked = State.LockOnEnabled and State.LockActive and LockedRig and LockedRig.Parent
+		if locked and state and type(state.yaw) == "number"
+			and not state.dead and not CameraController.menuOpen then
+			if comboAimRig ~= LockedRig then
+				comboAim, comboAimRig = nil, LockedRig -- new target: never swing in from the old one
 			end
+			local ok, err = pcall(steerLock, state)
+			if not ok and os.clock() - lockErrorAt > 2 then
+				lockErrorAt = os.clock()
+				warn("[1HPK] aimlock steering error: " .. tostring(err))
+			end
+		elseif not locked then
+			comboAim, comboAimRig = nil, nil
+		end
 
 		return origRender(state, alpha)
 	end
@@ -577,23 +657,41 @@ local function acquireTarget()
 	return fallback
 end
 
--- patrol target picker: nearest live rig by WORLD distance - bots AND players
--- both farm, and anything inside the safe zone is skipped (all damage is
--- blocked in there, so chasing in is wasted flight). Not crosshair-based: the
--- autopilot has no aim. The training dummy is skipped too (no loot).
--- does the 2D segment cross the closed safe-zone box? Sampled because the box
--- is convex and segments are short; margin keeps us off the wall itself.
-local function crossesSafeBox(x1, z1, x2, z2, margin)
-	local h = 44 + (margin or 2)
-	for i = 0, 8 do
-		local t = i / 8
-		local x = x1 + (x2 - x1) * t
-		local z = z1 + (z2 - z1) * t
-		if math.abs(x) <= h and math.abs(z) <= h then
-			return true
+-- does the 2D segment cross the closed safe-zone square (while combat-tagged
+-- the zone is closed and its wall is solid)? Exact segment-vs-box test by slab
+-- clipping; the margin keeps us off the wall itself.
+local function slabClip(p, d, half, t0, t1)
+	if math.abs(d) < 1e-6 then
+		if math.abs(p) > half then
+			return nil -- parallel to this pair of walls and outside them
 		end
+		return t0, t1
 	end
-	return false
+	local ta = (-half - p) / d
+	local tb = (half - p) / d
+	if ta > tb then
+		ta, tb = tb, ta
+	end
+	if ta > t0 then
+		t0 = ta
+	end
+	if tb < t1 then
+		t1 = tb
+	end
+	if t0 > t1 then
+		return nil
+	end
+	return t0, t1
+end
+
+local function crossesSafeBox(x1, z1, x2, z2, margin)
+	local half = (Config.LOBBY and Config.LOBBY.SAFE_HALF or 44) + (margin or 2)
+	local t0, t1 = slabClip(x1, x2 - x1, half, 0, 1)
+	if not t0 then
+		return false
+	end
+	t0, t1 = slabClip(z1, z2 - z1, half, t0, t1)
+	return t0 ~= nil
 end
 
 -- sweep params for the workspace ray (catches non-block obstacles like the
@@ -601,6 +699,10 @@ end
 local sweepParams = RaycastParams.new()
 sweepParams.FilterType = Enum.RaycastFilterType.Exclude
 
+-- patrol target picker: nearest live rig by WORLD distance - bots AND players
+-- both farm, and anything inside the safe zone is skipped (all damage is
+-- blocked in there, so chasing in is wasted flight). Not crosshair-based: the
+-- autopilot has no aim. The training dummy is skipped too (no loot).
 local function patrolAcquire()
 	local best, bestDist = nil, math.huge
 	local s = hookState.state
@@ -611,9 +713,9 @@ local function patrolAcquire()
 	for rig in pairs(ActiveESP) do
 		if rig and rig.Parent and not isDead(rig) then
 			local info = rigInfo(rig)
-			if not info.isLocal and info.uid ~= -1 then
+			if not info.isLocal and info.uid ~= DUMMY_UID then
 				local part = rig:FindFirstChild("Torso") or rig:FindFirstChild("Head") or rigAnchor(rig)
-				if part and s.pos then
+				if part then
 					local bp = part.Position / BLOCK
 					local safe = Config.LOBBY and Config.LOBBY.inSafe and Config.LOBBY.inSafe(bp)
 					if not safe then
@@ -635,31 +737,40 @@ local function patrolAcquire()
 	return best
 end
 
--- PATROL VISION lives in games/_1hpk-vision.luau as its own chunk - the main
--- chunk blew Luau's 200-local register limit and the loader refused to compile
--- the module at all. This file only owns the loader + thin wrappers.
-local visionMod = nil
+-- PATROL VISION lives in games/_1hpk-vision.luau as its own chunk; this file only
+-- owns the loader + thin wrappers. The helper is fetched off the render thread
+-- and a failed fetch is retried at most every 5s (never once per frame).
+local vision = { mod = nil, loading = false, retryAt = 0 }
 
 local function visionDestroy()
-	if visionMod then
+	if vision.mod then
 		pcall(function()
-			visionMod.destroy()
+			vision.mod.destroy()
 		end)
 	end
 end
 
 local function visionEnsure()
-	if visionMod then
+	local v = vision
+	if v.mod then
 		return true
 	end
-	local ok, mod = pcall(function()
-		return loadstring(game:HttpGet("https://raw.githubusercontent.com/Beastaive22/EZ-UI-Library/main/games/_1hpk-vision.luau"))()
+	if v.loading or os.clock() < v.retryAt then
+		return false
+	end
+	v.loading = true
+	v.retryAt = os.clock() + 5
+	task.spawn(function()
+		local ok, mod = pcall(function()
+			return loadstring(game:HttpGet(repo .. "games/_1hpk-vision.luau"))()
+		end)
+		v.loading = false
+		if ok and type(mod) == "table" and type(mod.render) == "function" and type(mod.destroy) == "function" then
+			v.mod = mod
+		else
+			warn("[1HPK] vision module failed to load: " .. tostring(mod))
+		end
 	end)
-	if ok and type(mod) == "table" then
-		visionMod = mod
-		return true
-	end
-	warn("[1HPK] vision module failed to load: " .. tostring(mod))
 	return false
 end
 
@@ -673,73 +784,82 @@ local patrolDbg = {
 	kills = 0,
 }
 
--- GUI ------------------------------------------------------------------------
+-- Stance + spear control (impale combo and patrol) -----------------------------
+-- RIGHT-CLICK HOLD = impale stance (spear held out; contact at speed impales).
+-- LEFT-CLICK = lunge jab (2-4.5 blocks). The combo drives the stance through the
+-- game's own remotes; the patrol presses a REAL right-click instead and only
+-- falls back to the remote path when VirtualInputManager is unavailable.
 
+local stanceOn = false -- injected impale stance is held (UseStart sent)
+local lastAutoJab = 0 -- shared lunge-jab cooldown (combo + patrol)
 
--- impale combo: stance helpers (moved up so the EZ callbacks capture them)
-local stanceOn = false
-local lastAutoJab = 0
+-- state that outlives a frame. Grouped into tables: the main chunk sits close to
+-- Luau's 200-local register limit and every file-scope local costs one.
+local farm = {
+	climbUntil = 0, -- keep climbing until this os.clock() (between farm runs)
+}
+local P = {
+	pauseUntil = 0, -- keep orbiting this long after a strike before reacquiring
+	struckAt = nil, -- os.clock() when the current pass entered strike range
+	swoopAt = nil, -- os.clock() when the current swoop started
+	stuckAt = nil, -- os.clock() when we last were pressed at zero speed
+	brokenWarned = false, -- one-shot notify when the elytra durability dies
+	nextHop = 0, -- ground-escape jump throttle
+	stanceHeld = false, -- the patrol is holding a REAL right-click
+	vimBroken = false, -- VirtualInputManager unusable: fell back to the injected stance
+	heldRestore = nil, -- heldSlot to put back after the strike
+	swap = nil, -- { held = hotbar slot we swapped into, pack = backpack slot the spear came from }
+	swapAt = 0, -- os.clock() of the last backpack swap request
+	armAt = nil, -- os.clock() of the last heldSlot switch (UseStart waits for the server to catch up)
+}
 
-local function comboRemotes()
-	return game:GetService("ReplicatedStorage"):FindFirstChild("Remotes")
+local function holdStance()
+	if stanceOn then
+		return
+	end
+	local s = hookState.state
+	if not s or not s.heldSlot then
+		return
+	end
+	s.useSlot = s.heldSlot
+	stanceOn = true
+	dbg("combo: impale stance ON (slot " .. tostring(s.heldSlot) .. ")")
+	pcall(function()
+		Remotes.UseStart:FireServer(s.heldSlot)
+	end)
 end
 
-function holdStance()
-		if stanceOn then
-			return
+local function releaseStance(silent)
+	if not stanceOn then
+		return
+	end
+	stanceOn = false
+	local s = hookState.state
+	if s and s.useSlot and s.useSlot ~= 0 then
+		local slot = s.useSlot
+		s.useSlot = 0
+		s.useTicks = 0
+		s.charge = 0
+		if not silent then
+			dbg("combo: impale stance OFF")
 		end
-		local s = hookState.state
-		if not s or not s.heldSlot then
-			return
-		end
-		s.useSlot = s.heldSlot
-		stanceOn = true
-		dbg("combo: impale stance ON (slot " .. tostring(s.heldSlot) .. ")")
 		pcall(function()
-			local r = comboRemotes()
-			if r then r.UseStart:FireServer(s.heldSlot) end
+			Remotes.UseEnd:FireServer(slot, false)
 		end)
-end
-
-function releaseStance(silent)
-		if not stanceOn then
-			return
-		end
-		stanceOn = false
-		local s = hookState.state
-		if s and s.useSlot and s.useSlot ~= 0 then
-			local slot = s.useSlot
-			s.useSlot = 0
-			s.useTicks = 0
-			s.charge = 0
-			if not silent then
-				dbg("combo: impale stance OFF")
-			end
-			pcall(function()
-				local r = comboRemotes()
-				if r then r.UseEnd:FireServer(slot, false) end
-			end)
-		end
+	end
 end
 
 -- patrol stance via REAL right-click: the injected UseStart path can be
 -- rejected by the server after a slot switch, so the patrol presses the actual
 -- mouse button instead - the game's own use system runs natively (pose,
 -- UseStart, charge). Falls back to the injected path if VIM is unavailable.
-local patrolStanceHeld = false
-local patrolVimBroken = false
-
 local function patrolVimStance(down)
-	if patrolStanceHeld == down then
+	if P.stanceHeld == down then
 		return
 	end
-	patrolStanceHeld = down
-	if patrolVimBroken then
-		if down then
-			holdStance()
-		else
-			releaseStance(true)
-		end
+	P.stanceHeld = down
+	if P.vimBroken then
+		if down then holdStance() else releaseStance(true) end
 		return
 	end
 	local ok = pcall(function()
@@ -750,12 +870,8 @@ local function patrolVimStance(down)
 		VIM:SendMouseButtonEvent(x, y, 1, down, game, false) -- button 1 = right
 	end)
 	if not ok then
-		patrolVimBroken = true
-		if down then
-			holdStance()
-		else
-			releaseStance(true)
-		end
+		P.vimBroken = true
+		if down then holdStance() else releaseStance(true) end
 	end
 end
 
@@ -763,11 +879,6 @@ end
 -- spear, so the swoop selects one automatically (hotbar first, else swap it up
 -- from the backpack with the inventory's own move op) and restores your slot
 -- after the strike. Idempotent - the patrol calls it every locked frame.
-local patrolHeldRestore = nil -- heldSlot to put back after the strike
-local patrolSwap = nil -- { held = hotbar slot we swapped into, pack = backpack slot the spear came from }
-local patrolSwapAt = 0
-local patrolArmAt = nil -- os.clock() of the last heldSlot switch (UseStart waits for the server to catch up)
-
 local function patrolArmSpear(s)
 	if not s or not s.hotbar or not s.heldSlot then
 		return
@@ -775,17 +886,17 @@ local function patrolArmSpear(s)
 	local heldDef = ItemDefs.items[s.hotbar[s.heldSlot] or ""]
 	local heldUse = heldDef and heldDef.use
 	if heldUse == "spear" or (heldUse == "stormbreaker" and State.ComboStormbreaker) then
-		patrolSwap = nil
+		P.swap = nil
 		return
 	end
 	for i = 1, 9 do
 		local def = ItemDefs.items[s.hotbar[i] or ""]
 		if def and def.use == "spear" then
-			if patrolHeldRestore == nil then
-				patrolHeldRestore = s.heldSlot
+			if P.heldRestore == nil then
+				P.heldRestore = s.heldSlot
 			end
 			s.heldSlot = i
-			patrolArmAt = os.clock()
+			P.armAt = os.clock()
 			releaseStance(true) -- the stance re-holds once the server sees the slot
 			dbg("patrol: armed spear (slot " .. i .. ")")
 			return
@@ -796,15 +907,15 @@ local function patrolArmSpear(s)
 	for i = 10, 36 do
 		local def = ItemDefs.items[s.hotbar[i] or ""]
 		if def and def.use == "spear" then
-			if not patrolSwap and os.clock() - patrolSwapAt > 2 then
-				patrolSwap = { held = s.heldSlot, pack = i }
-				patrolSwapAt = os.clock()
-				patrolHeldRestore = s.heldSlot
+			if not P.swap and os.clock() - P.swapAt > 2 then
+				P.swap = { held = s.heldSlot, pack = i }
+				P.swapAt = os.clock()
+				P.heldRestore = s.heldSlot
+				local heldSlot, count = s.heldSlot, math.max(s.counts and s.counts[i] or 0, 1)
 				pcall(function()
-					local r = comboRemotes()
-					if r then r.InventoryEdit:FireServer("move", i, s.heldSlot, math.max(hookState.state.counts and hookState.state.counts[i] or 0, 1)) end
+					Remotes.InventoryEdit:FireServer("move", i, heldSlot, count)
 				end)
-				dbg("patrol: swapping backpack spear (slot " .. i .. " -> " .. s.heldSlot .. ")")
+				dbg("patrol: swapping backpack spear (slot " .. i .. " -> " .. heldSlot .. ")")
 			end
 			return
 		end
@@ -813,27 +924,36 @@ end
 
 local function patrolDisarmSpear(s)
 	if not s then
+		patrolVimStance(false)
 		return
 	end
-	if patrolSwap and s.heldSlot == patrolSwap.held then
+	if P.swap and s.heldSlot == P.swap.held then
 		-- put the displaced item back: the spear returns to its backpack slot
 		pcall(function()
-			local r = comboRemotes()
-			if r then r.InventoryEdit:FireServer("move", patrolSwap.held, patrolSwap.pack, 1) end
+			Remotes.InventoryEdit:FireServer("move", P.swap.held, P.swap.pack, 1)
 		end)
 	end
-	patrolSwap = nil
-	if patrolHeldRestore and s.heldSlot then
-		s.heldSlot = patrolHeldRestore
+	P.swap = nil
+	if P.heldRestore and s.heldSlot then
+		s.heldSlot = P.heldRestore
 	end
-	patrolHeldRestore = nil
-	patrolArmAt = nil
+	P.heldRestore = nil
+	P.armAt = nil
 	patrolVimStance(false)
 	dbg("patrol: disarmed spear")
 end
 
+-- the patrol stopped mid-strike (toggled off, dead, broken elytra, unload):
+-- never leave the right button held or the slot auto-armed
+local function patrolStandDown(s)
+	if s and (P.swap or P.heldRestore) then
+		patrolDisarmSpear(s)
+	else
+		patrolVimStance(false)
+	end
+end
+
 -- EZ UI ----------------------------------------------------------------------
-local repo = "https://raw.githubusercontent.com/Beastaive22/EZ-UI-Library/main/"
 local EZ = loadstring(game:HttpGet(repo .. "Library.lua"))()
 local Icons = loadstring(game:HttpGet(repo .. "addons/Icons.lua"))()
 local SaveManager = loadstring(game:HttpGet(repo .. "addons/SaveManager.lua"))()
@@ -848,6 +968,14 @@ ThemeManager:LoadSaved()
 for name, tbl in EZ.Themes do ThemeManager:AddTheme(name, tbl) end
 
 local Window = EZ:CreateWindow({ Title = "1HPK // Rig Suite", ToggleKey = Enum.KeyCode.RightShift, ToggleIcon = "zap" })
+-- registered the moment the window exists, so whatever gets built from here on is
+-- torn down when the window closes even if the module dies part-way
+local fullTeardown = nil -- assigned at the bottom of the file
+EZ:OnDestroy(function()
+	if fullTeardown then
+		fullTeardown()
+	end
+end)
 QuickBar:Bind(EZ, Window)
 NotifHistory:Bind(EZ, Window)
 
@@ -857,12 +985,13 @@ local farmTab = Window:AddTab("Farm", "wheat")
 local miscTab = Window:AddTab("Misc", "settings")
 
 local espSec = espTab:AddSection("ESP")
-local showBotsHandle = espSec:AddToggle("ShowBots", { Text = "Show Bots", Default = State.ShowBots, Callback = function(v) State.ShowBots = v end })
-local showTextHandle = espSec:AddToggle("OverheadText", { Text = "Overhead Text", Default = State.ShowText, Callback = function(v) State.ShowText = v end })
-local showArmorHandle = espSec:AddToggle("ArmorIcons", { Text = "Armor Icons", Default = State.ShowArmor, Callback = function(v) State.ShowArmor = v end })
-local fovHandle = espSec:AddToggle("FOVCircle", { Text = "FOV Circle", Default = State.ShowFov, Callback = function(v) State.ShowFov = v end })
-local fovOnlyHandle = espSec:AddToggle("FOVOnly", { Text = "FOV Only", Default = State.FovOnly, Tooltip = "OFF = if nothing is in the ring, lock the nearest visible rig", Callback = function(v) State.FovOnly = v end })
-local tagsHandle = espSec:AddToggle("HideGameTags", { Text = "Hide Game Tags", Default = State.HideGameTags, Callback = function(v)
+UI.ShowBots = espSec:AddToggle("ShowBots", { Text = "Show Bots", Default = State.ShowBots, Callback = function(v) State.ShowBots = v end })
+UI.OverheadText = espSec:AddToggle("OverheadText", { Text = "Overhead Text", Default = State.ShowText, Callback = function(v) State.ShowText = v end })
+UI.ArmorIcons = espSec:AddToggle("ArmorIcons", { Text = "Armor Icons", Default = State.ShowArmor, Callback = function(v) State.ShowArmor = v end })
+UI.FOVCircle = espSec:AddToggle("FOVCircle", { Text = "FOV Circle", Default = State.ShowFov, Callback = function(v) State.ShowFov = v end })
+UI.FOVOnly = espSec:AddToggle("FOVOnly", { Text = "FOV Only", Default = State.FovOnly, Tooltip = "OFF = if nothing is in the ring, lock the nearest visible rig", Callback = function(v) State.FovOnly = v end })
+UI.HideGameTags = espSec:AddToggle("HideGameTags", { Text = "Hide Game Tags", Default = State.HideGameTags, Callback = function(v)
+	if uiSyncing then return end
 	State.HideGameTags = v
 	if not v then
 		for tag in pairs(hiddenTags) do
@@ -871,7 +1000,7 @@ local tagsHandle = espSec:AddToggle("HideGameTags", { Text = "Hide Game Tags", D
 		table.clear(hiddenTags)
 	end
 end })
-local distHandle = espSec:AddSlider("LabelDistance", { Text = "Label Distance", Min = 25, Max = 3000, Increment = 25, Default = State.MaxTextDistance, Suffix = "m", Callback = function(v)
+UI.LabelDistance = espSec:AddSlider("LabelDistance", { Text = "Label Distance", Min = 25, Max = 3000, Increment = 25, Default = State.MaxTextDistance, Suffix = "m", Callback = function(v)
 	State.MaxTextDistance = v
 	for _, data in pairs(ActiveESP) do
 		if data and data.Billboard then
@@ -881,159 +1010,43 @@ local distHandle = espSec:AddSlider("LabelDistance", { Text = "Label Distance", 
 end })
 
 local combatSec = combatTab:AddSection("Lock")
-local lockStatus = combatSec:AddLabel("Lock: READY")
-local lockHandle = combatSec:AddToggle("LockOn", { Text = "Lock-On", Default = State.LockOnEnabled, Callback = function(v)
+UI.LockStatus = combatSec:AddLabel("Lock: READY")
+UI.LockOn = combatSec:AddToggle("LockOn", { Text = "Lock-On", Default = State.LockOnEnabled, Callback = function(v)
+	if uiSyncing then return end
 	State.LockOnEnabled = v
 	if not v then
 		State.LockActive = false
 		LockedRig = nil
 	end
 end })
-local keybindHandle = combatSec:AddKeybind("LockKey", { Text = "Lock Key", Mode = "Toggle", Default = State.LockKey, Callback = function(active)
-	if not State.LockOnEnabled then return end
+-- Toggle-mode keybind. Its own active state must track ours: when a press can't
+-- lock (lock disabled, nothing to lock) it is snapped back, otherwise the next
+-- press would only "unlock" nothing and locking would take two presses.
+UI.LockKey = combatSec:AddKeybind("LockKey", { Text = "Lock Key", Mode = "Toggle", Default = State.LockKey, Callback = function(active)
+	if not State.LockOnEnabled then
+		if active then
+			UI.LockKey:SetActive(false)
+		end
+		return
+	end
 	State.LockActive = active
 	if active then
 		LockedRig = acquireTarget()
 		if not LockedRig then
 			State.LockActive = false
+			UI.LockKey:SetActive(false) -- re-fires this callback with false: nothing to unlock
 			EZ:Notify({ Title = "Lock", Content = "No target", Type = "warning", Duration = 1.5 })
 		end
 	else
 		LockedRig = nil
 	end
 end })
-local fovRadiusHandle = combatSec:AddSlider("LockFOV", { Text = "Lock FOV", Min = 40, Max = 300, Default = State.FovRadius, Callback = function(v) State.FovRadius = v end })
-local smoothHandle = combatSec:AddSlider("LockSmoothness", { Text = "Smoothness", Min = 0.05, Max = 1, Increment = 0.01, Default = State.LockSmoothness, Callback = function(v) State.LockSmoothness = v end })
-local farmSec = farmTab:AddSection("Damage Farm")
-local farmHandle = farmSec:AddToggle("FarmOn", { Text = "Damage Farm", Default = State.FarmOn, Tooltip = "Auto lock -> swoop -> impale -> climb -> repeat", Callback = function(v)
-	State.FarmOn = v
-	if v then
-		State.PatrolOn = false
-		patrolHandle:Set(false, true)
-	end
-	local vg = getgenv().VelGov
-	if vg then vg.on = v end
-end })
-local farmSpeedHandle = farmSec:AddSlider("FarmSpeed", { Text = "Dive Speed", Min = 0.8, Max = 2.2, Increment = 0.01, Default = State.FarmSpeed, Suffix = " b/t", Callback = function(v)
-	State.FarmSpeed = v
-	local vg = getgenv().VelGov
-	if vg then vg.target = v end
-end })
-local farmAltHandle = farmSec:AddSlider("FarmDiveAlt", { Text = "Dive Altitude", Min = 4, Max = 40, Increment = 1, Default = State.FarmDiveAlt, Suffix = " blocks", Callback = function(v) State.FarmDiveAlt = v end })
-local farmClimbHandle = farmSec:AddSlider("FarmClimb", { Text = "Climb Time", Min = 0.5, Max = 6, Increment = 0.1, Default = State.FarmClimb, Suffix = "s", Callback = function(v) State.FarmClimb = v end })
-local patrolHandle = farmSec:AddToggle("PatrolOn", { Text = "Elytra Patrol", Default = State.PatrolOn, Tooltip = "Orbits the arena perimeter at cruise altitude and swoops on the first live target through the lock/combo machinery, then climbs back to cruise. Never touches the floor; can even force the glide back on after a crash, combat tag or not", Callback = function(v)
-	State.PatrolOn = v
-	if v then
-		State.FarmOn = false
-		farmHandle:Set(false, true)
-	else
-		-- hand the nose back level: a frozen up-pitch turns into an uncontrolled
-		-- rocket climb the moment the autopilot stops writing it
-		local st = hookState.state
-		if st and st.gliding and st.pitch then
-			st.pitch = st.pitch * 0.25
-		end
-		patrolVimStance(false)
-	end
-	local vg = getgenv().VelGov
-	if vg then vg.on = v end
-end })
-farmSec:AddSlider("PatrolAltitude", { Text = "Cruise Altitude", Min = 6, Max = 17, Increment = 1, Default = State.PatrolAltitude, Suffix = " blocks", Tooltip = "Height held while orbiting - the outer wall tops out around 18 blocks", Callback = function(v) State.PatrolAltitude = v end })
-farmSec:AddSlider("PatrolRadius", { Text = "Patrol Ring", Min = 46, Max = 116, Increment = 1, Default = State.PatrolRadius, Suffix = " blocks", Tooltip = "Half-side of the square patrol path - 47 hugs the safe-zone wall (safe zone ends at 44, damage is blocked inside it), higher = wider loops toward the outer ring", Callback = function(v) State.PatrolRadius = v end })
-farmSec:AddSlider("PatrolSpeed", { Text = "Cruise Speed", Min = 0.6, Max = 2, Increment = 0.05, Default = State.PatrolSpeed, Suffix = " b/t", Tooltip = "Governor target while orbiting - swoops still use the Dive Speed slider", Callback = function(v) State.PatrolSpeed = v end })
-local visionHandle = farmSec:AddToggle("PatrolVision", { Text = "Patrol Vision (debug)", Default = State.PatrolVision, Tooltip = "Live overlay: the planned ring path, your flown trail, the actual collision rays, the target + strike ring, and the patrol's state machine with the reason for every decision", Callback = function(v)
-	State.PatrolVision = v
-	if not v then
-		visionDestroy()
-	elseif not (Drawing and Drawing.new) then
-		EZ:Notify({ Title = "Patrol Vision", Content = "Drawing is not available in this executor", Type = "error", Duration = 4 })
-	end
-end })
-
-local invSec = farmTab:AddSection("Inventory")
-local trashHandle = invSec:AddToggle("AutoTrash", { Text = "Auto Trash", Default = State.AutoTrashOn, Tooltip = "Throws out every stack of the selected items as it appears (drops are refused in the lobby)", Callback = function(v) State.AutoTrashOn = v end })
-invSec:AddSlider("DropInterval", { Text = "Drop Interval", Min = 0.05, Max = 1, Increment = 0.05, Default = State.DropInterval, Suffix = "s", Tooltip = "Seconds between trash drops - 0.05s empties ~20 stacks per second", Callback = function(v) State.DropInterval = v end })
-local trashListHandle = invSec:AddDropdown("TrashItems", { Text = "Trash Items", Multi = true, Searchable = true, Values = {}, Default = {}, Callback = function(m)
-	State.TrashItems = {}
-	for id, on in pairs(m) do
-		if on then State.TrashItems[id] = true end
-	end
-end })
-local totemHandle = invSec:AddToggle("AutoTotem", { Text = "Auto Totem", Default = State.AutoTotem, Tooltip = "Keeps a totem in the offhand: refills when it pops/empties, and swaps out anything else you put there (the displaced item returns to inventory)", Callback = function(v) State.AutoTotem = v end })
-
-local dropsSec = farmTab:AddSection("Drops (Lobby Shop)")
-local dropsStatus = dropsSec:AddLabel("Drops: off")
-local dropsHandle = dropsSec:AddToggle("AutoDrops", { Text = "Auto Open Drops", Default = State.AutoDropsOn, Tooltip = "Drains the drop queue: rolls taps up to the 'Open At' rarity, then opens each chest. One action in flight, paced by the server's own ShopSync confirm", Callback = function(v) State.AutoDropsOn = v end })
-local dropsOpenAtHandle = dropsSec:AddDropdown("DropsOpenAt", { Text = "Open At", Values = { "Base (fastest)", "Uncommon", "Rare", "Epic", "Legendary", "Max (all taps)" }, Default = (function()
-	local v = State.DropsOpenAt or "max"
-	if v == "base" then return "Base (fastest)" end
-	if v == "max" then return "Max (all taps)" end
-	return v:gsub("^%l", string.upper)
-end)(), Tooltip = "Tap-roll the chest only while it is BELOW this rarity, then open it instantly. 'Rare' on uncommon drops = most of the upgrade value at ~20% less time; 'Base' = skip all rolls; 'Max' = roll every tap", Callback = function(v)
-	local lv = v:lower()
-	State.DropsOpenAt = lv:find("base") and "base" or (lv:find("max") and "max" or lv)
-end })
-local dropsBuyHandle = dropsSec:AddDropdown("DropsBuy", { Text = "Auto-Buy Rarity", Values = { "Off", "Common", "Uncommon", "Rare", "Epic", "Legendary", "Ultra" }, Default = (State.DropsBuy == "Off" or not State.DropsBuy) and "Off" or State.DropsBuy:gsub("^%l", string.upper), Tooltip = "Buy drops when the queue runs dry - common/uncommon cost coins, rare and above cost gems", Callback = function(v) State.DropsBuy = v == "Off" and "Off" or v:lower() end })
-local dropsBundleHandle = dropsSec:AddDropdown("DropsBundle", { Text = "Buy Bundle", Values = { "1", "3", "10" }, Default = tostring(State.DropsBundle or 10), Tooltip = "Drops per auto-buy - the 10-pack is 20% off", Callback = function(v) State.DropsBundle = tonumber(v) or 10 end })
-local dropsKeepHandle = dropsSec:AddSlider("DropsKeep", { Text = "Keep Balance", Min = 0, Max = 50000, Increment = 250, Default = State.DropsKeep or 0, Suffix = " (spent currency)", Tooltip = "Auto-buy refuses a purchase that would take coins/gems below this", Callback = function(v) State.DropsKeep = v end })
-
-local govSec = miscTab:AddSection("Fast Fly (Governor)")
-local govInfo = govSec:AddLabel("Boost: double-Space arms it, Space cancels the glide and pauses it")
-local fastFlyHandle = govSec:AddToggle("FastFly", { Text = "Fast Fly", Default = true, Tooltip = "Sustained firework-boost physics while gliding - no fireworks used", Callback = function(v)
-	local vg = getgenv().VelGov
-	if vg then
-		vg.on = v
-		EZ:Notify({ Title = "Fast Fly", Content = v and ("armed - target " .. string.format("%.2f", vg.target) .. " b/t") or "paused", Type = v and "success" or "info", Duration = 2 })
-	end
-end })
-local govSpeedHandle = govSec:AddSlider("GovTarget", { Text = "Governor Target", Min = 0.8, Max = 2.2, Increment = 0.01, Default = 1.6, Suffix = " b/t", Callback = function(v)
-	local vg = getgenv().VelGov
-	if vg then vg.target = v end
-end })
-local govSpoofHandle = govSec:AddToggle("GovSpoof", { Text = "Vel Spoof (experimental)", Default = false, Tooltip = "EXPERIMENT: reports spoofed vel to the server. Verified dead end - the server rejects spoofed-speed attacks. Anti-cheat-visible.", Callback = function(v)
-	if getgenv().VelGovSpoof then getgenv().VelGovSpoof(v) end
-end })
-local govStats = govSec:AddLabel("Speed: - b/t")
-local govSec2 = miscTab:AddSection("Safety")
-local rejoinBtn = govSec2:AddButton({ Text = "Safe Rejoin (blocks during combat log)", Callback = function()
-	if getgenv().SafeRejoin then
-		local r = getgenv().SafeRejoin(true)
-		if r and not r.ok then
-			EZ:Notify({ Title = "SafeRejoin", Content = "Combat log - " .. r.secondsLeft .. "s left (leaving wipes loot)", Type = "warning" })
-		end
-	end
-end })
-local calibBtn = govSec2:AddButton({ Text = "Reload Calibration Probe", Tooltip = "Measures spear damage vs speed on bots", Callback = function()
-	local src = game:HttpGet("https://raw.githubusercontent.com/Beastaive22/EZ-UI-Library/main/games/_1hpk-calibrate.luau")
-	local f, e = loadstring(src)
-	if f then pcall(f) end
-end })
-
--- refreshUI replacement: sync the EZ handles from State (called all over the logic)
-local function refreshUI()
-	showBotsHandle:Set(State.ShowBots, true)
-	showTextHandle:Set(State.ShowText, true)
-	showArmorHandle:Set(State.ShowArmor, true)
-	fovHandle:Set(State.ShowFov, true)
-	fovOnlyHandle:Set(State.FovOnly, true)
-	tagsHandle:Set(State.HideGameTags, true)
-	distHandle:Set(State.MaxTextDistance, true)
-	lockHandle:Set(State.LockOnEnabled, true)
-	farmHandle:Set(State.FarmOn, true)
-	patrolHandle:Set(State.PatrolOn, true)
-	trashHandle:Set(State.AutoTrashOn, true)
-	totemHandle:Set(State.AutoTotem, true)
-	dropsHandle:Set(State.AutoDropsOn, true)
-	dropsOpenAtHandle:Set(State.DropsOpenAt == "base" and "Base (fastest)" or (State.DropsOpenAt == "max" and "Max (all taps)" or tostring(State.DropsOpenAt):gsub("^%l", string.upper)), true)
-	dropsBuyHandle:Set((State.DropsBuy == "Off" or not State.DropsBuy) and "Off" or State.DropsBuy:gsub("^%l", string.upper), true)
-	dropsBundleHandle:Set(tostring(State.DropsBundle or 10), true)
-	dropsKeepHandle:Set(State.DropsKeep or 0, true)
-	local status = (not State.LockOnEnabled and "DISABLED" or (State.LockActive and "LOCKED" or "READY")) .. (State.ComboOn and " [IMP]" or "")
-	lockStatus:SetText("Lock: " .. status)
-end
+UI.LockFOV = combatSec:AddSlider("LockFOV", { Text = "Lock FOV", Min = 40, Max = 300, Default = State.FovRadius, Callback = function(v) State.FovRadius = v end })
+UI.LockSmoothness = combatSec:AddSlider("LockSmoothness", { Text = "Smoothness", Min = 0.05, Max = 1, Increment = 0.01, Default = State.LockSmoothness, Callback = function(v) State.LockSmoothness = v end })
 
 local comboSec = combatTab:AddSection("Impale Combo")
-local comboHandle = comboSec:AddToggle("ComboOn", { Text = "Impale Combo", Default = State.ComboOn, Tooltip = "Body lock + intercept lead + flare + auto stance/jab", Callback = function(v)
+UI.ComboOn = comboSec:AddToggle("ComboOn", { Text = "Impale Combo", Default = State.ComboOn, Tooltip = "Body lock + intercept lead + flare + auto stance/jab", Callback = function(v)
+	if uiSyncing then return end
 	State.ComboOn = v
 	releaseStance(true)
 end })
@@ -1043,16 +1056,119 @@ comboSec:AddToggle("ComboAutoJab", { Text = "Auto Lunge-Jab", Default = State.Co
 comboSec:AddToggle("ComboFlare", { Text = "Structure Flare", Default = State.ComboFlare, Callback = function(v) State.ComboFlare = v end })
 comboSec:AddSlider("ComboLead", { Text = "Intercept Lead", Min = 0, Max = 1.5, Increment = 0.05, Default = State.ComboLead, Callback = function(v) State.ComboLead = v end })
 
--- trash item list population (ItemDefs names)
-local trashValues = {}
-for id, d in pairs(ItemDefs.items) do
-	if type(d.name) == "string" then
-		trashValues[id] = d.name
+-- Damage Farm and Elytra Patrol share the lock, so they exclude each other. The
+-- other toggle is moved through setToggle (silent): its callback would otherwise
+-- re-enter here and flip the governor back off.
+local patrolHandle = nil -- forward-declared: the farm toggle below drives it
+local farmSec = farmTab:AddSection("Damage Farm")
+UI.FarmOn = farmSec:AddToggle("FarmOn", { Text = "Damage Farm", Default = State.FarmOn, Tooltip = "Auto lock -> swoop -> impale -> climb -> repeat", Callback = function(v)
+	if uiSyncing then return end
+	State.FarmOn = v
+	if v then
+		State.PatrolOn = false
+		setToggle(patrolHandle, false)
 	end
-end
-trashListHandle:Refresh(trashValues)
-if next(State.TrashItems) then
-	trashListHandle:Set(State.TrashItems, true)
+	govSetOn(v)
+end })
+UI.FarmSpeed = farmSec:AddSlider("FarmSpeed", { Text = "Dive Speed", Min = 0.8, Max = 2.2, Increment = 0.01, Default = State.FarmSpeed, Suffix = " b/t", Callback = function(v)
+	State.FarmSpeed = v
+	if VelGov then VelGov.target = v end
+end })
+UI.FarmDiveAlt = farmSec:AddSlider("FarmDiveAlt", { Text = "Dive Altitude", Min = 4, Max = 40, Increment = 1, Default = State.FarmDiveAlt, Suffix = " blocks", Callback = function(v) State.FarmDiveAlt = v end })
+UI.FarmClimb = farmSec:AddSlider("FarmClimb", { Text = "Climb Time", Min = 0.5, Max = 6, Increment = 0.1, Default = State.FarmClimb, Suffix = "s", Callback = function(v) State.FarmClimb = v end })
+
+local patrolSec = farmTab:AddSection("Elytra Patrol")
+UI.PatrolOn = patrolSec:AddToggle("PatrolOn", { Text = "Elytra Patrol", Default = State.PatrolOn, Tooltip = "Orbits the arena perimeter at cruise altitude and swoops on the first live target through the lock/combo machinery, then climbs back to cruise. Never touches the floor; can even force the glide back on after a crash, combat tag or not", Callback = function(v)
+	if uiSyncing then return end
+	State.PatrolOn = v
+	if v then
+		State.FarmOn = false
+		setToggle(UI.FarmOn, false)
+	else
+		-- hand the nose back level: a frozen up-pitch turns into an uncontrolled
+		-- rocket climb the moment the autopilot stops writing it
+		local st = hookState.state
+		if st and st.gliding and st.pitch then
+			st.pitch = st.pitch * 0.25
+		end
+		patrolStandDown(st)
+	end
+	govSetOn(v)
+end })
+patrolHandle = UI.PatrolOn
+UI.PatrolAltitude = patrolSec:AddSlider("PatrolAltitude", { Text = "Cruise Altitude", Min = 6, Max = 17, Increment = 1, Default = State.PatrolAltitude, Suffix = " blocks", Tooltip = "Height held while orbiting - the outer wall tops out around 18 blocks", Callback = function(v) State.PatrolAltitude = v end })
+UI.PatrolRadius = patrolSec:AddSlider("PatrolRadius", { Text = "Patrol Ring", Min = 46, Max = 116, Increment = 1, Default = State.PatrolRadius, Suffix = " blocks", Tooltip = "Half-side of the square patrol path - 47 hugs the safe-zone wall (safe zone ends at 44, damage is blocked inside it), higher = wider loops toward the outer ring", Callback = function(v) State.PatrolRadius = v end })
+UI.PatrolSpeed = patrolSec:AddSlider("PatrolSpeed", { Text = "Cruise Speed", Min = 0.6, Max = 2, Increment = 0.05, Default = State.PatrolSpeed, Suffix = " b/t", Tooltip = "Governor target while orbiting - swoops still use the Dive Speed slider", Callback = function(v) State.PatrolSpeed = v end })
+UI.PatrolVision = patrolSec:AddToggle("PatrolVision", { Text = "Patrol Vision (debug)", Default = State.PatrolVision, Tooltip = "Live overlay: the planned ring path, your flown trail, the actual collision rays, the target + strike ring, and the patrol's state machine with the reason for every decision", Callback = function(v)
+	State.PatrolVision = v
+	if not v then
+		visionDestroy()
+	elseif not (Drawing and Drawing.new) then
+		EZ:Notify({ Title = "Patrol Vision", Content = "Drawing is not available in this executor", Type = "error", Duration = 4 })
+	end
+end })
+
+local invSec = farmTab:AddSection("Inventory")
+UI.AutoTrash = invSec:AddToggle("AutoTrash", { Text = "Auto Trash", Default = State.AutoTrashOn, Tooltip = "Throws out every stack of the selected items as it appears (drops are refused in the lobby)", Callback = function(v) State.AutoTrashOn = v end })
+invSec:AddSlider("DropInterval", { Text = "Drop Interval", Min = 0.05, Max = 1, Increment = 0.05, Default = State.DropInterval, Suffix = "s", Tooltip = "Seconds between trash drops - 0.05s empties ~20 stacks per second", Callback = function(v) State.DropInterval = v end })
+UI.TrashItems = invSec:AddDropdown("TrashItems", { Text = "Trash Items", Multi = true, Searchable = true, Values = {}, Default = {}, Callback = function(m)
+	State.TrashItems = {}
+	for id, on in pairs(m) do
+		if on then State.TrashItems[id] = true end
+	end
+end })
+UI.AutoTotem = invSec:AddToggle("AutoTotem", { Text = "Auto Totem", Default = State.AutoTotem, Tooltip = "Keeps a totem in the offhand: refills when it pops/empties, and swaps out anything else you put there (the displaced item returns to inventory)", Callback = function(v) State.AutoTotem = v end })
+
+local dropsSec = farmTab:AddSection("Drops (Lobby Shop)")
+UI.DropsStatus = dropsSec:AddLabel("Drops: off")
+UI.AutoDrops = dropsSec:AddToggle("AutoDrops", { Text = "Auto Open Drops", Default = State.AutoDropsOn, Tooltip = "Drains the drop queue: rolls taps up to the 'Open At' rarity, then opens each chest. One action in flight, paced by the server's own ShopSync confirm", Callback = function(v) State.AutoDropsOn = v end })
+UI.DropsOpenAt = dropsSec:AddDropdown("DropsOpenAt", { Text = "Open At", Values = { "Base (fastest)", "Uncommon", "Rare", "Epic", "Legendary", "Max (all taps)" }, Default = openAtLabel(State.DropsOpenAt or "max"), Tooltip = "Tap-roll the chest only while it is BELOW this rarity, then open it instantly. 'Rare' on uncommon drops = most of the upgrade value at ~20% less time; 'Base' = skip all rolls; 'Max' = roll every tap", Callback = function(v)
+	State.DropsOpenAt = openAtValue(v)
+end })
+UI.DropsBuy = dropsSec:AddDropdown("DropsBuy", { Text = "Auto-Buy Rarity", Values = { "Off", "Common", "Uncommon", "Rare", "Epic", "Legendary", "Ultra" }, Default = buyLabel(State.DropsBuy), Tooltip = "Buy drops when the queue runs dry - common/uncommon cost coins, rare and above cost gems", Callback = function(v)
+	State.DropsBuy = (v == "Off" or not v) and "Off" or v:lower()
+end })
+UI.DropsBundle = dropsSec:AddDropdown("DropsBundle", { Text = "Buy Bundle", Values = { "1", "3", "10" }, Default = tostring(State.DropsBundle or 10), Tooltip = "Drops per auto-buy - the 10-pack is 20% off", Callback = function(v) State.DropsBundle = tonumber(v) or 10 end })
+UI.DropsKeep = dropsSec:AddSlider("DropsKeep", { Text = "Keep Balance", Min = 0, Max = 50000, Increment = 250, Default = State.DropsKeep or 0, Suffix = " (spent currency)", Tooltip = "Auto-buy refuses a purchase that would take coins/gems below this", Callback = function(v) State.DropsKeep = v end })
+
+local govSec = miscTab:AddSection("Fast Fly (Governor)")
+govSec:AddLabel("Boost: double-Space arms it, Space cancels the glide and pauses it")
+UI.FastFly = govSec:AddToggle("FastFly", { Text = "Fast Fly", Default = true, Tooltip = "Sustained firework-boost physics while gliding - no fireworks used", Callback = function(v)
+	if uiSyncing then return end
+	if not VelGov then return end
+	VelGov.on = v
+	EZ:Notify({ Title = "Fast Fly", Content = v and ("armed - target " .. string.format("%.2f", VelGov.target) .. " b/t") or "paused", Type = v and "success" or "info", Duration = 2 })
+end })
+UI.GovTarget = govSec:AddSlider("GovTarget", { Text = "Governor Target", Min = 0.8, Max = 2.2, Increment = 0.01, Default = 1.6, Suffix = " b/t", Callback = function(v)
+	if VelGov then VelGov.target = v end
+end })
+UI.GovStats = govSec:AddLabel("Speed: - b/t")
+
+local safetySec = miscTab:AddSection("Safety")
+safetySec:AddButton({ Text = "Safe Rejoin (blocks during combat log)", Callback = function()
+	local r = getgenv().SafeRejoin and getgenv().SafeRejoin(true)
+	if r and not r.ok then
+		EZ:Notify({ Title = "SafeRejoin", Content = "Combat log - " .. r.secondsLeft .. "s left (leaving wipes loot)", Type = "warning" })
+	end
+end })
+
+-- State -> UI. Programmatic only: nothing in here may re-trigger a callback
+-- (every toggle goes through setToggle).
+local SYNC = { -- element id -> the State field it mirrors
+	ShowBots = "ShowBots", OverheadText = "ShowText", ArmorIcons = "ShowArmor", FOVCircle = "ShowFov",
+	FOVOnly = "FovOnly", HideGameTags = "HideGameTags", LabelDistance = "MaxTextDistance", LockOn = "LockOnEnabled",
+	FarmOn = "FarmOn", PatrolOn = "PatrolOn", AutoTrash = "AutoTrashOn", AutoTotem = "AutoTotem", AutoDrops = "AutoDropsOn",
+}
+local function refreshUI()
+	for id, key in pairs(SYNC) do
+		setToggle(UI[id], State[key])
+	end
+	UI.DropsOpenAt:Set(openAtLabel(State.DropsOpenAt or "max"), true)
+	UI.DropsBuy:Set(buyLabel(State.DropsBuy), true)
+	UI.DropsBundle:Set(tostring(State.DropsBundle or 10), true)
+	UI.DropsKeep:Set(State.DropsKeep or 0, true)
+	local status = (not State.LockOnEnabled and "DISABLED" or (State.LockActive and "LOCKED" or "READY")) .. (State.ComboOn and " [IMP]" or "")
+	UI.LockStatus:SetText("Lock: " .. status)
 end
 
 QuickBar:Pin("FarmOn", { Icon = "wheat" })
@@ -1061,9 +1177,6 @@ QuickBar:Pin("ComboOn", { Icon = "crosshair" })
 
 -- Configs/Theme live in AutoSettings' built-in Settings tab (managers are bound
 -- before CreateWindow, so it self-attaches)
-
-
-local Remotes = game:GetService("ReplicatedStorage"):WaitForChild("Remotes")
 
 -- ESP creation ----------------------------------------------------------------
 
@@ -1078,8 +1191,9 @@ local function stripOldESP(rig)
 	end
 end
 
+local espBuilding = {} -- rigs whose ESP is waiting for their first anchored part
 local function createESP(rig)
-	if ActiveESP[rig] then
+	if ActiveESP[rig] or espBuilding[rig] then
 		return
 	end
 
@@ -1087,9 +1201,13 @@ local function createESP(rig)
 
 	local anchor = rigAnchor(rig)
 	if not anchor then
+		-- reserve the rig: the seed loop and ChildAdded can both land here, and
+		-- two builders would leave one set of instances orphaned on the rig
+		espBuilding[rig] = true
 		task.wait(0.2)
+		espBuilding[rig] = nil
 		anchor = rigAnchor(rig)
-		if not anchor then
+		if not anchor or not rig.Parent or ActiveESP[rig] then
 			return
 		end
 	end
@@ -1294,7 +1412,6 @@ end
 
 -- Rare ground drops (stormbreaker / prismatic items) ----------------------------
 
-local DROP_FOLDER = workspace:FindFirstChild("DroppedItems") or workspace:WaitForChild("DroppedItems", 9)
 local ActiveDrops = {}
 
 local function isRareDropId(id)
@@ -1418,10 +1535,11 @@ end
 
 local function unloadAll()
 	State.LockActive = false
-		if releaseStance then releaseStance(true) end
-		State.FarmOn = false
-		State.PatrolOn = false
-		visionDestroy()
+	releaseStance(true)
+	patrolStandDown(hookState.state)
+	State.FarmOn = false
+	State.PatrolOn = false
+	visionDestroy()
 	LockedRig = nil
 
 	-- restore the game's camera function
@@ -1460,18 +1578,12 @@ local function unloadAll()
 		fovCircle = nil
 	end
 
-	if screenGui then
-		screenGui:Destroy()
-	end
-
 	hookState.state = nil
 	getgenv().RigESP_Unload = nil
 	getgenv().RigESP = nil
 end
 
-if getgenv then
-	getgenv().RigESP_Unload = unloadAll
-end
+getgenv().RigESP_Unload = unloadAll
 
 -- Seed + track rigs ---------------------------------------------------------------
 
@@ -1497,9 +1609,7 @@ table.insert(Connections, workspace.ChildRemoved:Connect(function(obj)
 	end
 end))
 
--- impale combo: stance + jab helpers ----------------------------------------
-
--- Per-frame ESP update ---------------------------------------------------------
+-- Inventory + shop automation ------------------------------------------------
 
 -- trashCount: number of selected trash ids (auto trash skips empty selections)
 local function trashCount()
@@ -1582,21 +1692,25 @@ end
 -- ShopSync after each action, so the loop keeps one action in flight and only
 -- re-fires once the state confirms it (explicit sync request as fallback).
 -- Buys reuse the shop's own bundle ids: "drop:<rarity>:<n>", n = 1/3/10.
-local DropsState = { chest = nil, balances = nil, at = 0 }
+-- everything the drop-queue loop remembers between frames
+local DropsState = {
+	chest = nil, -- the pending crate (ShopSync.chest)
+	balances = nil, -- ShopSync.balances
+	at = 0, -- os.clock() of the last ShopSync
+	nextAction = 0, -- no action before this os.clock()
+	nextStatusAt = 0, -- status label refresh throttle
+	pendingAt = nil, -- os.clock() of the last unconfirmed action
+	syncReqAt = nil, -- os.clock() when the fallback sync request was sent
+	stalls = 0, -- consecutive actions that changed nothing
+	prevKey = nil, -- chest key when the last action fired
+	statusCache = nil, -- last text pushed to the status label
+}
 
 table.insert(Connections, Remotes.ShopSync.OnClientEvent:Connect(function(payload)
 	DropsState.chest = payload.chest
 	DropsState.balances = payload.balances
 	DropsState.at = os.clock()
 end))
-
-local nextDropAction = 0
-local nextDropsStatusAt = 0
-local dropsPendingAt = nil -- os.clock() of the last unconfirmed action
-local dropsSyncReqAt = nil
-local dropsStalls = 0
-local dropsPrevKey = nil
-local dropsStatusCache = nil
 
 local DROP_TIERS = { "common", "uncommon", "rare", "epic", "legendary", "ultra" }
 
@@ -1624,14 +1738,14 @@ end
 
 local function dropsStop(msg)
 	State.AutoDropsOn = false
-	dropsStalls = 0
-	dropsHandle:Set(false, true)
+	DropsState.stalls = 0
+	setToggle(UI.AutoDrops, false)
 	EZ:Notify({ Title = "Auto Drops", Content = msg, Type = "error", Duration = 4 })
 end
 
 local function tryAutoDrops(now)
 	local chest = DropsState.chest
-	dropsPrevKey = chestKey(chest)
+	DropsState.prevKey = chestKey(chest)
 	if chest then
 		-- tap-roll only while the chest is below the 'Open At' target
 		local target = State.DropsOpenAt or "max"
@@ -1652,8 +1766,8 @@ local function tryAutoDrops(now)
 			end)
 			dbg("auto drops: open " .. tostring(chest.tier))
 		end
-		dropsPendingAt = now
-		nextDropAction = now + 0.1
+		DropsState.pendingAt = now
+		DropsState.nextAction = now + 0.1
 		return
 	end
 	-- queue empty: keep polling (kills add drops to the queue and balances move;
@@ -1665,39 +1779,45 @@ local function tryAutoDrops(now)
 	end
 	local rarity = State.DropsBuy
 	if rarity == "Off" or not rarity or rarity == "" then
-		nextDropAction = now + 1.0
+		DropsState.nextAction = now + 1.0
 		return
 	end
 	local def = ShopConfig.drop(rarity)
 	local n = math.clamp(State.DropsBundle or 10, 1, 10)
 	local price = def and ShopConfig.dropPrice(rarity, n)
 	if not price then
-		nextDropAction = now + 1.0
+		DropsState.nextAction = now + 1.0
 		return
 	end
 	local bal = (DropsState.balances and DropsState.balances[def.currency]) or 0
 	if bal < price + (State.DropsKeep or 0) then
-		nextDropAction = now + 1.0
+		DropsState.nextAction = now + 1.0
 		return -- budget spent; idle (the queue may refill from kills)
 	end
 	pcall(function()
 		Remotes.ShopBuy:FireServer(("drop:%s:%d"):format(rarity, n), 1)
 	end)
 	dbg("auto drops: buy " .. n .. "x " .. rarity .. " (" .. price .. " " .. def.currency .. ")")
-	dropsPendingAt = now
-	nextDropAction = now + 0.2
+	DropsState.pendingAt = now
+	DropsState.nextAction = now + 0.2
 end
 
--- console API, same pattern as VelGov/SafeRejoin:
--- getgenv().DropsAuto.Toggle(nil|true|false), .Buy("Off"|"common"|..., bundle?, keep?), .OpenAt("base"|"rare"|...|"max"), .Info()
+-- console API: getgenv().DropsAuto.Toggle(nil|true|false),
+-- .Buy("Off"|"common"|..., bundle?, keep?), .OpenAt("base"|"rare"|...|"max"), .Info()
 getgenv().DropsAuto = {
 	Toggle = function(v)
+		if tornDown then
+			return
+		end
 		if v == nil then
 			v = not State.AutoDropsOn
 		end
-		dropsHandle:Set(v)
+		UI.AutoDrops:Set(v)
 	end,
 	Buy = function(rarity, bundle, keep)
+		if tornDown then
+			return
+		end
 		State.DropsBuy = (not rarity or rarity == "Off") and "Off" or string.lower(tostring(rarity))
 		if bundle then
 			State.DropsBundle = math.clamp(tonumber(bundle) or 10, 1, 10)
@@ -1705,14 +1825,16 @@ getgenv().DropsAuto = {
 		if keep then
 			State.DropsKeep = tonumber(keep) or 0
 		end
-		dropsBuyHandle:Set(State.DropsBuy == "Off" and "Off" or State.DropsBuy:gsub("^%l", string.upper), true)
-		dropsBundleHandle:Set(tostring(State.DropsBundle), true)
-		dropsKeepHandle:Set(State.DropsKeep, true)
+		UI.DropsBuy:Set(buyLabel(State.DropsBuy), true)
+		UI.DropsBundle:Set(tostring(State.DropsBundle), true)
+		UI.DropsKeep:Set(State.DropsKeep, true)
 	end,
 	OpenAt = function(v)
-		local lv = tostring(v or "max"):lower()
-		State.DropsOpenAt = lv:find("base") and "base" or (lv:find("max") and "max" or lv)
-		dropsOpenAtHandle:Set(State.DropsOpenAt == "base" and "Base (fastest)" or (State.DropsOpenAt == "max" and "Max (all taps)" or State.DropsOpenAt:gsub("^%l", string.upper)), true)
+		if tornDown then
+			return
+		end
+		State.DropsOpenAt = openAtValue(v)
+		UI.DropsOpenAt:Set(openAtLabel(State.DropsOpenAt), true)
 	end,
 	Info = function()
 		local c = DropsState.chest
@@ -1727,9 +1849,13 @@ getgenv().DropsAuto = {
 	end,
 }
 
--- patrol console API: getgenv().Patrol.Toggle(nil|true|false), .Alt(n), .Radius(n), .Speed(n), .Info()
+-- console API: getgenv().Patrol.Toggle(nil|true|false), .Alt(n), .Radius(n),
+-- .Speed(n), .Vision(v), .Info(), .Dbg(). The three setters move their sliders.
 getgenv().Patrol = {
 	Toggle = function(v)
+		if tornDown then
+			return
+		end
 		if v == nil then
 			v = not State.PatrolOn
 		end
@@ -1737,15 +1863,26 @@ getgenv().Patrol = {
 	end,
 	Alt = function(n)
 		State.PatrolAltitude = math.clamp(tonumber(n) or 14, 6, 17)
+		if not tornDown then
+			UI.PatrolAltitude:Set(State.PatrolAltitude, true)
+		end
 	end,
 	Radius = function(n)
 		State.PatrolRadius = math.clamp(tonumber(n) or 47, 46, 116)
+		if not tornDown then
+			UI.PatrolRadius:Set(State.PatrolRadius, true)
+		end
 	end,
 	Speed = function(n)
 		State.PatrolSpeed = math.clamp(tonumber(n) or 1.4, 0.6, 2)
+		if not tornDown then
+			UI.PatrolSpeed:Set(State.PatrolSpeed, true)
+		end
 	end,
 	Vision = function(v)
-		visionHandle:Set(v ~= false)
+		if not tornDown then
+			UI.PatrolVision:Set(v ~= false)
+		end
 	end,
 	Info = function()
 		local s = hookState.state
@@ -1758,7 +1895,7 @@ getgenv().Patrol = {
 			speed = s and s.vel and string.format("%.2f b/t", s.vel.Magnitude) or nil,
 			held = s and s.hotbar and s.hotbar[s.heldSlot] or nil,
 			target = (State.LockActive and LockedRig and LockedRig.Parent) and LockedRig.Name or nil,
-			stance = stanceOn or patrolStanceHeld or false,
+			stance = stanceOn or P.stanceHeld or false,
 			useSlot = s and s.useSlot or nil,
 			vision = State.PatrolVision,
 			cruise = State.PatrolAltitude,
@@ -1771,31 +1908,31 @@ getgenv().Patrol = {
 }
 
 local function dropsTick(now)
-	if dropsStalls >= 10 then
+	if DropsState.stalls >= 10 then
 		dropsStop("Shop rejected every action - turned off (open the shop once, then retry)")
 		return
 	end
-	if dropsPendingAt then
-		if DropsState.at >= dropsPendingAt then
+	if DropsState.pendingAt then
+		if DropsState.at >= DropsState.pendingAt then
 			-- confirmed by a ShopSync push; unchanged chest key = the action did nothing
-			if chestKey(DropsState.chest) == dropsPrevKey then
-				dropsStalls += 1
+			if chestKey(DropsState.chest) == DropsState.prevKey then
+				DropsState.stalls += 1
 			else
-				dropsStalls = 0
+				DropsState.stalls = 0
 			end
-			dropsPendingAt = nil
-			dropsSyncReqAt = nil
-		elseif not dropsSyncReqAt and now - dropsPendingAt > 0.3 then
-			dropsSyncReqAt = now
+			DropsState.pendingAt = nil
+			DropsState.syncReqAt = nil
+		elseif not DropsState.syncReqAt and now - DropsState.pendingAt > 0.3 then
+			DropsState.syncReqAt = now
 			pcall(function()
 				Remotes.ShopSync:FireServer()
 			end)
 			return
-		elseif now - dropsPendingAt > 4 then
-			dropsStalls += 1
-			dropsPendingAt = nil
-			dropsSyncReqAt = nil
-			nextDropAction = now + 2
+		elseif now - DropsState.pendingAt > 4 then
+			DropsState.stalls += 1
+			DropsState.pendingAt = nil
+			DropsState.syncReqAt = nil
+			DropsState.nextAction = now + 2
 			return
 		else
 			return
@@ -1804,16 +1941,16 @@ local function dropsTick(now)
 	tryAutoDrops(now)
 end
 
+-- Per-frame systems ------------------------------------------------------------
+-- One function per subsystem, in the order the RenderStepped callback at the end
+-- of the section runs them. Each has its own local register budget (the main
+-- chunk sits close to Luau's 200-local limit) and can be read on its own.
+-- Lock maintenance runs first: everything below reads State.LockActive/LockedRig.
 
+local WHITE = Color3.fromRGB(255, 255, 255)
+local glowQueue = {} -- reused every frame: rig ESP data tables in glow-priority order
 
-local patrolPauseUntil = 0 -- seconds to keep orbiting after a strike before reacquiring
-local patrolStruckAt = nil -- os.clock() when the current pass entered strike range
-local patrolSwoopAt = nil -- os.clock() when the current swoop started
-local patrolStuckAt = nil -- os.clock() when we last were pressed at zero speed
-local patrolBrokenWarned = false -- one-shot notify when the elytra durability dies
-local nextGroundHop = 0 -- ground-escape jump throttle
-
-table.insert(Connections, RunService.RenderStepped:Connect(function()
+local function maintainLock()
 	-- lock maintenance: NEVER self-unlock. If the target is gone or confirmed dead,
 	-- keep aiming at it while hunting for a live replacement; only give up if
 	-- absolutely nothing exists anymore.
@@ -1851,55 +1988,57 @@ table.insert(Connections, RunService.RenderStepped:Connect(function()
 			end
 		end
 	end
+end
 
-		-- impale combo: auto impale stance while diving + lunge-jab at contact range
-		if State.ComboOn and hookState.state and not hookState.state.dead then
-			local s = hookState.state
-			local diving = State.LockActive and LockedRig and LockedRig.Parent and s.gliding
-			if diving then
-				local heldDef = ItemDefs.items[s.hotbar[s.heldSlot] or ""]
-				local heldUse = heldDef and heldDef.use
-				local isSpear = heldUse == "spear"
-				local isStorm = heldUse == "stormbreaker"
-				-- Stormbreaker: aim-only unless opted in - no auto stance/jab, so the
-				-- item's own charge mechanic and the user's manual timing stay intact
-				local autoCombo = isSpear or (isStorm and State.ComboStormbreaker)
-				if not autoCombo then
-					releaseStance(true)
-				else
-					local anchor = LockedRig:FindFirstChild("Torso") or rigAnchor(LockedRig)
-					local eye = eyePosition()
-					local distBlocks = anchor and eye and ((anchor.Position - eye).Magnitude / BLOCK) or math.huge
-					if not isDead(LockedRig) and distBlocks <= 4.3 and (os.clock() - lastAutoJab) > 1.2 then
-						lastAutoJab = os.clock()
-						releaseStance(true)
-						local atkUid = rigInfo(LockedRig).uid or 0
-						task.delay(0.06, function()
-							pcall(function()
-								Remotes.Attack:FireServer(atkUid)
-							end)
-						end)
-						dbg("combo: lunge-jab uid=" .. tostring(atkUid))
-					elseif State.ComboStance then
-						holdStance()
-					else
-						releaseStance(true)
-					end
-				end
-			else
+local function updateCombo()
+	-- impale combo: auto impale stance while diving + lunge-jab at contact range
+	if State.ComboOn and hookState.state and not hookState.state.dead then
+		local s = hookState.state
+		local diving = State.LockActive and LockedRig and LockedRig.Parent and s.gliding
+		if diving then
+			local heldDef = ItemDefs.items[s.hotbar[s.heldSlot] or ""]
+			local heldUse = heldDef and heldDef.use
+			local isSpear = heldUse == "spear"
+			local isStorm = heldUse == "stormbreaker"
+			-- Stormbreaker: aim-only unless opted in - no auto stance/jab, so the
+			-- item's own charge mechanic and the user's manual timing stay intact
+			local autoCombo = isSpear or (isStorm and State.ComboStormbreaker)
+			if not autoCombo then
 				releaseStance(true)
+			else
+				local anchor = LockedRig:FindFirstChild("Torso") or rigAnchor(LockedRig)
+				local eye = eyePosition()
+				local distBlocks = anchor and eye and ((anchor.Position - eye).Magnitude / BLOCK) or math.huge
+				if not isDead(LockedRig) and distBlocks <= 4.3 and (os.clock() - lastAutoJab) > 1.2 then
+					lastAutoJab = os.clock()
+					releaseStance(true)
+					local atkUid = rigInfo(LockedRig).uid or 0
+					task.delay(0.06, function()
+						pcall(function()
+							Remotes.Attack:FireServer(atkUid)
+						end)
+					end)
+					dbg("combo: lunge-jab uid=" .. tostring(atkUid))
+				elseif State.ComboStance then
+					holdStance()
+				else
+					releaseStance(true)
+				end
 			end
+		else
+			releaseStance(true)
 		end
+	end
+end
 
+local function updateFarm()
 	-- damage farm: swoop state machine — lock, dive at the lead-predicted body at
 	-- governor speed, auto-jab at reach, release on kill, climb, repeat.
 	if State.FarmOn and hookState.state and not hookState.state.dead then
 		local s = hookState.state
-		local vg = getgenv().VelGov
-		if vg then
-			vg.on = true
-			vg.mode = "boost"
-			vg.target = State.FarmSpeed
+		if VelGov then
+			govSetOn(true)
+			VelGov.target = State.FarmSpeed
 		end
 		local eye2 = eyePosition()
 		local locked = State.LockActive and LockedRig and LockedRig.Parent
@@ -1914,13 +2053,12 @@ table.insert(Connections, RunService.RenderStepped:Connect(function()
 				-- kill confirmed: release, climb, reacquire after the pause
 				State.LockActive = false
 				LockedRig = nil
-				farmClimbUntil = os.clock() + (State.FarmClimb or 2)
-				farmKillTime = os.clock()
+				farm.climbUntil = os.clock() + (State.FarmClimb or 2)
 			elseif not altOk and distB > 12 and s.gliding then
 				-- not high enough to dive: drop the lock and climb instead
 				State.LockActive = false
 				LockedRig = nil
-				farmClimbUntil = os.clock() + 0.6
+				farm.climbUntil = os.clock() + 0.6
 			end
 		end
 		locked = State.LockActive and LockedRig and LockedRig.Parent
@@ -1929,7 +2067,7 @@ table.insert(Connections, RunService.RenderStepped:Connect(function()
 			if s.gliding then
 				s.pitch = s.pitch + (-0.85 - s.pitch) * 0.12
 			end
-			if os.clock() >= (farmClimbUntil or 0) then
+			if os.clock() >= (farm.climbUntil or 0) then
 				local t = acquireTarget()
 				if t and not isDead(t) then
 					LockedRig = t
@@ -1938,23 +2076,27 @@ table.insert(Connections, RunService.RenderStepped:Connect(function()
 			end
 		end
 	end
+end
 
+local function updateElytraWarning()
 	-- elytra-broken warning: the patrol flies constantly, so durability drains
 	-- 1 per 20 ticks (prismatic 432 = ~7 min) - when it dies the server locks gliding
 	local patSt = hookState.state
 	if State.PatrolOn and patSt then
-		if patSt.elytraBroken and not patrolBrokenWarned then
-			patrolBrokenWarned = true
+		if patSt.elytraBroken and not P.brokenWarned then
+			P.brokenWarned = true
 			EZ:Notify({ Title = "Elytra Patrol", Content = "Elytra broke (durability 0) - rejoin to refresh the kit, gliding is locked", Type = "error", Duration = 6 })
 		elseif not patSt.elytraBroken then
-			patrolBrokenWarned = false
+			P.brokenWarned = false
 		end
 	end
+end
 
+local function feedPatrolDbg()
 	-- patrol debug feed for the vision overlay
 	patrolDbg.ringH = State.PatrolRadius or 47
 	patrolDbg.held = hookState.state and hookState.state.hotbar and hookState.state.hotbar[hookState.state.heldSlot or 0] or nil
-	patrolDbg.stance = stanceOn or patrolStanceHeld or false
+	patrolDbg.stance = stanceOn or P.stanceHeld or false
 	patrolDbg.downHit = nil
 	patrolDbg.fwdHit = nil
 	patrolDbg.fwdDir = nil
@@ -1978,126 +2120,131 @@ table.insert(Connections, RunService.RenderStepped:Connect(function()
 			patrolDbg.state = "BROKEN"
 		end
 	end
+end
 
+local function updatePatrol()
 	-- elytra patrol: ride the square arena wall at cruise altitude, swoop on the
 	-- first live target, strike with the spear (stance + lunge-jab + contact
 	-- impale), peel off back to cruise. Floor safety in layers: altitude-hold
-	-- steering, a down-ray hard guard (dive abort at 4 blocks), and the
+	-- steering, a down-ray hard guard (floor abort at 1.8 blocks), and the
 	-- force-refly hack - MovementController only blocks the jump-edge takeoff
 	-- while combat-tagged, it never CLEARS state.gliding mid-air.
-	if State.PatrolOn and hookState.state and not hookState.state.dead
-		and Config.isElytra(hookState.state.armor and hookState.state.armor[2])
-		and not hookState.state.elytraBroken then
-		local s = hookState.state
-		local now = os.clock()
-		local locked = State.LockActive and LockedRig and LockedRig.Parent
-		local vg = getgenv().VelGov
-		if vg then
-			vg.on = true
-			vg.mode = "boost"
-			vg.target = locked and (State.FarmSpeed or 1.8) or (State.PatrolSpeed or 1.4)
-		end
+	local s = hookState.state
+	-- not flying (toggled off, dead, no/broken elytra): put everything down - a
+	-- held right-click or an auto-armed slot must never outlive the patrol
+	if not (State.PatrolOn and s and not s.dead
+		and Config.isElytra(s.armor and s.armor[2])
+		and not s.elytraBroken) then
+		patrolStandDown(s)
+		return
+	end
+	local now = os.clock()
+	local locked = State.LockActive and LockedRig and LockedRig.Parent
+	if VelGov then
+		govSetOn(true)
+		VelGov.target = locked and (State.FarmSpeed or 1.8) or (State.PatrolSpeed or 1.4)
+	end
 
-		-- force-refly: airborne + elytra + not gliding = re-engage. Works through
-		-- the combat lock (the game only gates the jump edge, never resets the
-		-- flag mid-air). On the ground the game force-clears gliding every tick,
-		-- so hop instead and this picks it up the frame we leave the floor.
-		if not s.gliding and not s.onGround then
-			s.gliding = true
-		end
-		if s.onGround and now >= nextGroundHop then
-			nextGroundHop = now + 0.6
-			patrolDbg.state = "HOP"
-			patrolDbg.note = "on the floor - hopping + forcing the glide"
-			patrolDbg.noteAt = now
-			pcall(function()
-				local VIM = game:GetService("VirtualInputManager")
-				VIM:SendKeyEvent(true, Enum.KeyCode.Space, false, game)
-				task.delay(0.08, function()
-					VIM:SendKeyEvent(false, Enum.KeyCode.Space, false, game)
-				end)
+	-- force-refly: airborne + elytra + not gliding = re-engage. Works through
+	-- the combat lock (the game only gates the jump edge, never resets the
+	-- flag mid-air). On the ground the game force-clears gliding every tick,
+	-- so hop instead and this picks it up the frame we leave the floor.
+	if not s.gliding and not s.onGround then
+		s.gliding = true
+	end
+	if s.onGround and now >= P.nextHop then
+		P.nextHop = now + 0.6
+		patrolDbg.state = "HOP"
+		patrolDbg.note = "on the floor - hopping + forcing the glide"
+		patrolDbg.noteAt = now
+		pcall(function()
+			local VIM = game:GetService("VirtualInputManager")
+			VIM:SendKeyEvent(true, Enum.KeyCode.Space, false, game)
+			task.delay(0.08, function()
+				VIM:SendKeyEvent(false, Enum.KeyCode.Space, false, game)
 			end)
-		end
+		end)
+	end
 
-		-- stuck detector: pressed against something at zero speed while gliding
-		-- (the closed safe wall, a structure) -> drop the pass, retry from cruise
-		if s.gliding and s.vel and s.vel.Magnitude < 0.25 then
-			patrolStuckAt = patrolStuckAt or now
-			if now - patrolStuckAt > 0.6 then
-				patrolStuckAt = nil
-				State.LockActive = false
-				LockedRig = nil
-				patrolDisarmSpear(s)
-				patrolStruckAt = nil
-				patrolPauseUntil = now + 1.5
-				patrolDbg.state = "PEEL"
-				patrolDbg.note = "stuck on something - retrying from cruise"
-				patrolDbg.noteAt = now
+	-- stuck detector: pressed against something at zero speed while gliding
+	-- (the closed safe wall, a structure) -> drop the pass, retry from cruise
+	if s.gliding and s.vel and s.vel.Magnitude < 0.25 then
+		P.stuckAt = P.stuckAt or now
+		if now - P.stuckAt > 0.6 then
+			P.stuckAt = nil
+			State.LockActive = false
+			LockedRig = nil
+			patrolDisarmSpear(s)
+			P.struckAt = nil
+			P.pauseUntil = now + 1.5
+			patrolDbg.state = "PEEL"
+			patrolDbg.note = "stuck on something - retrying from cruise"
+			patrolDbg.noteAt = now
+		end
+	else
+		P.stuckAt = nil
+	end
+
+	if locked then
+		patrolDbg.state = "SWOOP"
+		patrolDbg.tgt = LockedRig
+		-- arm the spear every frame (idempotent) so the stance/jab can engage
+		patrolArmSpear(s)
+		-- swoop maintenance: kill releases; the floor guard aborts a doomed
+		-- dive; once the pass enters strike range it gets ~0.9s (jab + contact
+		-- impale) and then breaks off back to cruise instead of dogfighting
+		local anchor = LockedRig:FindFirstChild("Torso") or rigAnchor(LockedRig)
+		local eye2 = eyePosition()
+		local distB = anchor and eye2 and ((anchor.Position - eye2).Magnitude / BLOCK) or math.huge
+		patrolDbg.tdist = distB
+		local ground = s.pos and BlockWorld.raycast(BlockGrid.shared().world, s.pos, Vector3.new(0, -1, 0), 40)
+		patrolDbg.downHit = ground
+		-- forward ray on the swoop too: imminent impact feeds the lock's flare
+		-- (works even with ComboFlare off) instead of eating a wall mid-dive
+		if s.vel and s.vel.Magnitude > 0.3 and s.pos then
+			local eyeBlock = s.pos + Vector3.new(0, s.eyeHeight or 1.62, 0)
+			local speed = s.vel.Magnitude
+			local fwdDir = s.vel.Unit
+			local hit = BlockWorld.raycast(BlockGrid.shared().world, eyeBlock, fwdDir, speed * 20)
+			patrolDbg.fwdHit = hit
+			patrolDbg.fwdDir = fwdDir
+			if hit and hit <= speed * 4 then
+				patrolFlareUntil = now + 0.3
 			end
+		end
+		local peel = false
+		local pauseAfter = 1.2
+		local peelWhy = nil
+		if isDead(LockedRig) then
+			peel = true
+			pauseAfter = State.FarmClimb or 2
+			peelWhy = "KILL confirmed on " .. LockedRig.Name
+			patrolDbg.kills += 1
+		elseif ground and ground < 1.8 then
+			-- a dive at a ground target is SUPPOSED to lose altitude - only
+			-- abort when the floor is actually about to eat us (crash damage)
+			peel = true
+			pauseAfter = 1
+			peelWhy = ("floor abort - ground %.1fb below"):format(ground)
 		else
-			patrolStuckAt = nil
-		end
-
-		if locked then
-			patrolDbg.state = "SWOOP"
-			patrolDbg.tgt = LockedRig
-			-- arm the spear every frame (idempotent) so the stance/jab can engage
-			patrolArmSpear(s)
-			-- swoop maintenance: kill releases; the floor guard aborts a doomed
-			-- dive; once the pass enters strike range it gets ~0.6s (jab + contact
-			-- impale) and then breaks off back to cruise instead of dogfighting
-			local anchor = LockedRig:FindFirstChild("Torso") or rigAnchor(LockedRig)
-			local eye2 = eyePosition()
-			local distB = anchor and eye2 and ((anchor.Position - eye2).Magnitude / BLOCK) or math.huge
-			patrolDbg.tdist = distB
-			local ground = s.pos and BlockWorld.raycast(BlockGrid.shared().world, s.pos, Vector3.new(0, -1, 0), 40)
-			patrolDbg.downHit = ground
-			-- forward ray on the swoop too: imminent impact feeds the lock's flare
-			-- (works even with ComboFlare off) instead of eating a wall mid-dive
-			if s.vel and s.vel.Magnitude > 0.3 and s.pos then
-				local eyeBlock = s.pos + Vector3.new(0, s.eyeHeight or 1.62, 0)
-				local speed = s.vel.Magnitude
-				local fwdDir = s.vel.Unit
-				local hit = BlockWorld.raycast(BlockGrid.shared().world, eyeBlock, fwdDir, speed * 20)
-				patrolDbg.fwdHit = hit
-				patrolDbg.fwdDir = fwdDir
-				if hit and hit <= speed * 4 then
-					patrolFlareUntil = now + 0.3
+			if distB <= 4.5 then
+				if not P.struckAt then
+					patrolDbg.state = "STRIKE"
+				end
+				P.struckAt = P.struckAt or now
+			end
+			if P.struckAt and s.vel and anchor and eye2 then
+				local toT = anchor.Position - eye2
+				if toT:Dot(s.vel) < 0 and distB > 2 then
+					peel = true -- flew PAST the target (contact range is ~1.2) - break off
+					peelWhy = "flew past the target"
 				end
 			end
-			local peel = false
-			local pauseAfter = 1.2
-			local peelWhy = nil
-			if isDead(LockedRig) then
+			if P.struckAt and now - P.struckAt > 0.9 then
 				peel = true
-				pauseAfter = State.FarmClimb or 2
-				peelWhy = "KILL confirmed on " .. LockedRig.Name
-				patrolDbg.kills += 1
-			elseif ground and ground < 1.8 then
-				-- a dive at a ground target is SUPPOSED to lose altitude - only
-				-- abort when the floor is actually about to eat us (crash damage)
-				peel = true
-				pauseAfter = 1
-				peelWhy = ("floor abort - ground %.1fb below"):format(ground)
-			else
-				if distB <= 4.5 then
-					if not patrolStruckAt then
-						patrolDbg.state = "STRIKE"
-					end
-					patrolStruckAt = patrolStruckAt or now
-				end
-				if patrolStruckAt and s.vel and anchor and eye2 then
-					local toT = anchor.Position - eye2
-					if toT:Dot(s.vel) < 0 and distB > 2 then
-						peel = true -- flew PAST the target (contact range is ~1.2) - break off
-						peelWhy = "flew past the target"
-					end
-				end
-				if patrolStruckAt and now - patrolStruckAt > 0.9 then
-					peel = true
-					peelWhy = "strike window over - no connect"
-				end
-				-- safe zone: while combat-tagged it is CLOSED (leaving = death), so the
+				peelWhy = "strike window over - no connect"
+			end
+			-- safe zone: while combat-tagged it is CLOSED (leaving = death), so the
 			-- response depends on the tag; untagged we simply bail out
 			if s.pos and Config.LOBBY and Config.LOBBY.inSafe then
 				if Config.LOBBY.inSafe(s.pos) then
@@ -2124,20 +2271,20 @@ table.insert(Connections, RunService.RenderStepped:Connect(function()
 				peelWhy = "path to target crosses the closed safe wall - dropped"
 			end
 			-- bounded swoop: a pass that bleeds low without reaching strike
-				-- range gets cut - retry from cruise with a fresh intercept.
-				-- Far targets need real travel time (6s ≈ 40+ blocks at swoop
-				-- speed), so the cap is generous; the low-chase cut is the sharp one
-				if not peel and not patrolStruckAt then
-					if distB > 8 and anchor and s.pos and s.pos.Y < anchor.Position.Y / BLOCK + 2 then
-						peel = true
-						pauseAfter = 1.2
-						peelWhy = "chase went low and long - retrying from cruise"
-					elseif now - (patrolSwoopAt or now) > 6 then
-						peel = true
-						pauseAfter = 1
-						peelWhy = "pass timed out - retrying"
-					end
+			-- range gets cut - retry from cruise with a fresh intercept.
+			-- Far targets need real travel time (6s ≈ 40+ blocks at swoop
+			-- speed), so the cap is generous; the low-chase cut is the sharp one
+			if not peel and not P.struckAt then
+				if distB > 8 and anchor and s.pos and s.pos.Y < anchor.Position.Y / BLOCK + 2 then
+					peel = true
+					pauseAfter = 1.2
+					peelWhy = "chase went low and long - retrying from cruise"
+				elseif now - (P.swoopAt or now) > 6 then
+					peel = true
+					pauseAfter = 1
+					peelWhy = "pass timed out - retrying"
 				end
+			end
 			-- strike: patrol drives the spear itself (independent of the
 			-- Impale Combo toggle). Real right-click hold on the approach
 			-- (native use system), lunge-jab at reach, contact impale does
@@ -2156,7 +2303,7 @@ table.insert(Connections, RunService.RenderStepped:Connect(function()
 						end)
 					end)
 					dbg("patrol: lunge-jab uid=" .. tostring(atkUid))
-				elseif patrolArmAt == nil or now - patrolArmAt > 0.25 then
+				elseif P.armAt == nil or now - P.armAt > 0.25 then
 					-- let the server's heldSlot view catch up after an auto-arm
 					-- slot switch before engaging the use system
 					patrolVimStance(true)
@@ -2164,137 +2311,136 @@ table.insert(Connections, RunService.RenderStepped:Connect(function()
 			elseif not armed then
 				patrolVimStance(false)
 			end
-			end
-			if peel then
-				patrolDbg.state = "PEEL"
-				patrolDbg.note = peelWhy or "peeling off"
-				patrolDbg.noteAt = now
-				State.LockActive = false
-				LockedRig = nil
-				patrolDisarmSpear(s)
-				patrolStruckAt = nil
-				patrolPauseUntil = now + pauseAfter
-			end
 		end
-		locked = State.LockActive and LockedRig and LockedRig.Parent
-		if not locked then
-			if now < patrolPauseUntil then
-				patrolDbg.state = "PAUSE"
+		if peel then
+			patrolDbg.state = "PEEL"
+			patrolDbg.note = peelWhy or "peeling off"
+			patrolDbg.noteAt = now
+			State.LockActive = false
+			LockedRig = nil
+			patrolDisarmSpear(s)
+			P.struckAt = nil
+			P.pauseUntil = now + pauseAfter
+		end
+	end
+	locked = State.LockActive and LockedRig and LockedRig.Parent
+	if not locked then
+		if now < P.pauseUntil then
+			patrolDbg.state = "PAUSE"
+		end
+		-- cruise: ride the SQUARE arena wall (the perimeter is a square, not a
+		-- circle - project onto the wall line and aim ~16 blocks of edge ahead)
+		if s.gliding and s.pos then
+			-- TRAPPED: while combat-tagged the safe zone is CLOSED and leaving
+			-- counts as a death - if we are inside, circle an inner ring until
+			-- the tag expires instead of steering back out to the patrol ring
+			local trapped = s.combatTagged and Config.LOBBY and Config.LOBBY.inSafe and Config.LOBBY.inSafe(s.pos)
+			local H = trapped and 30 or math.clamp(State.PatrolRadius or 47, 46, 116)
+			if trapped then
+				patrolDbg.state = "TRAPPED"
+				patrolDbg.note = "safe zone is closed while tagged - circling inside until it expires"
+				patrolDbg.noteAt = now
 			end
-			-- cruise: ride the SQUARE arena wall (the perimeter is a square, not a
-			-- circle - project onto the wall line and aim ~16 blocks of edge ahead)
-			if s.gliding and s.pos then
-				-- TRAPPED: while combat-tagged the safe zone is CLOSED and leaving
-				-- counts as a death - if we are inside, circle an inner ring until
-				-- the tag expires instead of steering back out to the patrol ring
-				local trapped = s.combatTagged and Config.LOBBY and Config.LOBBY.inSafe and Config.LOBBY.inSafe(s.pos)
-				local H = trapped and 30 or math.clamp(State.PatrolRadius or 47, 46, 116)
-				if trapped then
-					patrolDbg.state = "TRAPPED"
-					patrolDbg.note = "safe zone is closed while tagged - circling inside until it expires"
-					patrolDbg.noteAt = now
+			local x, z = s.pos.X, s.pos.Z
+			local cx, cz = math.clamp(x, -H, H), math.clamp(z, -H, H)
+			local L = 2 * H
+			-- nearest edge -> arc position around the perimeter
+			local dE, dW, dS, dN = H - cx, cx + H, cz + H, H - cz
+			local dmin = math.min(dE, dW, dS, dN)
+			local arc
+			if dmin == dE then
+				arc = L + (cz + H)
+			elseif dmin == dW then
+				arc = 3 * L + (H - cz)
+			elseif dmin == dS then
+				arc = cx + H
+			else
+				arc = 2 * L + (H - cx)
+			end
+			patrolDbg.arc = arc
+			patrolDbg.arcTotal = 4 * L
+			local ta = (arc + 16) % (4 * L)
+			local side = math.floor(ta / L) % 4
+			local t = ta % L
+			local tx, tz
+			if side == 0 then
+				tx, tz = -H + t, -H
+			elseif side == 1 then
+				tx, tz = H, -H + t
+			elseif side == 2 then
+				tx, tz = H - t, H
+			else
+				tx, tz = -H, H - t
+			end
+			local dir = Vector3.new(tx - x, 0, tz - z)
+			if dir.Magnitude > 0.01 then
+				dir = dir.Unit
+				s.yaw += shortestArcDelta(s.yaw, math.atan2(-dir.X, dir.Z)) * 0.12
+			end
+			patrolDbg.aim = Vector3.new(tx, State.PatrolAltitude or 14, tz) * BLOCK
+			local ground = BlockWorld.raycast(BlockGrid.shared().world, s.pos, Vector3.new(0, -1, 0), 40)
+			patrolDbg.downHit = ground
+			local altErr = (State.PatrolAltitude or 14) - s.pos.Y
+			local wantPitch
+			if altErr > 0 then
+				-- ease the nose flat as we near cruise height: a max-pitch climb
+				-- at the target altitude coasts dozens of blocks past it
+				wantPitch = -math.min(0.5, math.max(0.08, altErr * 0.07))
+			else
+				wantPitch = math.clamp(-altErr * 0.13, 0, 0.45)
+			end
+			local blend = 0.1
+			if ground and ground < 4.5 then
+				wantPitch = -0.65
+				blend = 0.25
+			end
+			-- forward obstacle ray along the velocity: anything within ~0.3s of
+			-- flight path = flare over it (catches roofs/walls/trees ahead, not
+			-- just what is directly below)
+			if s.vel and s.vel.Magnitude > 0.3 then
+				local eyeBlock = s.pos + Vector3.new(0, s.eyeHeight or 1.62, 0)
+				local speed = s.vel.Magnitude
+				local fwdDir = s.vel.Unit
+				local hit = BlockWorld.raycast(BlockGrid.shared().world, eyeBlock, fwdDir, speed * 20)
+				patrolDbg.fwdHit = hit
+				patrolDbg.fwdDir = fwdDir
+				if hit and hit <= speed * 6 then
+					wantPitch = -0.7
+					blend = 0.3
+					patrolFlareUntil = now + 0.3
 				end
-				local x, z = s.pos.X, s.pos.Z
-				local cx, cz = math.clamp(x, -H, H), math.clamp(z, -H, H)
-				local L = 2 * H
-				-- nearest edge -> arc position around the perimeter
-				local dE, dW, dS, dN = H - cx, cx + H, cz + H, H - cz
-				local dmin = math.min(dE, dW, dS, dN)
-				local arc
-				if dmin == dE then
-					arc = L + (cz + H)
-				elseif dmin == dW then
-					arc = 3 * L + (H - cz)
-				elseif dmin == dS then
-					arc = cx + H
-				else
-					arc = 2 * L + (H - cx)
-				end
-				patrolDbg.arc = arc
-				patrolDbg.arcTotal = 4 * L
-				local ta = (arc + 16) % (4 * L)
-				local side = math.floor(ta / L) % 4
-				local t = ta % L
-				local tx, tz
-				if side == 0 then
-					tx, tz = -H + t, -H
-				elseif side == 1 then
-					tx, tz = H, -H + t
-				elseif side == 2 then
-					tx, tz = H - t, H
-				else
-					tx, tz = -H, H - t
-				end
-				local dir = Vector3.new(tx - x, 0, tz - z)
-				if dir.Magnitude > 0.01 then
-					dir = dir.Unit
-					s.yaw += shortestArcDelta(s.yaw, math.atan2(-dir.X, dir.Z)) * 0.12
-				end
-				patrolDbg.aim = Vector3.new(tx, State.PatrolAltitude or 14, tz) * BLOCK
-				local ground = BlockWorld.raycast(BlockGrid.shared().world, s.pos, Vector3.new(0, -1, 0), 40)
-				patrolDbg.downHit = ground
-				local altErr = (State.PatrolAltitude or 14) - s.pos.Y
-				local wantPitch
-				if altErr > 0 then
-					-- ease the nose flat as we near cruise height: a max-pitch climb
-					-- at the target altitude coasts dozens of blocks past it
-					wantPitch = -math.min(0.5, math.max(0.08, altErr * 0.07))
-				else
-					wantPitch = math.clamp(-altErr * 0.13, 0, 0.45)
-				end
-				local blend = 0.1
-				if ground and ground < 4.5 then
-					wantPitch = -0.65
-					blend = 0.25
-				end
-				-- forward obstacle ray along the velocity: anything within ~0.3s of
-				-- flight path = flare over it (catches roofs/walls/trees ahead, not
-				-- just what is directly below)
-				if s.vel and s.vel.Magnitude > 0.3 then
-					local eyeBlock = s.pos + Vector3.new(0, s.eyeHeight or 1.62, 0)
-					local speed = s.vel.Magnitude
-					local fwdDir = s.vel.Unit
-					local hit = BlockWorld.raycast(BlockGrid.shared().world, eyeBlock, fwdDir, speed * 20)
-					patrolDbg.fwdHit = hit
-					patrolDbg.fwdDir = fwdDir
-					if hit and hit <= speed * 6 then
+				-- workspace sweep: non-block obstacles the block ray cannot see
+				-- (the combat safe-zone wall is a Part, not a block)
+				local char = LocalPlayer.Character
+				if char then
+					sweepParams.FilterDescendantsInstances = { char }
+					local wh = workspace:Raycast(eyeBlock * BLOCK, fwdDir * speed * 20 * BLOCK, sweepParams)
+					if wh and wh.Distance <= speed * 6 * BLOCK then
 						wantPitch = -0.7
 						blend = 0.3
 						patrolFlareUntil = now + 0.3
 					end
-					-- workspace sweep: non-block obstacles the block ray cannot see
-					-- (the combat safe-zone wall is a Part, not a block)
-					local char = LocalPlayer.Character
-					if char then
-						sweepParams.FilterDescendantsInstances = { char }
-						local wh = workspace:Raycast(eyeBlock * BLOCK, fwdDir * speed * 20 * BLOCK, sweepParams)
-						if wh and wh.Distance <= speed * 6 * BLOCK then
-							wantPitch = -0.7
-							blend = 0.3
-							patrolFlareUntil = now + 0.3
-						end
-					end
 				end
-				s.pitch = s.pitch + (wantPitch - s.pitch) * blend
 			end
-			if now >= patrolPauseUntil then
-				local t = patrolAcquire()
-				if t and not isDead(t) then
-					LockedRig = t
-					State.LockActive = true
-					patrolStruckAt = nil
-					patrolSwoopAt = os.clock()
-					local inf = rigInfo(t)
-					patrolDbg.tgtBot = (inf.uid or 0) < 0
-					patrolDbg.note = "locking " .. t.Name .. (patrolDbg.tgtBot and " [bot]" or " [player]")
-					patrolDbg.noteAt = os.clock()
-				end
+			s.pitch = s.pitch + (wantPitch - s.pitch) * blend
+		end
+		if now >= P.pauseUntil then
+			local t = patrolAcquire()
+			if t and not isDead(t) then
+				LockedRig = t
+				State.LockActive = true
+				P.struckAt = nil
+				P.swoopAt = os.clock()
+				local inf = rigInfo(t)
+				patrolDbg.tgtBot = (inf.uid or 0) < 0
+				patrolDbg.note = "locking " .. t.Name .. (patrolDbg.tgtBot and " [bot]" or " [player]")
+				patrolDbg.noteAt = os.clock()
 			end
 		end
 	end
+end
 
-	local mousePos = UserInputService:GetMouseLocation()
-
+local function updateInventoryAutomation()
 	-- inventory automation (throttled)
 	if hookState.state and not hookState.state.dead then
 		if State.AutoTrashOn and trashCount() > 0 and os.clock() >= nextTrashAt then
@@ -2304,14 +2450,16 @@ table.insert(Connections, RunService.RenderStepped:Connect(function()
 			tryEquipTotem()
 		end
 	end
+end
 
+local function updateDropsAutomation()
 	-- drops automation (lobby shop queue) - independent of movement state
 	local dropNow = os.clock()
-	if State.AutoDropsOn and dropNow >= nextDropAction then
+	if State.AutoDropsOn and dropNow >= DropsState.nextAction then
 		dropsTick(dropNow)
 	end
-	if dropNow >= nextDropsStatusAt then
-		nextDropsStatusAt = dropNow + 0.5
+	if dropNow >= DropsState.nextStatusAt then
+		DropsState.nextStatusAt = dropNow + 0.5
 		local chest = DropsState.chest
 		local text
 		if not State.AutoDropsOn then
@@ -2322,30 +2470,39 @@ table.insert(Connections, RunService.RenderStepped:Connect(function()
 		else
 			text = "Drops: queue empty" .. (State.DropsBuy ~= "Off" and (" • buying " .. tostring(State.DropsBuy)) or "")
 		end
-		if text ~= dropsStatusCache then
-			dropsStatusCache = text
-			dropsStatus:SetText(text)
+		if text ~= DropsState.statusCache then
+			DropsState.statusCache = text
+			UI.DropsStatus:SetText(text)
 		end
 	end
+end
 
+local function updateVision()
 	if State.PatrolVision and visionEnsure() then
-		visionMod.render(patrolDbg, hookState.state, BLOCK, State.PatrolRadius or 47, State.PatrolAltitude or 14, true)
+		vision.mod.render(patrolDbg, hookState.state, BLOCK, State.PatrolRadius or 47, State.PatrolAltitude or 14, true)
 	else
 		visionDestroy()
 	end
+end
+
+local function updateFovCircle()
+	local mousePos = UserInputService:GetMouseLocation()
 
 	if fovCircle then
 		fovCircle.Visible = State.ShowFov and State.LockOnEnabled and not State.LockActive
 		fovCircle.Position = mousePos
 		fovCircle.Radius = State.FovRadius
-		fovCircle.Color = Color3.fromRGB(255, 255, 255)
+		fovCircle.Color = WHITE
 	end
+end
 
+local function renderEsp()
 	local eye = eyePosition()
 	local camRef = workspace.CurrentCamera
 	local halfVPY = camRef and camRef.ViewportSize.Y * 0.5
 	local tanHalfFov = camRef and math.tan(math.rad(camRef.FieldOfView) * 0.5) or nil
-	local glowQueue = {}
+	local frameNow = os.clock()
+	local glowN = 0
 
 	for rig, data in pairs(ActiveESP) do
 		if not rig or not rig.Parent then
@@ -2410,36 +2567,40 @@ table.insert(Connections, RunService.RenderStepped:Connect(function()
 				-- distance (green)
 				data.DistLabel.Text = (isLocked and "» " or "") .. (dist and (tostring(dist) .. "m") or "?m")
 
-				-- held item name + left-column icons (rebuilt only on change)
-				local mainId, offId = scanRigItems(rig)
-				data.ItemLabel.Text = mainId and escapeRich(itemDisplayName(mainId) or prettyId(mainId)) or ""
-				if data.LastMain ~= mainId then
-					data.LastMain = mainId
-					buildIcon(data.IconMain, mainId)
-				end
-				if data.LastOff ~= offId then
-					data.LastOff = offId
-					buildIcon(data.IconOff, offId)
-				end
-				data.MainSlot.Visible = data.IconMain.Visible
-				data.OffSlot.Visible = data.IconOff.Visible
-
-				-- armor icons, vertical right column (rebuilt only when the loadout changes)
-				local slots, akey
-				if State.ShowArmor then
-					slots, akey = armorSlotsOf(info.uid, info.src)
-				end
-				if slots then
-					if data.ArmorKey ~= akey then
-						data.ArmorKey = akey
-						for i = 1, 4 do
-							buildIcon(data.ArmorSlots[i], slots[i] and slots[i].id or nil)
-						end
+				-- held item + armor: these rescans allocate (GetChildren, string.split),
+				-- so they refresh at 10Hz per rig instead of every frame
+				if frameNow >= (data.ScanAt or 0) then
+					data.ScanAt = frameNow + 0.1
+					local mainId, offId = scanRigItems(rig)
+					data.ItemLabel.Text = mainId and escapeRich(itemDisplayName(mainId) or prettyId(mainId)) or ""
+					if data.LastMain ~= mainId then
+						data.LastMain = mainId
+						buildIcon(data.IconMain, mainId)
 					end
-				else
-					data.ArmorKey = nil
-					for i = 1, 4 do
-						data.ArmorSlots[i].Visible = false
+					if data.LastOff ~= offId then
+						data.LastOff = offId
+						buildIcon(data.IconOff, offId)
+					end
+					data.MainSlot.Visible = data.IconMain.Visible
+					data.OffSlot.Visible = data.IconOff.Visible
+
+					-- armor icons, vertical right column (rebuilt only when the loadout changes)
+					local slots, akey
+					if State.ShowArmor then
+						slots, akey = armorSlotsOf(info.uid, info.src)
+					end
+					if slots then
+						if data.ArmorKey ~= akey then
+							data.ArmorKey = akey
+							for i = 1, 4 do
+								buildIcon(data.ArmorSlots[i], slots[i] and slots[i].id or nil)
+							end
+						end
+					else
+						data.ArmorKey = nil
+						for i = 1, 4 do
+							data.ArmorSlots[i].Visible = false
+						end
 					end
 				end
 			end
@@ -2448,27 +2609,33 @@ table.insert(Connections, RunService.RenderStepped:Connect(function()
 		end
 
 		-- visibility priority: locked > bounty > players > bots; Roblox renders max ~31
-		-- Highlights at once, so the cap keeps the most important ones glowing
-		local tier = isLocked and 0 or (bounty and 1 or (kind == "PLAYER" and 2 or 3))
-		table.insert(glowQueue, { data = data, dist = dist or math.huge, tier = tier, kind = kind, isLocked = isLocked, bounty = bounty })
+		-- Highlights at once, so the cap keeps the most important ones glowing.
+		-- The per-frame values ride on the rig's own ESP table (no per-frame entries).
+		data.GlowTier = isLocked and 0 or (bounty and 1 or (kind == "PLAYER" and 2 or 3))
+		data.GlowDist = dist or math.huge
+		data.Kind, data.IsLocked, data.HasBounty = kind, isLocked, bounty
+		glowN += 1
+		glowQueue[glowN] = data
 	end
 
+	for i = #glowQueue, glowN + 1, -1 do
+		glowQueue[i] = nil
+	end
 	table.sort(glowQueue, function(a, b)
-		if a.tier ~= b.tier then
-			return a.tier < b.tier
+		if a.GlowTier ~= b.GlowTier then
+			return a.GlowTier < b.GlowTier
 		end
-		return a.dist < b.dist
+		return a.GlowDist < b.GlowDist
 	end)
-	for i, g in ipairs(glowQueue) do
-		local data = g.data
+	for i, data in ipairs(glowQueue) do
 		data.Highlight.Enabled = i <= 30
 		if i <= 30 then
-			local baseColor = g.kind == "PLAYER" and PLAYER_COLOR or (g.kind == "DUMMY" and DUMMY_COLOR or BOT_COLOR)
-			data.Highlight.FillColor = g.isLocked and LOCK_COLOR or baseColor
+			local baseColor = data.Kind == "PLAYER" and PLAYER_COLOR or (data.Kind == "DUMMY" and DUMMY_COLOR or BOT_COLOR)
+			data.Highlight.FillColor = data.IsLocked and LOCK_COLOR or baseColor
 			-- light fill so the rig itself always shows through; locked target pops
-			data.Highlight.FillTransparency = g.isLocked and 0.35 or 0.72
-			data.Highlight.OutlineColor = g.bounty and BOUNTY_COLOR or Color3.fromRGB(255, 255, 255)
-			data.Highlight.OutlineTransparency = g.bounty and 0 or 0.05
+			data.Highlight.FillTransparency = data.IsLocked and 0.35 or 0.72
+			data.Highlight.OutlineColor = data.HasBounty and BOUNTY_COLOR or WHITE
+			data.Highlight.OutlineTransparency = data.HasBounty and 0 or 0.05
 		end
 	end
 
@@ -2503,50 +2670,100 @@ table.insert(Connections, RunService.RenderStepped:Connect(function()
 			end
 		end
 	end
+end
+
+-- the frame: every subsystem above, in order
+table.insert(Connections, RunService.RenderStepped:Connect(function()
+	maintainLock()
+	updateCombo()
+	updateFarm()
+	updateElytraWarning()
+	feedPatrolDbg()
+	updatePatrol()
+	updateInventoryAutomation()
+	updateDropsAutomation()
+	updateVision()
+	updateFovCircle()
+	renderEsp()
 end))
 
 refreshUI()
 
--- small API for hotkey/testing use
-if getgenv then
-	getgenv().RigESP = {
-		State = State,
-		ForceLock = function(rig)
-			LockedRig = rig
-			State.LockActive = rig ~= nil
-			State.LockOnEnabled = true
-			refreshUI()
-		end,
-		CurrentTarget = function()
-			return LockedRig
-		end,
-		Unlock = function()
-			LockedRig = nil
-			State.LockActive = false
-			refreshUI()
-		end,
-		Acquire = acquireTarget,
-		HookState = hookState,
-		EyePosition = eyePosition,
-		SetDebug = function(v)
-			State.Debug = v == true
-		end,
-	}
-end
+-- console API. RigESP.Toggle(id, v) / RigESP.Get(id) drive ANY element by its
+-- id (toggle: v = true|false|nil = flip); ForceLock/Unlock/Acquire for the lock;
+-- SetDebug(true) prints lock decisions to the console (F9).
+getgenv().RigESP = {
+	State = State,
+	Handles = UI,
+	Toggle = function(id, v)
+		local h = UI[id]
+		if tornDown or not h or type(h.Set) ~= "function" then
+			return false, "no such element: " .. tostring(id)
+		end
+		if v == nil and type(h.Get) == "function" then
+			v = not h:Get()
+		end
+		h:Set(v)
+		return true
+	end,
+	Get = function(id)
+		local h = UI[id]
+		if h and type(h.Get) == "function" then
+			return h:Get()
+		end
+		return nil
+	end,
+	ForceLock = function(rig)
+		LockedRig = rig
+		State.LockActive = rig ~= nil
+		State.LockOnEnabled = true
+		refreshUI()
+	end,
+	CurrentTarget = function()
+		return LockedRig
+	end,
+	Unlock = function()
+		LockedRig = nil
+		State.LockActive = false
+		refreshUI()
+	end,
+	Acquire = acquireTarget,
+	HookState = hookState,
+	EyePosition = eyePosition,
+	SetDebug = function(v)
+		State.Debug = v == true
+	end,
+}
 
+-- Fast Fly governor ------------------------------------------------------------
+-- Sustained glide boost. state.rocketTicks is CLIENT-ONLY (not in the State
+-- remote packet), so topping it up gives firework-boost physics (a pull toward
+-- lookVector * POWER) without using fireworks; below the target speed the
+-- velocity is also blended toward the look direction. Double-Space arms it,
+-- Space cancels the glide and pauses it, farm/patrol force it on while they fly.
 
 local G = {
 	on = true, -- armed on load; the Fast Fly toggle in the Misc tab controls it
-	mode = "boost",
 	target = 1.6,
 	blend = 0.25,
 	rocketKeep = 20,
-	spoofOn = false,
-	spoofSpeed = 2.0,
-	stats = { maxSpeed = 0, spoofed = 0, ticks = 0 },
+	cancelCount = 0,
+	cancelTicks = 0, -- frames left to hold gliding off after a Space-cancel
+	stats = { maxSpeed = 0, ticks = 0 },
+	state = nil, -- the MovementController state table being boosted
+	lastAge = -1,
+	lastAgeAt = 0,
+	prevReq = false,
+	lastPressAt = 0,
+	jumpConn = nil,
+	conn = nil,
 }
+VelGov = G
 getgenv().VelGov = G
 
+-- Fallback state lookup for when the ESP half is unloaded (its camera hook is
+-- what hands over the live state table every frame). Full-heap scan: only ever
+-- reached from the staleness-gated path in the heartbeat, never per frame.
 local function findState()
 	local best, bestAge = nil, -1
 	for _, v in getgc(true) do
@@ -2559,139 +2776,101 @@ local function findState()
 	return best
 end
 
-local state = findState()
-local lastAge, lastAgeAt = state and state.age or -1, os.clock()
-
-local Remotes = ReplicatedStorage:FindFirstChild("Remotes")
-local stateRemote = Remotes and Remotes:FindFirstChild("State")
-local oldFire = nil
-
--- spoof hook: scale reported vel only
-local function hookFire()
-	if oldFire or not stateRemote then return end
-	oldFire = stateRemote.FireServer
-	local ok, err = pcall(function()
-		oldFire = hookfunction(stateRemote.FireServer, function(self, tbl)
-			if G.on and G.mode == "spoof" and G.spoofOn and type(tbl) == "table" and tbl.vel then
-				local v = tbl.vel
-				if v.Magnitude > 0.01 then
-					tbl.vel = v.Unit * G.spoofSpeed
-					G.stats.spoofed += 1
-				end
-			end
-			return oldFire(self, tbl)
-		end)
-	end)
-	if not ok or not oldFire then
-		ok, err = pcall(function()
-			oldFire = oth.hook(stateRemote.FireServer, function(self, tbl)
-				if G.on and G.mode == "spoof" and G.spoofOn and type(tbl) == "table" and tbl.vel then
-					local v = tbl.vel
-					if v.Magnitude > 0.01 then
-						tbl.vel = v.Unit * G.spoofSpeed
-						G.stats.spoofed += 1
-					end
-				end
-				return oldFire(self, tbl)
-			end)
-		end)
+local function stopGovernor()
+	if G.jumpConn then
+		G.jumpConn:Disconnect()
 	end
-	if not ok or not oldFire then oldFire = nil end
-
+	if G.conn then
+		G.conn:Disconnect()
+	end
+	G.conn, G.jumpConn = nil, nil
+	G.on = false
 end
+getgenv().VelGovStop = stopGovernor
 
-local prevReq = false
-local lastPressAt = 0
-G.cancelCount = 0
-local jumpConn = UserInputService.JumpRequest:Connect(function()
+G.jumpConn = UserInputService.JumpRequest:Connect(function()
 	local now = os.clock()
-	local isEdge = not prevReq
-	prevReq = true
-	if state and state.gliding then
-		if state.glideTicks >= 15 then
-			state.gliding = false
-			G.on = false
+	local isEdge = not G.prevReq
+	G.prevReq = true
+	if G.state and G.state.gliding then
+		if G.state.glideTicks >= 15 then
+			G.state.gliding = false
+			govSetOn(false)
 			G.cancelTicks = 12
 			G.cancelCount += 1
 		end
 		return -- takeoff taps (glideTicks < 15) are part of the jump-jump
 	end
 	if isEdge then
-		if now - lastPressAt < 0.4 then
-			G.on = true -- double-tap: arm the governor
+		if now - G.lastPressAt < 0.4 then
+			govSetOn(true) -- double-tap: arm the governor
 		end
-		lastPressAt = now
+		G.lastPressAt = now
 	end
 end)
-local conn = RunService.Heartbeat:Connect(function()
-	prevReq = false	if G.cancelTicks and G.cancelTicks > 0 then
-		G.cancelTicks -= 1
-		if state then state.gliding = false end
+
+G.conn = RunService.Heartbeat:Connect(function()
+	G.prevReq = false
+	local live = hookState.state
+	if live then
+		G.state = live -- the ESP's camera hook hands over the live table every frame
 	end
-	if not G.on then return end
-	if not state or (state.age == lastAge and os.clock() - lastAgeAt > 2) then
-		state = findState()
-		lastAgeAt = os.clock()
+	if G.cancelTicks > 0 then
+		G.cancelTicks -= 1
+		if G.state then
+			G.state.gliding = false
+		end
+	end
+	if not G.on then
 		return
 	end
-	lastAge, lastAgeAt = state.age, os.clock()
-
-	if not state.gliding or state.dead then return end
-
-
-	local speed = state.vel.Magnitude
-	if speed > G.stats.maxSpeed then G.stats.maxSpeed = speed end
-	G.stats.ticks += 1
-
-	if govStats and (G.stats.ticks % 10) == 0 then
-		govStats:SetText("Speed: " .. string.format("%.2f", speed) .. " b/t")
+	local state = G.state
+	if not live then
+		-- no camera hook (ESP half unloaded): re-locate the table by heap scan
+		-- only once it goes stale (age frozen for 2s = respawn/new table)
+		if (not state or state.age == G.lastAge) and os.clock() - G.lastAgeAt > 2 then
+			G.state = findState()
+			G.lastAgeAt = os.clock()
+			return
+		end
+	end
+	if not state then
+		return
+	end
+	G.lastAge, G.lastAgeAt = state.age, os.clock()
+	if not state.gliding or state.dead or not state.vel then
+		return
 	end
 
-	if G.mode == "boost" then
-		if state.rocketTicks and state.rocketTicks < G.rocketKeep then
-			state.rocketTicks = G.rocketKeep
-		end
-		if speed < G.target then
-			local look = BlockWorld.lookVector(state.yaw, state.pitch) * G.target
-			state.vel = state.vel:Lerp(look, G.blend)
-		end
+	local speed = state.vel.Magnitude
+	if speed > G.stats.maxSpeed then
+		G.stats.maxSpeed = speed
+	end
+	G.stats.ticks += 1
+
+	if G.stats.ticks % 10 == 0 then
+		UI.GovStats:SetText("Speed: " .. string.format("%.2f", speed) .. " b/t")
+	end
+
+	if state.rocketTicks and state.rocketTicks < G.rocketKeep then
+		state.rocketTicks = G.rocketKeep
+	end
+	if speed < G.target then
+		local look = BlockWorld.lookVector(state.yaw, state.pitch) * G.target
+		state.vel = state.vel:Lerp(look, G.blend)
 	end
 end)
 
-hookFire()
 
-getgenv().VelGovSetMode = function(m)
-	G.mode = tostring(m or "boost")
-	if G.mode == "spoof" then hookFire() end
-end
+-- Safe rejoin -------------------------------------------------------------------
+-- Leaving while combat-tagged wipes the loot (Config.COMBAT_TAG.SECONDS = 15), so
+-- every rejoin checks the tag first. getgenv().CombatTagged() = seconds left (0 = clear).
 
-getgenv().VelGovSpoof = function(on)
-	G.spoofOn = on == true
-	G.mode = G.spoofOn and "spoof" or "boost"
-end
-
-getgenv().VelGovStop = function()
-	if jumpConn then jumpConn:Disconnect() end	G.on = false
-	if conn then conn:Disconnect() end
-		if spaceConn then spaceConn:Disconnect() end
-	if oldFire and stateRemote then
-		pcall(function()
-			stateRemote.FireServer = oldFire
-		end)
-	end
-end
-
-print("[VelGov] armed - mode=boost target=" .. tostring(G.target) .. " | Fast Fly toggle in the Misc tab controls it")
-
-
-local Players = game:GetService("Players")
 local TeleportService = game:GetService("TeleportService")
-
-local LP = Players.LocalPlayer
 local PLACE_ID = game.PlaceId
 
 local function secondsTagged()
-	local untilT = LP:GetAttribute("CombatTagUntil")
+	local untilT = LocalPlayer:GetAttribute("CombatTagUntil")
 	if not untilT then
 		return 0
 	end
@@ -2701,7 +2880,6 @@ local function secondsTagged()
 	end
 	return math.ceil(left)
 end
-
 getgenv().CombatTagged = secondsTagged
 
 getgenv().SafeRejoin = function(sameServer)
@@ -2712,29 +2890,33 @@ getgenv().SafeRejoin = function(sameServer)
 	end
 	task.spawn(function()
 		if sameServer == true and game.JobId ~= "" then
-			TeleportService:TeleportToPlaceInstance(PLACE_ID, game.JobId, LP)
+			TeleportService:TeleportToPlaceInstance(PLACE_ID, game.JobId, LocalPlayer)
 		else
-			TeleportService:Teleport(PLACE_ID, LP)
+			TeleportService:Teleport(PLACE_ID, LocalPlayer)
 		end
 	end)
 	return { ok = true }
 end
 
-getgenv().SafeRejoinStop = function()
-	getgenv().SafeRejoin = nil
-end
-
-print("[SafeRejoin] armed - every rejoin checks the 15s combat-log timer first")
-
 
 -- teardown + boot -------------------------------------------------------------
-EZ:OnDestroy(function()
-	pcall(function() if getgenv().VelGovStop then getgenv().VelGovStop() end end)
-	pcall(function() if getgenv().SpearCalibStop then getgenv().SpearCalibStop() end end)
-	pcall(function() if getgenv().SpaceDbgStop then getgenv().SpaceDbgStop() end end)
-	pcall(function() if getgenv().SafeRejoinStop then getgenv().SafeRejoinStop() end end)
-	pcall(function() if getgenv().RigESP_Unload then getgenv().RigESP_Unload() end end)
-end)
+
+-- everything this module put into getgenv(): cleared together, so no console
+-- API is left pointing at a destroyed window or a stopped loop
+local CONSOLE_KEYS = { "RigESP", "RigESP_Unload", "DropsAuto", "Patrol", "VelGov", "VelGovStop", "CombatTagged", "SafeRejoin" }
+
+fullTeardown = function()
+	tornDown = true
+	stopGovernor()
+	unloadAll()
+	for _, key in ipairs(CONSOLE_KEYS) do
+		getgenv()[key] = nil
+	end
+	-- an external probe (spear calibration) stops through this if it is running
+	if getgenv().SpearCalibStop then
+		pcall(getgenv().SpearCalibStop)
+	end
+end
 
 pcall(function() SaveManager:LoadAutoloadConfig() end)
 EZ:Notify({ Title = "1HPK", Content = "Rig suite loaded - RightShift to toggle", Type = "success", Duration = 4 })
