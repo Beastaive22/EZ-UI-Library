@@ -5,8 +5,10 @@ if game.GameId ~= 10769069172 then return end
 	"+1 Heart Per Kill" (place 82331798712738) - executor: Potassium (sUNC)
 
 	Main     server hop + rejoin (both refuse during the combat log)
-	ESP      rig glow + wrap-around labels (name, hearts, distance, held item,
-			 offhand, armor) and rare ground-drop ESP
+	ESP      every tracked player - silhouette glow while the game draws them,
+			 box glow otherwise on the Survival client - with wrap-around labels
+			 (name, hearts, distance, held item, offhand, armor) and rare
+			 ground-drop ESP
 	Lock     aimlock that steers the game's own camera state (yaw/pitch) through
 			 a CameraController.render hook - never writes Camera.CFrame
 	Combat   impale combo: body lock, intercept lead, structure flare, auto stance/jab
@@ -23,7 +25,6 @@ if game.GameId ~= 10769069172 then return end
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
-local CoreGui = game:GetService("CoreGui")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
 local LocalPlayer = Players.LocalPlayer
@@ -40,10 +41,37 @@ local ItemDefs = require(Shared:WaitForChild("ItemDefs"))
 -- CRITICAL: state positions are in BLOCK units (Minecraft-style), world studs = pos * BLOCK
 local Config = require(Shared:WaitForChild("Config"))
 local BLOCK = Config.BLOCK
+local EntityInfo = require(Shared:WaitForChild("EntityInfo"))
 
+-- The game has shipped two client engines, both live within one day:
+--   arena     everything up to v1536: PlayerScripts.CameraController +
+--             PlayerScripts.RigAnimator, one Rig_<uid> model per entity in the
+--             workspace
+--   survival  the v1533 "[EVENT]" build: the arena is a mode of the new
+--             SurvivalClient - its modules live in ReplicatedStorage.ArenaClient
+--             and players arrive as a stream in PlayerScripts.RemotePlayers
+-- Pick the one this server runs. No unbounded wait: a third layout must fail
+-- loudly instead of hanging the loader, which is what 1533 did to the old
+-- WaitForChild("CameraController").
 local PS = LocalPlayer:WaitForChild("PlayerScripts")
-local CameraController = require(PS:WaitForChild("CameraController"))
-local RigAnimator = require(PS:WaitForChild("RigAnimator"))
+local ArenaClient = ReplicatedStorage:FindFirstChild("ArenaClient")
+if ArenaClient and not PS:FindFirstChild("RemotePlayers") and not PS:FindFirstChild("CameraController") then
+	PS:WaitForChild("RemotePlayers", 10) -- still replicating
+end
+local SURVIVAL = ArenaClient ~= nil and PS:FindFirstChild("RemotePlayers") ~= nil
+	and ArenaClient:FindFirstChild("CameraController") ~= nil
+if not SURVIVAL and not (PS:FindFirstChild("CameraController") and PS:FindFirstChild("RigAnimator")) then
+	warn("[1HPK] client layout not recognised (arena: PlayerScripts.CameraController + RigAnimator; survival: ReplicatedStorage.ArenaClient + PlayerScripts.RemotePlayers) - module not loaded")
+	return
+end
+local CameraController, RemotePlayers, RigAnimator
+if SURVIVAL then
+	CameraController = require(ArenaClient.CameraController)
+	RemotePlayers = require(PS.RemotePlayers)
+else
+	CameraController = require(PS.CameraController)
+	RigAnimator = require(PS.RigAnimator)
+end
 local BlockWorld = require(Shared:WaitForChild("BlockWorld"))
 local BlockGrid = require(Shared:WaitForChild("BlockGrid"))
 local ShopConfig = require(Shared:WaitForChild("ShopConfig")) -- drop prices/bundles for Auto Open Drops
@@ -71,6 +99,7 @@ local State = {
 	WaitingForKey = false,
 	MaxTextDistance = 3000,
 	LockSmoothness = 0.55,
+	LockNames = true, -- names under the FOV circle: the locked target / who the lock would take
 	Debug = false, -- prints lock decisions to the dev console (F9)
 	ComboOn = true, -- impale combo: body lock + intercept lead + flare + auto stance/jab
 	ComboLead = 1.0, -- intercept lead multiplier (0 = aim where the target is now)
@@ -176,6 +205,43 @@ local HALF_PI = 1.5707963267948966
 
 local ActiveESP = {}
 local Connections = {}
+-- Hub-UI calls that originate in the per-frame loop go through here and run on
+-- their own thread. On Potassium a frame thread that has written to instances
+-- outside the UI (the Survival proxy boxes under the camera) loses its CoreGui
+-- capability for the rest of that frame: "The current thread cannot access
+-- 'Instance' (lacking capability Plugin)". Direct label/notify/toggle writes
+-- from the frame would then throw, intermittently. The flusher only ever
+-- touches the hub's own UI, so it keeps the access.
+local uiQueue = {}
+
+local function ui(fn, ...)
+	local args, n = { ... }, select("#", ...)
+	uiQueue[#uiQueue + 1] = function()
+		fn(table.unpack(args, 1, n))
+	end
+end
+
+local uiErrAt = 0
+
+local function flushUI()
+	if #uiQueue == 0 then
+		return
+	end
+	local batch = uiQueue
+	uiQueue = {}
+	for _, call in ipairs(batch) do
+		local ok, err = pcall(call)
+		if not ok and os.clock() - uiErrAt > 2 then
+			uiErrAt = os.clock()
+			warn("[1HPK] hub UI call failed: " .. tostring(err))
+		end
+	end
+end
+
+table.insert(Connections, RunService.Heartbeat:Connect(flushUI))
+-- one invisible proxy box per tracked player (uid -> Part named Player_<uid>),
+-- plus the folder they live in; see "Target tracking"
+local Targets = { byUid = {}, folder = nil }
 local LockedRig = nil
 local deadTicks = 0
 local giveUpTicks = 0
@@ -185,7 +251,12 @@ local hiddenTags = setmetatable({}, { __mode = "k" }) -- nametags we disabled vi
 local hookState = {
 	state = nil, -- MovementController state table (pos / yaw / pitch / dead / ...)
 	alpha = 0,
+	frames = 0, -- frames the module's own loop has run (getgenv().RigESP.HookState.frames)
+	lastError = nil, -- "<subsystem>: <error> [thread <identity>]" from the most recent failed frame step
+	loadIdentity = nil, -- thread identity while this module loaded
+	frameIdentity = nil, -- thread identity its per-frame loop actually runs at
 }
+local hookInstalled = false -- this instance's wrapper is the game's current CameraController.render
 
 -- Auto Farm autopilot state. Declared here because the camera hook reads AF.flying.
 local AF = {
@@ -216,13 +287,35 @@ local function shortestArcDelta(from, to)
 	return (to - from + math.pi) % (2 * math.pi) - math.pi
 end
 
+-- on the Survival engine a target is the module's own proxy box (named
+-- Player_<uid> like the game's models), so an anchor can be the box itself
 local function rigAnchor(rig)
-	return rig:FindFirstChild("Torso") or rig:FindFirstChild("Head") or rig:FindFirstChildWhichIsA("BasePart")
+	return rig:FindFirstChild("Torso") or rig:FindFirstChild("Head")
+		or (rig:IsA("BasePart") and rig) or rig:FindFirstChildWhichIsA("BasePart")
 end
 
 local function getUid(rig)
-	local n = tonumber((rig.Name:match("^Rig_(%-?%d+)$")))
-	return n
+	return tonumber((rig.Name:match("^Rig_(%-?%d+)$"))) or tonumber((rig.Name:match("^Player_(%-?%d+)$")))
+end
+
+-- where to aim on a target: that part of the model in front of us (the arena
+-- engine's rig, or the Survival engine's model while the game is drawing it),
+-- otherwise the same spot on the proxy box (centre = feet + 0.9). nil = nothing
+-- to aim at yet
+local function aimPoint(rig, partName)
+	local part = rig:FindFirstChild(partName)
+	if not part then
+		local data = ActiveESP[rig]
+		part = data and data.ModelShown and data.Model and data.Model:FindFirstChild(partName) or nil
+	end
+	if part then
+		return part.Position
+	end
+	if rig:IsA("BasePart") then
+		return rig.Position + Vector3.new(0, (partName == "Torso" and 0.15 or 0.74) * BLOCK, 0)
+	end
+	local anchor = rigAnchor(rig) -- an arena rig that is still being built
+	return anchor and anchor.Position or nil
 end
 
 local function getSource(uid)
@@ -272,14 +365,7 @@ end
 
 -- csv (helmet,chestplate,leggings,boots) -> array of {id, name} per live slot + a
 -- change-key so icons only rebuild when the loadout actually changes
-local function armorSlotsOf(uid, src)
-	local csv
-	if src then
-		csv = src:GetAttribute("ArmorPieces")
-	end
-	if not csv and uid == DUMMY_UID then
-		csv = ReplicatedStorage:GetAttribute("DummyArmorPieces")
-	end
+local function armorSlotsOf(csv)
 	if type(csv) ~= "string" or csv == "" then
 		return nil
 	end
@@ -301,12 +387,26 @@ local function armorSlotsOf(uid, src)
 	return slots, key
 end
 
+-- the armor csv of a target, from whichever stream tracks it
+local function armorCsv(info)
+	if SURVIVAL then
+		local rec = RemotePlayers.all()[info.uid]
+		return rec and rec.armKey or nil
+	end
+	local csv = info.src and info.src:GetAttribute("ArmorPieces")
+	if not csv and info.uid == DUMMY_UID then
+		csv = ReplicatedStorage:GetAttribute("DummyArmorPieces")
+	end
+	return csv
+end
+
 local function prettyId(id)
 	local s = id:gsub("_", " ")
 	s = s:gsub("^%l", string.upper)
 	return s
 end
 
+-- arena engine: a rig carries its held item and offhand as item-id models
 local function scanRigItems(rig)
 	local mainId, offId
 	for _, child in ipairs(rig:GetChildren()) do
@@ -471,19 +571,39 @@ local function displayInfo(rig)
 		name = (type(botDisplay) == "string" and botDisplay ~= "" and botDisplay) or botName
 		bounty = src and src:GetAttribute("Bounty") == true or false
 		if type(name) ~= "string" or name == "" then
+			-- arena engine: the rig's own tag still carries the name
 			local head = rig:FindFirstChild("Head")
 			local nametag = head and head:FindFirstChild("Nametag")
 			local label = nametag and nametag:FindFirstChild("NameLabel")
-			name = label and label.Text or (uid and ("Rig " .. uid) or rig.Name)
+			name = label and label.Text or nil
+		end
+		if type(name) ~= "string" or name == "" then
+			name = uid and EntityInfo.displayName(uid) or nil
+		end
+		if type(name) ~= "string" or name == "" then
+			name = rig.Name
 		end
 	end
 	return kind, name, hearts, bounty
 end
 
+-- latest snapshot of a remote entity (pos / prevPos / vel / dead / health, in
+-- blocks); nil once it is gone. One name for both engines: RigAnimator on the
+-- arena client, RemotePlayers on the Survival client.
+local function snapOf(uid)
+	if uid == nil then
+		return nil
+	end
+	if SURVIVAL then
+		return RemotePlayers.legacyState(uid)
+	end
+	local rem = RigAnimator.remotes[uid]
+	return rem and rem.s or nil
+end
+
 local function isDead(rig)
-	local info = rigInfo(rig)
-	local rem = RigAnimator.remotes and RigAnimator.remotes[info.uid]
-	return rem and rem.s and rem.s.dead == true
+	local s = snapOf(rigInfo(rig).uid)
+	return s ~= nil and s.dead == true
 end
 
 local function eyePosition()
@@ -522,20 +642,15 @@ do
 		local comboGlide = State.ComboOn and state.gliding
 		-- impale combo: BODY lock while gliding (torso, not head — keeps the dive
 		-- shallow and fast; 2-4.5 spear reach makes head precision a speed tax)
-		local aimPart = (comboGlide and (LockedRig:FindFirstChild("Torso") or LockedRig:FindFirstChild("Head")))
-			or LockedRig:FindFirstChild("Head")
-		aimPart = aimPart or rigAnchor(LockedRig)
-		if not aimPart then
+		local aimPos = aimPoint(LockedRig, comboGlide and "Torso" or "Head")
+		if not aimPos then
 			return
 		end
 		local eye = eyePosition()
-		local aimPos = aimPart.Position
 		local now = os.clock()
 		-- cut people off: aim where the target WILL be (intercept lead)
 		if comboGlide and State.ComboLead > 0 then
-			local info = rigInfo(LockedRig)
-			local rem = info.uid and RigAnimator.remotes[info.uid]
-			local snap = rem and rem.s
+			local snap = snapOf(rigInfo(LockedRig).uid)
 			if snap and snap.pos and snap.prevPos and state.vel and state.pos then
 				local tvel = snap.pos - snap.prevPos
 				if tvel.Magnitude > 0.001 then
@@ -617,6 +732,7 @@ do
 	end
 	CameraController.render = renderHook
 	CameraController.__RigESP_orig = origRender
+	hookInstalled = true
 end
 
 -- FOV circle ----------------------------------------------------------------
@@ -639,48 +755,82 @@ if Drawing and Drawing.new then
 	end
 end
 
+-- text lines under the FOV circle: the locked target (or who the lock would
+-- take) and who else is inside the ring. Created on first use; Drawing may be
+-- unavailable on some executors, then the lines simply do not exist.
+local fovTexts = {}
+
+local function fovText(i)
+	local t = fovTexts[i]
+	if t == nil and not fovTexts.none and Drawing and Drawing.new then
+		local ok, made = pcall(function()
+			local x = Drawing.new("Text")
+			x.Center = true
+			x.Size = 18
+			x.Outline = true
+			x.Transparency = 1
+			x.Visible = false
+			return x
+		end)
+		if ok then
+			t = made
+		else
+			fovTexts.none = true
+		end
+		fovTexts[i] = t
+	end
+	return t
+end
+
 -- Target acquisition ---------------------------------------------------------
 
-local function acquireTarget()
-	local cam = workspace.CurrentCamera
-	if not cam then
-		return nil
-	end
-	local mouse = UserInputService:GetMouseLocation()
-	local best, bestDist = nil, State.FovRadius
-	local fallback, fallbackDist = nil, math.huge
+-- every lockable target that is on screen, nearest to the mouse first; the
+-- table is reused each frame and holds the targets' ESP data tables
+-- (data.Rig = the target, data.LockDist = pixels from the mouse)
+local lockQ = {}
 
-	for rig in pairs(ActiveESP) do
-		if rig and rig.Parent then
+local function lockCandidates()
+	local cam = workspace.CurrentCamera
+	local n = 0
+	if cam then
+		local mouse = UserInputService:GetMouseLocation()
+		for rig, data in pairs(ActiveESP) do
 			local info = rigInfo(rig)
 			-- bots off = only real players are lockable (dummy counts as a bot target)
-			if not info.isLocal and not isDead(rig) and (State.ShowBots or info.isPlayer) then
-				local part = rig:FindFirstChild("Head") or rigAnchor(rig)
-				if part then
-					local sp, onScreen = cam:WorldToViewportPoint(part.Position)
-					if onScreen and sp.Z > 0 then
-						local dist = (Vector2.new(sp.X, sp.Y) - mouse).Magnitude
-						if dist <= bestDist then
-							bestDist = dist
-							best = rig
-						end
-						if dist < fallbackDist then
-							fallbackDist = dist
-							fallback = rig
-						end
-					end
+			if rig.Parent and not info.isLocal and not isDead(rig) and (State.ShowBots or info.isPlayer) then
+				local point = aimPoint(rig, "Head")
+				local sp, onScreen = nil, nil
+				if point then
+					sp, onScreen = cam:WorldToViewportPoint(point)
+				end
+				if onScreen and sp.Z > 0 then
+					data.LockDist = (Vector2.new(sp.X, sp.Y) - mouse).Magnitude
+					n += 1
+					lockQ[n] = data
 				end
 			end
 		end
 	end
-
-	if best then
-		return best
+	for i = #lockQ, n + 1, -1 do
+		lockQ[i] = nil
 	end
-	if State.FovOnly then
+	table.sort(lockQ, function(a, b)
+		return a.LockDist < b.LockDist
+	end)
+	return lockQ
+end
+
+-- what the lock key would take right now: the nearest target inside the FOV
+-- ring, or (FOV Only off) the nearest one on screen
+local function acquireTarget()
+	local first = lockCandidates()[1]
+	if not first then
 		return nil
 	end
-	return fallback
+	if first.LockDist > State.FovRadius and State.FovOnly then
+		return nil
+	end
+	return first.Rig
 end
 
 -- does the 2D segment cross the closed safe-zone square (while combat-tagged
@@ -1053,6 +1203,7 @@ UI.LockKey = combatSec:AddKeybind("LockKey", { Text = "Lock Key", Mode = "Toggle
 end })
 UI.LockFOV = combatSec:AddSlider("LockFOV", { Text = "Lock FOV", Min = 40, Max = 300, Default = State.FovRadius, Callback = function(v) State.FovRadius = v end })
 UI.LockSmoothness = combatSec:AddSlider("LockSmoothness", { Text = "Smoothness", Min = 0.05, Max = 1, Increment = 0.01, Default = State.LockSmoothness, Callback = function(v) State.LockSmoothness = v end })
+UI.LockNames = combatSec:AddToggle("LockNames", { Text = "Names Under FOV", Default = State.LockNames, Tooltip = "Under the FOV circle: who you are locked on (gold), or who the lock WOULD take, plus everyone else inside the ring", Callback = function(v) State.LockNames = v end })
 
 local comboSec = combatTab:AddSection("Impale Combo")
 UI.ComboOn = comboSec:AddToggle("ComboOn", { Text = "Impale Combo", Default = State.ComboOn, Tooltip = "Body lock + intercept lead + flare + auto stance/jab", Callback = function(v)
@@ -1174,6 +1325,7 @@ end })
 local SYNC = { -- element id -> the State field it mirrors
 	ShowBots = "ShowBots", OverheadText = "ShowText", ArmorIcons = "ShowArmor", FOVCircle = "ShowFov",
 	FOVOnly = "FovOnly", HideGameTags = "HideGameTags", LabelDistance = "MaxTextDistance", LockOn = "LockOnEnabled",
+	LockNames = "LockNames",
 	FarmOn = "FarmOn", PatrolOn = "PatrolOn", AutoTrash = "AutoTrashOn", AutoTotem = "AutoTotem", AutoDrops = "AutoDropsOn",
 }
 local function refreshUI()
@@ -1242,7 +1394,9 @@ local function createESP(rig)
 	local billboard = Instance.new("BillboardGui")
 	billboard.Name = "RigESP_Info"
 	billboard.Size = UDim2.new(0, 200, 0, 120) -- re-scaled every frame from distance
-	billboard.StudsOffset = Vector3.new(0, 2.55, 0)
+	-- the Survival proxy's centre is 0.9 blocks above the feet: 3.15 studs puts the
+	-- label where the arena rig's torso anchor does (torso centre 1.05 + 2.55)
+	billboard.StudsOffset = Vector3.new(0, SURVIVAL and 3.15 or 2.55, 0)
 	billboard.AlwaysOnTop = true
 	billboard.MaxDistance = State.MaxTextDistance
 	billboard.Adornee = anchor
@@ -1390,6 +1544,7 @@ local function createESP(rig)
 	end
 
 	ActiveESP[rig] = {
+		Rig = rig,
 		Highlight = highlight,
 		Billboard = billboard,
 		HeartIcon = heartIcon,
@@ -1405,6 +1560,8 @@ local function createESP(rig)
 		ItemLabel = itemLabel,
 		ArmorSlots = armorSlots,
 		ArmorKey = nil,
+		Model = nil, -- the game's own Player_<uid> model, while it is in the workspace
+		ModelShown = false,
 	}
 end
 
@@ -1559,10 +1716,17 @@ local function unloadAll()
 	visionDestroy()
 	LockedRig = nil
 
-	-- restore the game's camera function
-	if CameraController.__RigESP_orig then
-		CameraController.render = CameraController.__RigESP_orig
-		CameraController.__RigESP_orig = nil
+	-- restore the game's camera function, only while OUR wrapper is the installed
+	-- one. A reload runs this twice: once from the new instance's start, again
+	-- when the library's teardown token fires - and that second pass used to
+	-- strip the hook the new instance had already installed, leaving every
+	-- reload with a working ESP and a dead lock + governor.
+	if hookInstalled then
+		hookInstalled = false
+		if CameraController.__RigESP_orig then
+			CameraController.render = CameraController.__RigESP_orig
+			CameraController.__RigESP_orig = nil
+		end
 	end
 
 	for _, conn in ipairs(Connections) do
@@ -1575,6 +1739,11 @@ local function unloadAll()
 	end
 	table.clear(ActiveESP)
 	table.clear(rigInfoCache)
+	if Targets.folder then
+		Targets.folder:Destroy() -- takes every proxy box with it
+		Targets.folder = nil
+	end
+	table.clear(Targets.byUid)
 
 	for drop in pairs(ActiveDrops) do
 		removeDropESP(drop)
@@ -1594,6 +1763,14 @@ local function unloadAll()
 		end)
 		fovCircle = nil
 	end
+	for _, t in pairs(fovTexts) do
+		if type(t) == "table" then
+			pcall(function()
+				t:Remove()
+			end)
+		end
+	end
+	table.clear(fovTexts)
 
 	hookState.state = nil
 	getgenv().RigESP_Unload = nil
@@ -1602,29 +1779,88 @@ end
 
 getgenv().RigESP_Unload = unloadAll
 
--- Seed + track rigs ---------------------------------------------------------------
+-- Target tracking (Survival engine) ----------------------------------------------
+-- The Survival client streams nearby players through PlayerScripts.RemotePlayers:
+-- uid -> { s = movement state, held, armKey, shown, entity.model }. It only
+-- parents a model into the workspace while that player is visible (within 72
+-- blocks, in view), so every tracked uid gets an invisible proxy box here and
+-- the ESP and the lock read the streamed position whether or not the game draws
+-- the player. The boxes live under workspace.CurrentCamera (see proxyFolder).
+-- (The arena engine needs none of this: its Rig_<uid> models are always there.)
 
-local function isRig(obj)
-	return obj:IsA("Model") and obj.Name:sub(1, 4) == "Rig_"
+local function proxyFolder()
+	local f = Targets.folder
+	if f and f.Parent then
+		return f
+	end
+	f = Instance.new("Folder")
+	f.Name = "RigESP_Targets"
+	-- NOT CoreGui / gethui(): on Potassium the per-frame loop runs on a thread
+	-- without the CoreGui capability ("The current thread cannot access 'CoreGui'
+	-- (lacking capability Plugin)"), so every box created or moved there would
+	-- fail. Under the camera the boxes are still rendered, stay out of
+	-- workspace:GetChildren() scans, and are writable from the frame.
+	f.Parent = workspace.CurrentCamera or workspace
+	Targets.folder = f
+	return f
 end
 
-for _, obj in ipairs(workspace:GetChildren()) do
-	if isRig(obj) then
-		task.spawn(createESP, obj)
+-- one box per tracked uid; boxes for uids the game stopped streaming are removed
+local function syncTargets()
+	if not SURVIVAL then
+		return
+	end
+	local all = RemotePlayers.all()
+	local byUid = Targets.byUid
+	for uid in pairs(all) do
+		if not byUid[uid] then
+			local proxy = Instance.new("Part")
+			proxy.Name = "Player_" .. uid
+			proxy.Size = Vector3.new(0.6, 1.8, 0.6) * BLOCK
+			proxy.Transparency = 1
+			proxy.Anchored = true
+			proxy.CanCollide = false
+			proxy.CanQuery = false
+			proxy.CanTouch = false
+			proxy.CastShadow = false
+			proxy.Parent = proxyFolder()
+			byUid[uid] = proxy
+			createESP(proxy)
+		end
+	end
+	for uid, proxy in pairs(byUid) do
+		if not all[uid] then
+			byUid[uid] = nil
+			removeESP(proxy)
+			proxy:Destroy()
+		end
 	end
 end
 
-table.insert(Connections, workspace.ChildAdded:Connect(function(obj)
-	if isRig(obj) then
-		task.spawn(createESP, obj)
+-- arena engine: the targets are the game's own Rig_<uid> models, tracked by name
+if not SURVIVAL then
+	local function isRig(obj)
+		return obj:IsA("Model") and obj.Name:sub(1, 4) == "Rig_"
 	end
-end))
 
-table.insert(Connections, workspace.ChildRemoved:Connect(function(obj)
-	if isRig(obj) and ActiveESP[obj] then
-		removeESP(obj)
+	for _, obj in ipairs(workspace:GetChildren()) do
+		if isRig(obj) then
+			task.spawn(createESP, obj)
+		end
 	end
-end))
+
+	table.insert(Connections, workspace.ChildAdded:Connect(function(obj)
+		if isRig(obj) then
+			task.spawn(createESP, obj)
+		end
+	end))
+
+	table.insert(Connections, workspace.ChildRemoved:Connect(function(obj)
+		if isRig(obj) and ActiveESP[obj] then
+			removeESP(obj)
+		end
+	end))
+end
 
 -- Inventory + shop automation ------------------------------------------------
 
@@ -1756,8 +1992,8 @@ end
 local function dropsStop(msg)
 	State.AutoDropsOn = false
 	DropsState.stalls = 0
-	setToggle(UI.AutoDrops, false)
-	EZ:Notify({ Title = "Auto Drops", Content = msg, Type = "error", Duration = 4 })
+	ui(setToggle, UI.AutoDrops, false)
+	ui(EZ.Notify, EZ, { Title = "Auto Drops", Content = msg, Type = "error", Duration = 4 })
 end
 
 local function tryAutoDrops(now)
@@ -2008,7 +2244,7 @@ local function maintainLock()
 					LockedRig = nil
 					giveUpTicks = 0
 					dbg("nothing to lock anymore, released")
-					refreshUI()
+					ui(refreshUI)
 				end
 			end
 		else
@@ -2125,7 +2361,7 @@ local function updateElytraWarning()
 	if State.PatrolOn and patSt then
 		if patSt.elytraBroken and not P.brokenWarned then
 			P.brokenWarned = true
-			EZ:Notify({ Title = "Auto Farm", Content = "Elytra broke (durability 0) - Auto Farm keeps flying on it, like Damage Farm does; rejoin to refresh the kit", Type = "error", Duration = 6 })
+			ui(EZ.Notify, EZ, { Title = "Auto Farm", Content = "Elytra broke (durability 0) - Auto Farm keeps flying on it, like Damage Farm does; rejoin to refresh the kit", Type = "error", Duration = 6 })
 		elseif not patSt.elytraBroken then
 			P.brokenWarned = false
 		end
@@ -2152,9 +2388,8 @@ local AF_LANES = { 0, 45, -45, 90, -90, 135, -135, 180 } -- attack lanes around 
 
 -- latest server snapshot of a rig: { pos, prevPos, dead, health, ... }
 local function afSnap(rig)
-	local info = rigInfo(rig)
-	local rem = info.uid and RigAnimator.remotes[info.uid]
-	return info.uid, rem and rem.s or nil
+	local uid = rigInfo(rig).uid
+	return uid, snapOf(uid)
 end
 
 -- point the nose along a unit vector; slew-limited unless instant
@@ -2878,7 +3113,7 @@ local function updateAutoFarm()
 		AF.flying = false
 		patrolStandDown(s)
 		State.PatrolOn = false
-		setToggle(patrolHandle, false)
+		ui(setToggle, patrolHandle, false)
 		warn("[1HPK] Auto Farm stopped - brain error: " .. tostring(err))
 	end
 end
@@ -2915,7 +3150,7 @@ local function updateDropsAutomation()
 		end
 		if text ~= DropsState.statusCache then
 			DropsState.statusCache = text
-			UI.DropsStatus:SetText(text)
+			ui(UI.DropsStatus.SetText, UI.DropsStatus, text)
 		end
 	end
 end
@@ -2928,14 +3163,67 @@ local function updateVision()
 	end
 end
 
+local GREY = Color3.fromRGB(186, 192, 202)
+
 local function updateFovCircle()
 	local mousePos = UserInputService:GetMouseLocation()
+	local locked = State.LockActive and LockedRig or nil
 
 	if fovCircle then
-		fovCircle.Visible = State.ShowFov and State.LockOnEnabled and not State.LockActive
+		-- gold while locked, so the locked name under it has its anchor
+		fovCircle.Visible = State.ShowFov and State.LockOnEnabled
 		fovCircle.Position = mousePos
 		fovCircle.Radius = State.FovRadius
-		fovCircle.Color = WHITE
+		fovCircle.Color = locked and LOCK_COLOR or WHITE
+	end
+
+	-- line 1: who is locked / who the lock would take; line 2: the rest of the ring
+	local text1, text2, color1 = nil, nil, WHITE
+	if State.LockOnEnabled and State.LockNames then
+		local first = lockCandidates()[1]
+		local head = nil
+		if locked then
+			local _, name = displayInfo(locked)
+			text1, color1, head = "LOCKED: " .. name, LOCK_COLOR, locked
+		elseif first then
+			local _, name = displayInfo(first.Rig)
+			local outside = first.LockDist > State.FovRadius
+			text1, head = "WOULD LOCK: " .. name .. (outside and "  (nearest on screen)" or ""), first.Rig
+		else
+			text1, color1 = "WOULD LOCK: no one", GREY
+		end
+		local extra, count = nil, 0
+		for i = 1, #lockQ do
+			local data = lockQ[i]
+			if count < 3 and data.LockDist <= State.FovRadius and data.Rig ~= head then
+				local _, name = displayInfo(data.Rig)
+				extra = extra and (extra .. "  ·  " .. name) or name
+				count += 1
+			end
+		end
+		if extra then
+			text2 = "ALSO IN RING: " .. extra
+		end
+	end
+
+	local top = mousePos.Y + State.FovRadius + 12
+	local one = fovText(1)
+	if one then
+		one.Visible = text1 ~= nil
+		if text1 then
+			one.Text = text1
+			one.Color = color1
+			one.Position = Vector2.new(mousePos.X, top)
+		end
+	end
+	local two = fovText(2)
+	if two then
+		two.Visible = text2 ~= nil
+		if text2 then
+			two.Text = text2
+			two.Color = GREY
+			two.Position = Vector2.new(mousePos.X, top + 21)
+		end
 	end
 end
 
@@ -2947,14 +3235,33 @@ local function renderEsp()
 	local frameNow = os.clock()
 	local glowN = 0
 
+	local all = SURVIVAL and RemotePlayers.all() or nil
+	local alpha = hookState.alpha or 0
+
 	for rig, data in pairs(ActiveESP) do
-		if not rig or not rig.Parent then
+		local info = rigInfo(rig)
+		if not rig.Parent then
+			Targets.byUid[info.uid] = nil -- a proxy that lost its folder is rebuilt while its player is streamed
 			removeESP(rig)
 			continue
 		end
+		local rec = all and all[info.uid] or nil
+		local s = rec and rec.s or nil
+		if all then
+			if not s or not s.pos then
+				continue
+			end
+			-- the box rides the streamed position exactly like the game's own model
+			local feet = (s.prevPos or s.pos):Lerp(s.pos, alpha)
+			rig.CFrame = CFrame.new(feet * BLOCK + Vector3.new(0, 0.9 * BLOCK, 0))
+		end
+		if not info.src and frameNow >= (info.SrcAt or 0) then
+			-- the Player / bot instance was not there yet when the box was built
+			info.SrcAt = frameNow + 1
+			info.src = getSource(info.uid)
+		end
 
 		local kind, name, hearts, bounty = displayInfo(rig)
-		local info = rigInfo(rig)
 		local isLocked = (LockedRig == rig and State.LockActive)
 		local isBotLike = kind == "BOT" or kind == "DUMMY"
 		local shouldShow = isLocked or (not info.isLocal and (not isBotLike or State.ShowBots))
@@ -2965,11 +3272,29 @@ local function renderEsp()
 			continue
 		end
 
-		-- optionally hide the game's own nametag on rigs we label (avoids duplicate name+hearts)
-		local nametag = State.HideGameTags and rig:FindFirstChild("Head") and rig.Head:FindFirstChild("Nametag") or nil
-		if nametag and nametag.Enabled then
-			nametag.Enabled = false
-			hiddenTags[nametag] = true
+		-- the game's own name tag on this target
+		local gameTag = nil
+		if SURVIVAL then
+			-- silhouette glow while the game is drawing the player, box glow otherwise
+			local model = rec.entity and rec.entity.model or nil
+			local shown = rec.shown == true and model ~= nil and model.Parent ~= nil and s.invisible ~= true
+			data.Model, data.ModelShown = model, shown
+			local glowTarget = shown and model or rig
+			if data.Highlight.Adornee ~= glowTarget then
+				data.Highlight.Adornee = glowTarget
+			end
+			if shown then
+				gameTag = model:FindFirstChild("Nametag")
+			end
+		else
+			local head = rig:FindFirstChild("Head")
+			gameTag = head and head:FindFirstChild("Nametag") or nil
+		end
+
+		-- optionally hide the game's own nametag on targets we label (avoids duplicate name+hearts)
+		if State.HideGameTags and gameTag and gameTag.Enabled then
+			gameTag.Enabled = false
+			hiddenTags[gameTag] = true
 		end
 
 		local anchor = rigAnchor(rig)
@@ -3014,7 +3339,15 @@ local function renderEsp()
 				-- so they refresh at 10Hz per rig instead of every frame
 				if frameNow >= (data.ScanAt or 0) then
 					data.ScanAt = frameNow + 0.1
-					local mainId, offId = scanRigItems(rig)
+					local mainId, offId
+					if SURVIVAL then
+						-- "netherite_sword~g": the suffix marks an enchanted (glinting) item
+						local held = rec.held
+						mainId = type(held) == "string" and held:match("^[^~]+") or nil
+						offId = (s.offName ~= nil and s.offName ~= "") and s.offName or nil
+					else
+						mainId, offId = scanRigItems(rig)
+					end
 					data.ItemLabel.Text = mainId and escapeRich(itemDisplayName(mainId) or prettyId(mainId)) or ""
 					if data.LastMain ~= mainId then
 						data.LastMain = mainId
@@ -3030,7 +3363,7 @@ local function renderEsp()
 					-- armor icons, vertical right column (rebuilt only when the loadout changes)
 					local slots, akey
 					if State.ShowArmor then
-						slots, akey = armorSlotsOf(info.uid, info.src)
+						slots, akey = armorSlotsOf(armorCsv(info))
 					end
 					if slots then
 						if data.ArmorKey ~= akey then
@@ -3115,19 +3448,43 @@ local function renderEsp()
 	end
 end
 
--- the frame: every subsystem above, in order
+-- the frame: every subsystem above, in order. Each one runs isolated: a single
+-- error in one of them must not silently kill the ESP, the lock and the farm on
+-- every following frame (that is exactly how a script "just stops working").
+-- The failure is reported in the console (rate-limited) and kept on
+-- getgenv().RigESP.HookState.lastError; HookState.frames counts live frames.
+local frameErrAt = 0
+local function guard(name, fn)
+	local ok, err = pcall(fn)
+	if not ok then
+		-- the thread identity goes in the message: on executors with per-thread
+		-- capabilities it says whether the frame ran with less access than load
+		hookState.lastError = name .. ": " .. tostring(err) .. " [thread " .. tostring(getthreadidentity and getthreadidentity() or "?") .. "]"
+		if os.clock() - frameErrAt > 2 then
+			frameErrAt = os.clock()
+			warn("[1HPK] " .. name .. " failed: " .. tostring(err))
+		end
+	end
+end
+
+hookState.loadIdentity = getthreadidentity and getthreadidentity() or nil
 table.insert(Connections, RunService.RenderStepped:Connect(function()
-	maintainLock()
-	updateCombo()
-	updateFarm()
-	updateElytraWarning()
-	feedPatrolDbg()
-	updateAutoFarm()
-	updateInventoryAutomation()
-	updateDropsAutomation()
-	updateVision()
-	updateFovCircle()
-	renderEsp()
+	hookState.frames = (hookState.frames or 0) + 1
+	if hookState.frames == 1 then
+		hookState.frameIdentity = getthreadidentity and getthreadidentity() or nil
+	end
+	guard("targets", syncTargets)
+	guard("lock", maintainLock)
+	guard("combo", updateCombo)
+	guard("farm", updateFarm)
+	guard("elytra warning", updateElytraWarning)
+	guard("patrol feed", feedPatrolDbg)
+	guard("auto farm", updateAutoFarm)
+	guard("inventory", updateInventoryAutomation)
+	guard("drops", updateDropsAutomation)
+	guard("vision", updateVision)
+	guard("fov", updateFovCircle)
+	guard("esp", renderEsp)
 end))
 
 refreshUI()
@@ -3172,6 +3529,7 @@ getgenv().RigESP = {
 	end,
 	Acquire = acquireTarget,
 	HookState = hookState,
+	Targets = Targets.byUid,
 	EyePosition = eyePosition,
 	SetDebug = function(v)
 		State.Debug = v == true
