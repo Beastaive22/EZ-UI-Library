@@ -606,6 +606,99 @@ local function isDead(rig)
 	return s ~= nil and s.dead == true
 end
 
+-- Spear hit logger (passive, sends nothing): every landed spear / attack / smash
+-- is recorded with the speeds that decide impale damage, so the real formula
+-- (own speed or CLOSING speed) can be read off real fights.
+-- getgenv().RigESP.Hits() returns the entries, newest last.
+local hitLog = {}
+
+-- blocks/tick from the server's own position snapshots (nil when there are none)
+local function velocityOf(uid)
+	if SURVIVAL then
+		return nil
+	end
+	local rem = RigAnimator.remotes[uid]
+	local snaps = rem and rem.snaps
+	if type(snaps) ~= "table" or #snaps < 2 then
+		return nil
+	end
+	local a, b = snaps[#snaps], snaps[1]
+	local dt = a.t - b.t
+	if dt <= 0.01 then
+		return nil
+	end
+	return (a.pos - b.pos) / dt / 20
+end
+
+local function recordHit(kind, detail)
+	local ok, err = pcall(function()
+		local s = hookState.state
+		if not s or not s.vel or not s.pos then
+			return
+		end
+		-- the victim: the nearest live entity the look ray enters within reach
+		-- (the game's own pickTarget shape)
+		local eye = s.pos + Vector3.new(0, s.eyeHeight or 1.62, 0)
+		local look = BlockWorld.lookVector(s.yaw, s.pitch)
+		local pool = SURVIVAL and RemotePlayers.all() or RigAnimator.remotes
+		local victim, vdist = nil, 6
+		for uid, rec in pairs(pool) do
+			local t = rec.s
+			if t and t.pos and not t.dead then
+				local hit = BlockWorld.rayBox(eye.X, eye.Y, eye.Z, look.X, look.Y, look.Z, BlockWorld.entityBox(t.pos, 0.325, 1.8), 6)
+				if hit and hit < vdist then
+					victim, vdist = uid, hit
+				end
+			end
+		end
+		local vvel = victim and velocityOf(victim) or nil
+		local snap = victim and snapOf(victim) or nil
+		local entry = {
+			kind = kind,
+			at = os.clock(),
+			uid = victim,
+			dist = victim and vdist or nil,
+			ownSpeed = s.vel.Magnitude,
+			targetSpeed = vvel and vvel.Magnitude or nil,
+			closing = vvel and (s.vel - vvel).Magnitude or nil,
+			hpBefore = snap and snap.health or nil,
+			damage = nil,
+			gliding = s.gliding == true,
+			onGround = s.onGround == true,
+			fall = s.fallDistance,
+			detail = detail,
+		}
+		hitLog[#hitLog + 1] = entry
+		if #hitLog > 80 then
+			table.remove(hitLog, 1)
+		end
+		if victim and type(entry.hpBefore) == "number" then
+			task.delay(0.3, function()
+				local after = snapOf(victim)
+				if after and type(after.health) == "number" then
+					entry.damage = math.max(entry.hpBefore - after.health, 0)
+				end
+			end)
+		end
+	end)
+	if not ok then
+		warn("[1HPK] hit logger: " .. tostring(err))
+	end
+end
+
+-- each event is optional: a renamed remote must never stop the module loading
+local function listen(name, kind)
+	local remote = Remotes:FindFirstChild(name)
+	if remote then
+		table.insert(Connections, remote.OnClientEvent:Connect(function(charge)
+			recordHit(kind, charge)
+		end))
+	end
+end
+listen("SpearHit", "spear")
+listen("HitConfirm", "attack")
+listen("MaceSmash", "smash")
+
 local function eyePosition()
 	local s = hookState.state
 	if s and s.pos and s.eyeHeight then
@@ -2219,9 +2312,11 @@ end
 
 -- Per-frame systems ------------------------------------------------------------
 -- One function per subsystem, in the order the RenderStepped callback at the end
--- of the section runs them. Each has its own local register budget (the main
--- chunk sits close to Luau's 200-local limit) and can be read on its own.
--- Lock maintenance runs first: everything below reads State.LockActive/LockedRig.
+-- of the section runs them. The section is one block on purpose: nothing after
+-- it needs these names, and keeping their ~25 locals out of the main chunk is
+-- what holds the file under Luau's 200-local register limit.
+do
+	-- Lock maintenance runs first: everything below reads State.LockActive/LockedRig.
 
 local WHITE = Color3.fromRGB(255, 255, 255)
 local glowQueue = {} -- reused every frame: rig ESP data tables in glow-priority order
@@ -3486,6 +3581,7 @@ table.insert(Connections, RunService.RenderStepped:Connect(function()
 	guard("fov", updateFovCircle)
 	guard("esp", renderEsp)
 end))
+end
 
 refreshUI()
 
@@ -3529,6 +3625,9 @@ getgenv().RigESP = {
 	end,
 	Acquire = acquireTarget,
 	HookState = hookState,
+	Hits = function()
+		return hitLog
+	end, -- logged spear / attack / smash hits, newest last (see "Spear hit logger")
 	Targets = Targets.byUid,
 	EyePosition = eyePosition,
 	SetDebug = function(v)
