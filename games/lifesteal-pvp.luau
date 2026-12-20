@@ -1074,12 +1074,7 @@ local ESPState = { entries = {}, tracers = {}, lastCleanup = 0 }
 
 local function espEntryDestroy(entry)
     if entry.highlight then pcall(function() entry.highlight:Destroy() end) end
-    if entry.draw then
-        for _, obj in pairs(entry.draw) do
-            pcall(function() obj:Remove() end)
-        end
-        entry.draw = nil
-    end
+    if entry.ui then pcall(function() entry.ui.container:Destroy() end) end
     ESPState.entries[entry.model] = nil
 end
 
@@ -1226,27 +1221,96 @@ end
 -- to a tight screen rect, draw the outline box, a VERTICAL health bar on the
 -- left side (fill from the bottom), the name above and info below. All
 -- Drawing objects are pooled per entity and hidden when off screen.
+-- Per-frame 2D HUD (LiquidBounce-style, Roblox-native): project the entity's
+-- bounding box to a tight screen rect and draw the box outline, a VERTICAL
+-- health bar on the left side (fill from the bottom), the name above and an
+-- info line below — as pooled ScreenGui frames/labels under ONE gui. Roblox
+-- GUIs render reliably everywhere; the Drawing text path did not.
+local function espGui()
+    if ESPState.gui and ESPState.gui.Parent then return ESPState.gui end
+    local gui = Instance.new("ScreenGui")
+    gui.Name = "LS_ESP_HUD"
+    gui.ResetOnSpawn = false
+    gui.IgnoreGuiInset = true
+    gui.DisplayOrder = 999
+    gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    local parent = lp:FindFirstChildOfClass("PlayerGui")
+    if not parent then
+        pcall(function() parent = gethui() end)
+    end
+    gui.Parent = parent
+    ESPState.gui = gui
+    return gui
+end
+
+local function espUiPool(entry, gui)
+    if entry.ui then return entry.ui end
+    local container = Instance.new("Frame")
+    container.Name = "LS_ESP_Entity"
+    container.Size = UDim2.fromScale(1, 1)
+    container.BackgroundTransparency = 1
+    container.Parent = gui
+    local u = { container = container }
+    local function frame(z)
+        local f = Instance.new("Frame")
+        f.BorderSizePixel = 0
+        f.Visible = false
+        f.ZIndex = z
+        f.Parent = container
+        return f
+    end
+    u.box = frame(10)
+    -- UIStroke Border mode only renders when the frame's background actually
+    -- draws something (Roblox skips the stroke on fully transparent frames).
+    -- 0.9 gives the box a subtle fill like real client ESPs and guarantees
+    -- the stroke shows; both are recolored per-entity every frame.
+    u.box.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+    u.box.BackgroundTransparency = 0.9
+    local stroke = Instance.new("UIStroke")
+    stroke.Thickness = 2
+    stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+    stroke.Color = Color3.new(1, 1, 1)
+    stroke.Parent = u.box
+    u.stroke = stroke
+    u.hpbg = frame(9)
+    u.hpbg.BackgroundColor3 = Color3.fromRGB(12, 12, 16)
+    u.hpbg.BackgroundTransparency = 0.2
+    u.hpfill = frame(10)
+    u.hpfill.Parent = u.hpbg
+    u.name = Instance.new("TextLabel")
+    u.name.BackgroundTransparency = 1
+    u.name.Font = Enum.Font.GothamBold
+    u.name.TextSize = 12
+    u.name.TextStrokeTransparency = 0.4
+    u.name.TextXAlignment = Enum.TextXAlignment.Center
+    u.name.ZIndex = 11
+    u.name.Parent = container
+    u.info = Instance.new("TextLabel")
+    u.info.BackgroundTransparency = 1
+    u.info.Font = Enum.Font.Gotham
+    u.info.TextSize = 11
+    u.info.TextStrokeTransparency = 0.5
+    u.info.TextXAlignment = Enum.TextXAlignment.Center
+    u.info.ZIndex = 11
+    u.info.Parent = container
+    entry.ui = u
+    return u
+end
+
 local function espDrawFrame()
-    if not (Drawing and Drawing.new) then return end
     local cam = workspace.CurrentCamera
     if not cam then return end
+    local gui = espGui()
     for model, entry in pairs(ESPState.entries) do
-        local hide = function()
-            if entry.draw then
-                for _, obj in pairs(entry.draw) do
-                    pcall(function() obj.Visible = false end)
-                end
-            end
-        end
         local root = entry.root
         if not (root and root.Parent) then
-            hide()
+            if entry.ui then entry.ui.container.Visible = false end
             continue
         end
         local pos = root.Position
         local halfW, halfH, centerY
         if entry.kind == "drop" then
-            local size = (root:IsA("BasePart")) and root.Size or Vector3.new(1, 1, 1)
+            local size = root:IsA("BasePart") and root.Size or Vector3.new(1, 1, 1)
             halfW = math.max(size.X, size.Z) / 2 + 0.5
             halfH = size.Y / 2 + 0.5
             centerY = pos.Y
@@ -1262,8 +1326,8 @@ local function espDrawFrame()
             for cy = -1, 1, 2 do
                 for cz = -1, 1, 2 do
                     local corner = Vector3.new(pos.X + cx * halfW, centerY + cy * halfH, pos.Z + cz * halfW)
-                    local v, inBounds = cam:WorldToViewportPoint(corner)
-                    if v.Z > 0 and inBounds then
+                    local v = cam:WorldToViewportPoint(corner)
+                    if v.Z > 0 then
                         onScreen = true
                         if v.X < minX then minX = v.X end
                         if v.X > maxX then maxX = v.X end
@@ -1274,7 +1338,7 @@ local function espDrawFrame()
             end
         end
         if not onScreen then
-            hide()
+            if entry.ui then entry.ui.container.Visible = false end
             continue
         end
         if maxX - minX < 2 then
@@ -1287,59 +1351,29 @@ local function espDrawFrame()
         end
         local w, h = maxX - minX, maxY - minY
         local col = ESP_KINDS[entry.kind].color
-        if not entry.draw then
-            local d = {}
-            local okAll = true
-            local function make(slot, kind)
-                local ok, obj = pcall(function() return Drawing.new(kind) end)
-                if ok and obj then
-                    d[slot] = obj
-                else
-                    okAll = false
-                    ESPState.lastDrawError = tostring(obj)
-                end
-            end
-            make("box", "Square")
-            make("hpbg", "Square")
-            make("hpfill", "Square")
-            make("name", "Text")
-            make("info", "Text")
-            if d.box then pcall(function() d.box.Thickness = 1 d.box.Filled = false end) end
-            if d.hpbg then pcall(function() d.hpbg.Thickness = 1 d.hpbg.Filled = true end) end
-            if d.hpfill then pcall(function() d.hpfill.Thickness = 1 d.hpfill.Filled = true end) end
-            if d.name then pcall(function() d.name.Center = true d.name.Outline = true end) end
-            if d.info then pcall(function() d.info.Center = true d.info.Outline = true end) end
-            if not okAll or not d.box then
-                -- clean up the partial pool so the next frame retries fresh
-                for _, obj in pairs(d) do pcall(function() obj:Remove() end) end
-                return
-            end
-            entry.draw = d
-        end
-        local d = entry.draw
-        d.box.Position = Vector2.new(minX, minY)
-        d.box.Size = Vector2.new(w, h)
-        d.box.Color = col
-        d.box.Visible = true
+        local u = espUiPool(entry, gui)
+        u.container.Visible = true
+        u.box.Position = UDim2.fromOffset(minX, minY)
+        u.box.Size = UDim2.fromOffset(w, h)
+        u.stroke.Color = col
         local frac = 1
         if entry.hum then
             frac = math.clamp(entry.hum.Health / math.max(1, entry.hum.MaxHealth), 0, 1)
         end
-        local barW = 3
-        d.hpbg.Position = Vector2.new(minX - barW - 2, minY)
-        d.hpbg.Size = Vector2.new(barW, h)
-        d.hpbg.Color = Color3.fromRGB(12, 12, 16)
-        d.hpbg.Visible = entry.hum ~= nil
-        d.hpfill.Position = Vector2.new(minX - barW - 2, minY + h * (1 - frac))
-        d.hpfill.Size = Vector2.new(barW, h * frac)
-        d.hpfill.Color = Color3.fromRGB(
+        local barW = 4
+        u.hpbg.Visible = entry.hum ~= nil
+        u.hpbg.Position = UDim2.fromOffset(minX - barW - 2, minY)
+        u.hpbg.Size = UDim2.fromOffset(barW, h)
+        u.hpfill.Visible = entry.hum ~= nil
+        u.hpfill.Position = UDim2.fromScale(0, 1 - frac)
+        u.hpfill.Size = UDim2.fromScale(1, frac)
+        u.hpfill.BackgroundColor3 = Color3.fromRGB(
             math.floor(230 - 150 * frac), math.floor(90 + 150 * frac), 70)
-        local nameSize = math.clamp(math.floor(h * 0.14), 10, 15)
-        d.name.Size = nameSize
-        d.name.Position = Vector2.new((minX + maxX) / 2, minY - nameSize - 2)
-        d.name.Text = (entry.kind == "friend" and "[F] " or "") .. tostring(entry.name)
-        d.name.Color = col
-        d.name.Visible = true
+        u.name.Visible = true
+        u.name.Position = UDim2.fromOffset(minX - 30, minY - 18)
+        u.name.Size = UDim2.fromOffset(w + 60, 14)
+        u.name.Text = (entry.kind == "friend" and "[F] " or "") .. tostring(entry.name)
+        u.name.TextColor3 = col
         local parts = {}
         if entry.hum then
             if EZ.Flags.ESPStats then
@@ -1355,12 +1389,11 @@ local function espDrawFrame()
         if EZ.Flags.ESPDistanceOn then
             table.insert(parts, string.format("%d studs", math.floor((entry.dist or 0) + 0.5)))
         end
-        local infoSize = math.clamp(math.floor(nameSize * 0.75), 9, 13)
-        d.info.Size = infoSize
-        d.info.Position = Vector2.new((minX + maxX) / 2, maxY + 2)
-        d.info.Text = table.concat(parts, " | ")
-        d.info.Color = col
-        d.info.Visible = #parts > 0
+        u.info.Visible = #parts > 0
+        u.info.Position = UDim2.fromOffset(minX - 40, maxY + 1)
+        u.info.Size = UDim2.fromOffset(w + 80, 12)
+        u.info.Text = table.concat(parts, " | ")
+        u.info.TextColor3 = col
     end
 end
 
@@ -1433,9 +1466,9 @@ secEspDisplay:AddSlider("ESPDistance", {
     Min = 50, Max = 1200, Default = 250, Increment = 10, Suffix = " studs",
 })
 secEspDisplay:AddToggle("ESPGlow", {
-    Text = "Body glow (highlight boxes)",
-    Default = true,
-    Tooltip = "Always-on-top outline glow, capped at the 28 nearest targets (Roblox renders at most ~31 highlights).",
+    Text = "Body glow (highlight tint)",
+    Default = false,
+    Tooltip = "Tints the actual character model. OFF by default because Roblox renders at most ~31 highlights — beyond that the nearest targets win, which looks like the ESP 'skipping' players. The 2D boxes cover everyone and have no cap.",
 })
 secEspDisplay:AddToggle("ESPDistanceOn", {
     Text = "Show distance (studs)",
@@ -1619,6 +1652,11 @@ local function destroy()
     if GameConfig and GameConfig.Movement then
         GameConfig.Movement.BaseMovementSpeed = SpeedORIG.base
         GameConfig.Movement.SprintSpeed = SpeedORIG.sprint
+    end
+    -- tear down the ESP HUD gui
+    if ESPState.gui then
+        pcall(function() ESPState.gui:Destroy() end)
+        ESPState.gui = nil
     end
     -- tear down every ESP artifact
     for _, entry in pairs(ESPState.entries) do
