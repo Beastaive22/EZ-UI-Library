@@ -169,6 +169,21 @@ local GAMES = {
 		universes = { 10776896401 },              -- Herca studio (CRATER)
 		places = { 111681148421900 },             -- main
 	},
+	{
+		slug = "pit-pvp", name = "PIT PVP", note = "auto drop-in + kill farm",
+		universes = { 10767748128 },              -- ravioli gang
+		places = { 91744006545246 },               -- main
+	},
+	{
+		slug = "survival-games-ugc", name = "Survival Games", note = "afk frame-lock strike + auto requeue",
+		universes = { 10777148863 },              -- Survival Games [new!]
+		places = { 124321724131587, 113891000465384 }, -- lobby, arena
+	},
+	{
+		slug = "lifesteal-pvp", name = "LifeSteal PVP", note = "mine aura (instant safe-mine)",
+		universes = { 10779163602 },              -- LifeSteal PVP
+		places = { 71223500468569 },              -- main
+	},
 }
 
 local BY_PLACE, BY_GAME = {}, {}
