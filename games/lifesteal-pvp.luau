@@ -580,6 +580,57 @@ secAura:AddToggle("AuraAutoDummy", {
     Default = true,
     Tooltip = "Training dummies you placed (VL_TrainingOwner = you) are always valid targets, even inside the safe zone — the game's own rule. Lets you test the aura without leaving spawn.",
 })
+local secWhitelist = TabCombat:AddSection("Whitelist (never attacked)")
+local onlineNames = {}
+do
+    for _, v in ipairs(Players:GetPlayers()) do
+        if v ~= lp then table.insert(onlineNames, v.Name) end
+    end
+    table.sort(onlineNames)
+end
+local whitelistHandle
+whitelistHandle = secWhitelist:AddDropdown("AuraWhitelist", {
+    Text = "Protected players",
+    Multi = true,
+    Searchable = true,
+    AllowEmptySelection = true,
+    Values = onlineNames,
+    Default = {},
+    Tooltip = "Everyone selected here is invisible to the Kill Aura. Names persist in the config even while offline — the aura checks the list, not who is online. Add friends who are not online with the input below.",
+})
+secWhitelist:AddInput("WhitelistName", {
+    Text = "Add a name",
+    Placeholder = "username",
+    Default = "",
+})
+secWhitelist:AddButton({
+    Text = "Add to whitelist",
+    Callback = function()
+        local name = (EZ.Flags.WhitelistName or ""):gsub("^%s+", ""):gsub("%s+$", "")
+        EZ.Flags.WhitelistName = ""
+        if name == "" then
+            if log then log:Warn("Type a username first") end
+            return
+        end
+        if whitelistHandle then
+            pcall(function() whitelistHandle:AddValues({ name }) end)
+            local current = EZ.Flags.AuraWhitelist
+            if type(current) ~= "table" then current = {} end
+            current[name] = true
+            -- write through the handle so the UI row ticks too; Toggle-style
+            -- silent semantics do not apply to dropdowns, and the callback
+            -- only stores the flag we just wrote
+            pcall(function() whitelistHandle:Set(current, true) end)
+        end
+        if log then log:Info("Whitelisted " .. name .. " — the Kill Aura will never target them") end
+    end,
+})
+secWhitelist:AddToggle("AuraSkipFriends", {
+    Text = "Never attack my Roblox friends",
+    Default = true,
+    Tooltip = "Automatically skips anyone on your Roblox friends list, on top of the manual whitelist above.",
+})
+
 local secAuraTune = TabCombat:AddSection("Tuning")
 secAuraTune:AddSlider("AuraRange", {
     Text = "Target range",
@@ -823,6 +874,19 @@ local function auraPick(range)
                     if gm == "creative" or gm == "spectator" or player:GetAttribute("Vanished") then
                         debugNote(char, "gm=" .. tostring(gm))
                         return
+                    end
+                    local wl = EZ.Flags.AuraWhitelist
+                    if type(wl) == "table" and wl[player.Name] then
+                        debugNote(char, "whitelisted")
+                        return
+                    end
+                    if EZ.Flags.AuraSkipFriends then
+                        local isFriend = false
+                        pcall(function() isFriend = player:IsFriendsWith(lp.UserId) == true end)
+                        if isFriend then
+                            debugNote(char, "Roblox friend (skipped)")
+                            return
+                        end
                     end
                 elseif not EZ.Flags.AuraMobs then
                     debugNote(char, "mobs toggle off")
