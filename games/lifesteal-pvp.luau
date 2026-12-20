@@ -81,6 +81,7 @@ for name, tbl in EZ.Themes do ThemeManager:AddTheme(name, tbl) end
 ----------------------------------------------------------------
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
 local lp = Players.LocalPlayer
 
 local RUNNING = true
@@ -1391,6 +1392,23 @@ secEspDisplay:AddToggle("ESPTracers", {
     Default = false,
     Tooltip = "Colored lines from the bottom of the screen to each visible target, nearest 20. Needs the executor's Drawing library.",
 })
+
+-- sweep artifacts left by crashed previous loads (a load that dies mid-build
+-- never runs its own teardown, so orphaned LS_ESP glows/labels pile up)
+do
+    local function sweep(root)
+        if not root then return end
+        for _, d in ipairs(root:GetDescendants()) do
+            if d.Name == "LS_ESP" or d.Name == "LS_ESP_Glow" then
+                pcall(function() d:Destroy() end)
+            end
+        end
+    end
+    sweep(workspace)
+    for _, v in ipairs(Players:GetPlayers()) do
+        if v.Character then sweep(v.Character) end
+    end
+end
 
 task.spawn(function()
     while RUNNING do
