@@ -1289,24 +1289,31 @@ local function espDrawFrame()
         local col = ESP_KINDS[entry.kind].color
         if not entry.draw then
             local d = {}
-            pcall(function()
-                d.box = Drawing.new("Square")
-                d.box.Thickness = 1
-                d.box.Filled = false
-                d.hpbg = Drawing.new("Square")
-                d.hpbg.Thickness = 0
-                d.hpbg.Filled = true
-                d.hpfill = Drawing.new("Square")
-                d.hpfill.Thickness = 0
-                d.hpfill.Filled = true
-                d.name = Drawing.new("Text")
-                d.name.Center = true
-                d.name.Outline = true
-                d.info = Drawing.new("Text")
-                d.info.Center = true
-                d.info.Outline = true
-            end)
-            if not d.box then return end
+            local okAll = true
+            local function make(slot, kind)
+                local ok, obj = pcall(function() return Drawing.new(kind) end)
+                if ok and obj then
+                    d[slot] = obj
+                else
+                    okAll = false
+                    ESPState.lastDrawError = tostring(obj)
+                end
+            end
+            make("box", "Square")
+            make("hpbg", "Square")
+            make("hpfill", "Square")
+            make("name", "Text")
+            make("info", "Text")
+            if d.box then pcall(function() d.box.Thickness = 1 d.box.Filled = false end) end
+            if d.hpbg then pcall(function() d.hpbg.Thickness = 1 d.hpbg.Filled = true end) end
+            if d.hpfill then pcall(function() d.hpfill.Thickness = 1 d.hpfill.Filled = true end) end
+            if d.name then pcall(function() d.name.Center = true d.name.Outline = true end) end
+            if d.info then pcall(function() d.info.Center = true d.info.Outline = true end) end
+            if not okAll or not d.box then
+                -- clean up the partial pool so the next frame retries fresh
+                for _, obj in pairs(d) do pcall(function() obj:Remove() end) end
+                return
+            end
             entry.draw = d
         end
         local d = entry.draw
@@ -1470,7 +1477,10 @@ end)
 
 local espFrameConn
 espFrameConn = RunService.RenderStepped:Connect(function()
-    pcall(espDrawFrame)
+    local okD, errD = pcall(espDrawFrame)
+    if not okD then
+        ESPState.lastDrawError = tostring(errD)
+    end
     pcall(espTracersFrame)
 end)
 track(espFrameConn)
@@ -1642,5 +1652,6 @@ getgenv().__LS_MINEAURA_STATE = {
     inRankZone = inRankZone,
     auraPick = auraPick,
     auraFire = auraFire,
+    ESPState = ESPState,
     handles = { master = masterHandle, fast = fastHandle, aura = auraHandle, whitelist = whitelistHandle },
 }
