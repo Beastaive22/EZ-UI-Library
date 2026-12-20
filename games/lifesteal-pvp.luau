@@ -1494,6 +1494,22 @@ end)
 
 pcall(function() SaveManager:LoadAutoloadConfig() end)
 
+-- Normalize flags SaveManager's older saved configs nil out: autoload
+-- replaces the flag table with saved values, so every toggle added after
+-- the last config save reads nil even though the UI shows its Default.
+-- Fill missing flags back in (UI already matches these values, so this is
+-- a pure flag-side sync — no callback/UI state to move).
+for _, pair in {
+    { "ESPPlayers", true }, { "ESPBots", true }, { "ESPMobs", true }, { "ESPDrops", true },
+    { "ESPGlow", true }, { "ESPDistanceOn", true }, { "ESPStats", true }, { "ESPTracers", false },
+    { "ESPDistance", 250 }, { "AuraSkipFriends", true }, { "AuraCrit", true },
+    { "AuraRange", 8.5 }, { "AuraCadence", 1.05 }, { "SpeedMult", 2 },
+} do
+    if EZ.Flags[pair[1]] == nil then
+        EZ.Flags[pair[1]] = pair[2]
+    end
+end
+
 radiusBlocks = math.min(tonumber(EZ.Flags.ReachBlocks) or 5, 6)
 
 if log then
