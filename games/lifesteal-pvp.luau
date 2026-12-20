@@ -1073,8 +1073,13 @@ local ESP_KINDS = {
 local ESPState = { entries = {}, tracers = {}, lastCleanup = 0 }
 
 local function espEntryDestroy(entry)
-    if entry.billboard then pcall(function() entry.billboard:Destroy() end) end
     if entry.highlight then pcall(function() entry.highlight:Destroy() end) end
+    if entry.draw then
+        for _, obj in pairs(entry.draw) do
+            pcall(function() obj:Remove() end)
+        end
+        entry.draw = nil
+    end
     ESPState.entries[entry.model] = nil
 end
 
@@ -1082,84 +1087,11 @@ local function espEnsure(model, kind, root)
     local entry = ESPState.entries[model]
     if entry then
         if entry.root and entry.root.Parent == nil then
-            -- dead/adornee gone: rebuild on the live root
-            pcall(function() entry.billboard:Destroy() end)
-            entry.billboard = nil
             entry.root = root
         end
         return entry
     end
-    entry = { model = model, kind = kind, root = root, name = "?", sub = "", hp = 1, dead = false }
-    -- billboard label (compact: name / hp bar with numbers / one info line)
-    local ok = pcall(function()
-        local billboard = Instance.new("BillboardGui")
-        billboard.Name = "LS_ESP"
-        billboard.Adornee = root
-        billboard.Size = UDim2.fromOffset(150, 52)
-        billboard.StudsOffset = Vector3.new(0, 2.6, 0)
-        billboard.AlwaysOnTop = true
-        billboard.MaxDistance = 400
-        local holder = Instance.new("Frame")
-        holder.Size = UDim2.fromScale(1, 1)
-        holder.BackgroundTransparency = 1
-        holder.Parent = billboard
-        local nameL = Instance.new("TextLabel")
-        nameL.Name = "Name"
-        nameL.Size = UDim2.fromScale(1, 0.3)
-        nameL.BackgroundTransparency = 1
-        nameL.Font = Enum.Font.GothamBold
-        nameL.TextScaled = true
-        nameL.Text = "?"
-        nameL.TextStrokeTransparency = 0.35
-        nameL.Parent = holder
-        local hpBG = Instance.new("Frame")
-        hpBG.Name = "HPBG"
-        hpBG.Size = UDim2.fromScale(1, 0.16)
-        hpBG.Position = UDim2.fromScale(0, 0.33)
-        hpBG.BackgroundColor3 = Color3.fromRGB(15, 15, 20)
-        hpBG.BackgroundTransparency = 0.25
-        hpBG.BorderSizePixel = 0
-        hpBG.Parent = holder
-        local hpFill = Instance.new("Frame")
-        hpFill.Name = "HPFill"
-        hpFill.Size = UDim2.fromScale(1, 1)
-        hpFill.BackgroundColor3 = Color3.fromRGB(90, 220, 110)
-        hpFill.BorderSizePixel = 0
-        hpFill.Parent = hpBG
-        local hpText = Instance.new("TextLabel")
-        hpText.Name = "HPText"
-        hpText.Size = UDim2.fromScale(1, 1)
-        hpText.BackgroundTransparency = 1
-        hpText.Font = Enum.Font.GothamBold
-        hpText.TextScaled = true
-        hpText.Text = ""
-        hpText.TextColor3 = Color3.fromRGB(240, 240, 240)
-        hpText.TextStrokeTransparency = 0.3
-        hpText.ZIndex = 3
-        hpText.Parent = hpBG
-        local infoL = Instance.new("TextLabel")
-        infoL.Name = "Info"
-        infoL.Size = UDim2.fromScale(1, 0.44)
-        infoL.Position = UDim2.fromScale(0, 0.53)
-        infoL.BackgroundTransparency = 1
-        infoL.Font = Enum.Font.Gotham
-        infoL.TextScaled = true
-        infoL.Text = ""
-        infoL.TextColor3 = Color3.fromRGB(235, 235, 235)
-        infoL.TextStrokeTransparency = 0.5
-        infoL.Parent = holder
-        billboard.Parent = root
-        entry.billboard = billboard
-        entry.nameL = nameL
-        entry.hpBG = hpBG
-        entry.hpFill = hpFill
-        entry.hpText = hpText
-        entry.infoL = infoL
-    end)
-    if not ok then
-        ESPState.entries[model] = entry
-        return entry
-    end
+    entry = { model = model, kind = kind, root = root, dist = 0, name = "?" }
     ESPState.entries[model] = entry
     return entry
 end
@@ -1258,43 +1190,13 @@ local function espUpdate()
     -- create/update
     for model, data in pairs(wanted) do
         local entry = espEnsure(model, data.kind, data.root)
-        if entry.billboard then
-            local c = ESP_KINDS[data.kind]
-            local k = math.clamp(110 / (data.dist + 14), 0.3, 0.8)
-            pcall(function()
-                entry.billboard.Size = UDim2.fromOffset(150 * k, 52 * k)
-                entry.billboard.StudsOffset = Vector3.new(0, data.kind == "drop" and 1.2 or 2.6, 0)
-                entry.nameL.TextColor3 = c.color
-                entry.nameL.Text = (data.kind == "friend" and "[F] " or "") .. data.name
-                local infoParts = {}
-                if data.hum then
-                    local frac = math.clamp((data.hum.Health / math.max(1, data.hum.MaxHealth)), 0, 1)
-                    entry.hpFill.Size = UDim2.fromScale(frac, 1)
-                    entry.hpFill.BackgroundColor3 = Color3.fromRGB(
-                        math.floor(220 - 140 * frac), math.floor(90 + 130 * frac), 80)
-                    entry.hpBG.Visible = true
-                    entry.hpText.Text = string.format("%d/%d", math.floor(data.hum.Health + 0.5), math.floor(data.hum.MaxHealth + 0.5))
-                    if EZ.Flags.ESPStats then
-                        if data.player then
-                            table.insert(infoParts, string.format("%d hearts | %d kills", tonumber(data.player:GetAttribute("Hearts")) or 0, tonumber(data.player:GetAttribute("TotalKills")) or 0))
-                        else
-                            table.insert(infoParts, string.format("%d hp", math.floor(data.hum.Health + 0.5)))
-                        end
-                    end
-                else
-                    entry.hpBG.Visible = false
-                    entry.hpText.Text = ""
-                end
-                if data.kind == "drop" then
-                    table.insert(infoParts, (data.glint and "ENCHANTED " or "") .. data.name .. " x" .. data.count)
-                end
-                if EZ.Flags.ESPDistanceOn then
-                    table.insert(infoParts, string.format("%d studs", math.floor(data.dist + 0.5)))
-                end
-                entry.infoL.Visible = #infoParts > 0
-                entry.infoL.Text = table.concat(infoParts, " | ")
-            end)
-        end
+        entry.kind = data.kind
+        entry.dist = data.dist
+        entry.name = data.name
+        entry.hum = data.hum
+        entry.player = data.player
+        entry.count = data.count
+        entry.glint = data.glint
         -- highlight (capped)
         local existing = model:FindFirstChild("LS_ESP_Glow")
         if data.glow and not existing then
@@ -1317,6 +1219,141 @@ local function espUpdate()
         if not wanted[model] then
             espEntryDestroy(entry)
         end
+    end
+end
+
+-- Per-frame 2D pass (LiquidBounce-style): project the entity's bounding box
+-- to a tight screen rect, draw the outline box, a VERTICAL health bar on the
+-- left side (fill from the bottom), the name above and info below. All
+-- Drawing objects are pooled per entity and hidden when off screen.
+local function espDrawFrame()
+    if not (Drawing and Drawing.new) then return end
+    local cam = workspace.CurrentCamera
+    if not cam then return end
+    for model, entry in pairs(ESPState.entries) do
+        local hide = function()
+            if entry.draw then
+                for _, obj in pairs(entry.draw) do
+                    pcall(function() obj.Visible = false end)
+                end
+            end
+        end
+        local root = entry.root
+        if not (root and root.Parent) then
+            hide()
+            continue
+        end
+        local pos = root.Position
+        local halfW, halfH, centerY
+        if entry.kind == "drop" then
+            local size = (root:IsA("BasePart")) and root.Size or Vector3.new(1, 1, 1)
+            halfW = math.max(size.X, size.Z) / 2 + 0.5
+            halfH = size.Y / 2 + 0.5
+            centerY = pos.Y
+        else
+            halfW = 1.6
+            halfH = 2.9
+            centerY = pos.Y + 0.3
+        end
+        local minX, minY = math.huge, math.huge
+        local maxX, maxY = -math.huge, -math.huge
+        local onScreen = false
+        for cx = -1, 1, 2 do
+            for cy = -1, 1, 2 do
+                for cz = -1, 1, 2 do
+                    local corner = Vector3.new(pos.X + cx * halfW, centerY + cy * halfH, pos.Z + cz * halfW)
+                    local v, inBounds = cam:WorldToViewportPoint(corner)
+                    if v.Z > 0 and inBounds then
+                        onScreen = true
+                        if v.X < minX then minX = v.X end
+                        if v.X > maxX then maxX = v.X end
+                        if v.Y < minY then minY = v.Y end
+                        if v.Y > maxY then maxY = v.Y end
+                    end
+                end
+            end
+        end
+        if not onScreen then
+            hide()
+            continue
+        end
+        if maxX - minX < 2 then
+            local c = (minX + maxX) / 2
+            minX, maxX = c - 1, c + 1
+        end
+        if maxY - minY < 2 then
+            local c = (minY + maxY) / 2
+            minY, maxY = c - 1, c + 1
+        end
+        local w, h = maxX - minX, maxY - minY
+        local col = ESP_KINDS[entry.kind].color
+        if not entry.draw then
+            local d = {}
+            pcall(function()
+                d.box = Drawing.new("Square")
+                d.box.Thickness = 1
+                d.box.Filled = false
+                d.hpbg = Drawing.new("Square")
+                d.hpbg.Thickness = 0
+                d.hpbg.Filled = true
+                d.hpfill = Drawing.new("Square")
+                d.hpfill.Thickness = 0
+                d.hpfill.Filled = true
+                d.name = Drawing.new("Text")
+                d.name.Center = true
+                d.name.Outline = true
+                d.info = Drawing.new("Text")
+                d.info.Center = true
+                d.info.Outline = true
+            end)
+            if not d.box then return end
+            entry.draw = d
+        end
+        local d = entry.draw
+        d.box.Position = Vector2.new(minX, minY)
+        d.box.Size = Vector2.new(w, h)
+        d.box.Color = col
+        d.box.Visible = true
+        local frac = 1
+        if entry.hum then
+            frac = math.clamp(entry.hum.Health / math.max(1, entry.hum.MaxHealth), 0, 1)
+        end
+        local barW = 3
+        d.hpbg.Position = Vector2.new(minX - barW - 2, minY)
+        d.hpbg.Size = Vector2.new(barW, h)
+        d.hpbg.Color = Color3.fromRGB(12, 12, 16)
+        d.hpbg.Visible = entry.hum ~= nil
+        d.hpfill.Position = Vector2.new(minX - barW - 2, minY + h * (1 - frac))
+        d.hpfill.Size = Vector2.new(barW, h * frac)
+        d.hpfill.Color = Color3.fromRGB(
+            math.floor(230 - 150 * frac), math.floor(90 + 150 * frac), 70)
+        local nameSize = math.clamp(math.floor(h * 0.14), 10, 15)
+        d.name.Size = nameSize
+        d.name.Position = Vector2.new((minX + maxX) / 2, minY - nameSize - 2)
+        d.name.Text = (entry.kind == "friend" and "[F] " or "") .. tostring(entry.name)
+        d.name.Color = col
+        d.name.Visible = true
+        local parts = {}
+        if entry.hum then
+            if EZ.Flags.ESPStats then
+                if entry.player then
+                    table.insert(parts, string.format("%d hearts | %d kills", tonumber(entry.player:GetAttribute("Hearts")) or 0, tonumber(entry.player:GetAttribute("TotalKills")) or 0))
+                else
+                    table.insert(parts, string.format("%d hp", math.floor(entry.hum.Health + 0.5)))
+                end
+            end
+        elseif entry.kind == "drop" then
+            table.insert(parts, (entry.glint and "ENCHANTED " or "") .. tostring(entry.name) .. " x" .. tostring(entry.count or 1))
+        end
+        if EZ.Flags.ESPDistanceOn then
+            table.insert(parts, string.format("%d studs", math.floor((entry.dist or 0) + 0.5)))
+        end
+        local infoSize = math.clamp(math.floor(nameSize * 0.75), 9, 13)
+        d.info.Size = infoSize
+        d.info.Position = Vector2.new((minX + maxX) / 2, maxY + 2)
+        d.info.Text = table.concat(parts, " | ")
+        d.info.Color = col
+        d.info.Visible = #parts > 0
     end
 end
 
@@ -1431,9 +1468,12 @@ task.spawn(function()
     end
 end)
 
-local espTracerConn
-espTracerConn = RunService.RenderStepped:Connect(espTracersFrame)
-track(espTracerConn)
+local espFrameConn
+espFrameConn = RunService.RenderStepped:Connect(function()
+    pcall(espDrawFrame)
+    pcall(espTracersFrame)
+end)
+track(espFrameConn)
 
 ----------------------------------------------------------------
 -- Live renderers
