@@ -1098,7 +1098,7 @@ local function espEnsure(model, kind, root)
         billboard.Size = UDim2.fromOffset(220, 96)
         billboard.StudsOffset = Vector3.new(0, 3.2, 0)
         billboard.AlwaysOnTop = true
-        billboard.MaxExtent = 0
+        billboard.MaxDistance = 400
         local holder = Instance.new("Frame")
         holder.Size = UDim2.fromScale(1, 1)
         holder.BackgroundTransparency = 1
