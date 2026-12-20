@@ -1190,5 +1190,5 @@ getgenv().__LS_MINEAURA_STATE = {
     inRankZone = inRankZone,
     auraPick = auraPick,
     auraFire = auraFire,
-    handles = { master = masterHandle, fast = fastHandle, aura = auraHandle },
+    handles = { master = masterHandle, fast = fastHandle, aura = auraHandle, whitelist = whitelistHandle },
 }
