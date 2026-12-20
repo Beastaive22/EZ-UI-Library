@@ -1090,13 +1090,13 @@ local function espEnsure(model, kind, root)
         return entry
     end
     entry = { model = model, kind = kind, root = root, name = "?", sub = "", hp = 1, dead = false }
-    -- billboard label
+    -- billboard label (compact: name / hp bar with numbers / one info line)
     local ok = pcall(function()
         local billboard = Instance.new("BillboardGui")
         billboard.Name = "LS_ESP"
         billboard.Adornee = root
-        billboard.Size = UDim2.fromOffset(220, 96)
-        billboard.StudsOffset = Vector3.new(0, 3.2, 0)
+        billboard.Size = UDim2.fromOffset(150, 52)
+        billboard.StudsOffset = Vector3.new(0, 2.6, 0)
         billboard.AlwaysOnTop = true
         billboard.MaxDistance = 400
         local holder = Instance.new("Frame")
@@ -1105,19 +1105,19 @@ local function espEnsure(model, kind, root)
         holder.Parent = billboard
         local nameL = Instance.new("TextLabel")
         nameL.Name = "Name"
-        nameL.Size = UDim2.fromScale(1, 0.34)
+        nameL.Size = UDim2.fromScale(1, 0.3)
         nameL.BackgroundTransparency = 1
         nameL.Font = Enum.Font.GothamBold
         nameL.TextScaled = true
         nameL.Text = "?"
-        nameL.TextStrokeTransparency = 0.4
+        nameL.TextStrokeTransparency = 0.35
         nameL.Parent = holder
         local hpBG = Instance.new("Frame")
         hpBG.Name = "HPBG"
-        hpBG.Size = UDim2.fromScale(1, 0.18)
-        hpBG.Position = UDim2.fromScale(0, 0.38)
-        hpBG.BackgroundColor3 = Color3.fromRGB(20, 20, 25)
-        hpBG.BackgroundTransparency = 0.35
+        hpBG.Size = UDim2.fromScale(1, 0.16)
+        hpBG.Position = UDim2.fromScale(0, 0.33)
+        hpBG.BackgroundColor3 = Color3.fromRGB(15, 15, 20)
+        hpBG.BackgroundTransparency = 0.25
         hpBG.BorderSizePixel = 0
         hpBG.Parent = holder
         local hpFill = Instance.new("Frame")
@@ -1126,10 +1126,21 @@ local function espEnsure(model, kind, root)
         hpFill.BackgroundColor3 = Color3.fromRGB(90, 220, 110)
         hpFill.BorderSizePixel = 0
         hpFill.Parent = hpBG
+        local hpText = Instance.new("TextLabel")
+        hpText.Name = "HPText"
+        hpText.Size = UDim2.fromScale(1, 1)
+        hpText.BackgroundTransparency = 1
+        hpText.Font = Enum.Font.GothamBold
+        hpText.TextScaled = true
+        hpText.Text = ""
+        hpText.TextColor3 = Color3.fromRGB(240, 240, 240)
+        hpText.TextStrokeTransparency = 0.3
+        hpText.ZIndex = 3
+        hpText.Parent = hpBG
         local infoL = Instance.new("TextLabel")
         infoL.Name = "Info"
-        infoL.Size = UDim2.fromScale(1, 0.36)
-        infoL.Position = UDim2.fromScale(0, 0.6)
+        infoL.Size = UDim2.fromScale(1, 0.44)
+        infoL.Position = UDim2.fromScale(0, 0.53)
         infoL.BackgroundTransparency = 1
         infoL.Font = Enum.Font.Gotham
         infoL.TextScaled = true
@@ -1142,6 +1153,7 @@ local function espEnsure(model, kind, root)
         entry.nameL = nameL
         entry.hpBG = hpBG
         entry.hpFill = hpFill
+        entry.hpText = hpText
         entry.infoL = infoL
     end)
     if not ok then
@@ -1248,37 +1260,39 @@ local function espUpdate()
         local entry = espEnsure(model, data.kind, data.root)
         if entry.billboard then
             local c = ESP_KINDS[data.kind]
-            local k = math.clamp(140 / (data.dist + 8), 0.45, 1.5)
+            local k = math.clamp(110 / (data.dist + 14), 0.3, 0.8)
             pcall(function()
-                entry.billboard.Size = UDim2.fromOffset(220 * k, 96 * k)
-                entry.billboard.StudsOffset = Vector3.new(0, data.kind == "drop" and 1.6 or 3.2, 0)
+                entry.billboard.Size = UDim2.fromOffset(150 * k, 52 * k)
+                entry.billboard.StudsOffset = Vector3.new(0, data.kind == "drop" and 1.2 or 2.6, 0)
                 entry.nameL.TextColor3 = c.color
-                local prefix = data.kind == "friend" and "✓ " or ""
-                entry.nameL.Text = prefix .. data.name
-                local extra = {}
+                entry.nameL.Text = (data.kind == "friend" and "[F] " or "") .. data.name
+                local infoParts = {}
                 if data.hum then
                     local frac = math.clamp((data.hum.Health / math.max(1, data.hum.MaxHealth)), 0, 1)
                     entry.hpFill.Size = UDim2.fromScale(frac, 1)
                     entry.hpFill.BackgroundColor3 = Color3.fromRGB(
                         math.floor(220 - 140 * frac), math.floor(90 + 130 * frac), 80)
-                    entry.hpBG.Visible = frac > 0.001
+                    entry.hpBG.Visible = true
+                    entry.hpText.Text = string.format("%d/%d", math.floor(data.hum.Health + 0.5), math.floor(data.hum.MaxHealth + 0.5))
                     if EZ.Flags.ESPStats then
                         if data.player then
-                            table.insert(extra, string.format("❤%d K%d", tonumber(data.player:GetAttribute("Hearts")) or 0, tonumber(data.player:GetAttribute("TotalKills")) or 0))
+                            table.insert(infoParts, string.format("%d hearts | %d kills", tonumber(data.player:GetAttribute("Hearts")) or 0, tonumber(data.player:GetAttribute("TotalKills")) or 0))
                         else
-                            table.insert(extra, string.format("%.0f hp", data.hum.Health))
+                            table.insert(infoParts, string.format("%d hp", math.floor(data.hum.Health + 0.5)))
                         end
                     end
                 else
                     entry.hpBG.Visible = false
+                    entry.hpText.Text = ""
                 end
                 if data.kind == "drop" then
-                    table.insert(extra, (data.glint and "✨ " or "") .. data.name .. " x" .. data.count)
+                    table.insert(infoParts, (data.glint and "ENCHANTED " or "") .. data.name .. " x" .. data.count)
                 end
                 if EZ.Flags.ESPDistanceOn then
-                    table.insert(extra, string.format("%.0f studs", data.dist))
+                    table.insert(infoParts, string.format("%d studs", math.floor(data.dist + 0.5)))
                 end
-                entry.infoL.Text = table.concat(extra, "  ·  ")
+                entry.infoL.Visible = #infoParts > 0
+                entry.infoL.Text = table.concat(infoParts, " | ")
             end)
         end
         -- highlight (capped)
