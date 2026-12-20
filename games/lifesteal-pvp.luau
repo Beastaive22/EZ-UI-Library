@@ -421,6 +421,7 @@ NotifHistory:Bind(EZ, Window)
 local TabMain = Window:AddTab("Mine", "pickaxe")
 local TabCombat = Window:AddTab("Combat", "sword")
 local TabMove = Window:AddTab("Move", "wind")
+local TabESP = Window:AddTab("ESP", "eye")
 local TabStatus = Window:AddTab("Status", "chart-line")
 
 ----------------------------------------------------------------
@@ -880,7 +881,7 @@ local function auraPick(range)
                         debugNote(char, "whitelisted")
                         return
                     end
-                    if EZ.Flags.AuraSkipFriends then
+                    if EZ.Flags.AuraSkipFriends ~= false then -- nil counts as on (default-on)
                         local isFriend = false
                         pcall(function() isFriend = player:IsFriendsWith(lp.UserId) == true end)
                         if isFriend then
@@ -1048,6 +1049,361 @@ task.spawn(function()
 end)
 
 ----------------------------------------------------------------
+-- ESP
+----------------------------------------------------------------
+-- Highlight glow + distance-scaled Billboard labels per entity (the 1HPK
+-- ESP pattern, rebuilt for this game): players (with hearts/kills/rank),
+-- training bots, mobs, ground drops (item name + count + glint). Highlights
+-- cap at 28 by distance (Roblox renders ~31 max); labels are pooled per
+-- entity and refreshed at 10 Hz. Whitelisted players render in blue with a
+-- shield mark instead of being ignored by the ESP.
+local ItemsCfg
+pcall(function() ItemsCfg = require(VL.Config.Items) end)
+
+local ESP_KINDS = {
+    player = { color = Color3.fromRGB(255, 80, 80), hl = Color3.fromRGB(255, 60, 60) },
+    safe = { color = Color3.fromRGB(150, 170, 190), hl = Color3.fromRGB(150, 170, 190) },
+    friend = { color = Color3.fromRGB(120, 200, 255), hl = Color3.fromRGB(120, 200, 255) },
+    bot = { color = Color3.fromRGB(255, 170, 60), hl = Color3.fromRGB(255, 150, 40) },
+    mob = { color = Color3.fromRGB(190, 120, 255), hl = Color3.fromRGB(170, 100, 255) },
+    drop = { color = Color3.fromRGB(255, 210, 80), hl = Color3.fromRGB(255, 200, 60) },
+}
+
+local ESPState = { entries = {}, tracers = {}, lastCleanup = 0 }
+
+local function espEntryDestroy(entry)
+    if entry.billboard then pcall(function() entry.billboard:Destroy() end) end
+    if entry.highlight then pcall(function() entry.highlight:Destroy() end) end
+    ESPState.entries[entry.model] = nil
+end
+
+local function espEnsure(model, kind, root)
+    local entry = ESPState.entries[model]
+    if entry then
+        if entry.root and entry.root.Parent == nil then
+            -- dead/adornee gone: rebuild on the live root
+            pcall(function() entry.billboard:Destroy() end)
+            entry.billboard = nil
+            entry.root = root
+        end
+        return entry
+    end
+    entry = { model = model, kind = kind, root = root, name = "?", sub = "", hp = 1, dead = false }
+    -- billboard label
+    local ok = pcall(function()
+        local billboard = Instance.new("BillboardGui")
+        billboard.Name = "LS_ESP"
+        billboard.Adornee = root
+        billboard.Size = UDim2.fromOffset(220, 96)
+        billboard.StudsOffset = Vector3.new(0, 3.2, 0)
+        billboard.AlwaysOnTop = true
+        billboard.MaxExtent = 0
+        local holder = Instance.new("Frame")
+        holder.Size = UDim2.fromScale(1, 1)
+        holder.BackgroundTransparency = 1
+        holder.Parent = billboard
+        local nameL = Instance.new("TextLabel")
+        nameL.Name = "Name"
+        nameL.Size = UDim2.fromScale(1, 0.34)
+        nameL.BackgroundTransparency = 1
+        nameL.Font = Enum.Font.GothamBold
+        nameL.TextScaled = true
+        nameL.Text = "?"
+        nameL.TextStrokeTransparency = 0.4
+        nameL.Parent = holder
+        local hpBG = Instance.new("Frame")
+        hpBG.Name = "HPBG"
+        hpBG.Size = UDim2.fromScale(1, 0.18)
+        hpBG.Position = UDim2.fromScale(0, 0.38)
+        hpBG.BackgroundColor3 = Color3.fromRGB(20, 20, 25)
+        hpBG.BackgroundTransparency = 0.35
+        hpBG.BorderSizePixel = 0
+        hpBG.Parent = holder
+        local hpFill = Instance.new("Frame")
+        hpFill.Name = "HPFill"
+        hpFill.Size = UDim2.fromScale(1, 1)
+        hpFill.BackgroundColor3 = Color3.fromRGB(90, 220, 110)
+        hpFill.BorderSizePixel = 0
+        hpFill.Parent = hpBG
+        local infoL = Instance.new("TextLabel")
+        infoL.Name = "Info"
+        infoL.Size = UDim2.fromScale(1, 0.36)
+        infoL.Position = UDim2.fromScale(0, 0.6)
+        infoL.BackgroundTransparency = 1
+        infoL.Font = Enum.Font.Gotham
+        infoL.TextScaled = true
+        infoL.Text = ""
+        infoL.TextColor3 = Color3.fromRGB(235, 235, 235)
+        infoL.TextStrokeTransparency = 0.5
+        infoL.Parent = holder
+        billboard.Parent = root
+        entry.billboard = billboard
+        entry.nameL = nameL
+        entry.hpBG = hpBG
+        entry.hpFill = hpFill
+        entry.infoL = infoL
+    end)
+    if not ok then
+        ESPState.entries[model] = entry
+        return entry
+    end
+    ESPState.entries[model] = entry
+    return entry
+end
+
+local function espCollect()
+    local cam = workspace.CurrentCamera
+    if not cam then return end
+    local myRoot = myRoot()
+    if not myRoot then return end
+    local origin = myRoot.Position
+    local maxDist = math.clamp(tonumber(EZ.Flags.ESPDistance) or 250, 20, 2000)
+    local wanted = {}
+    -- players
+    if EZ.Flags.ESPPlayers then
+        for _, v in ipairs(Players:GetPlayers()) do
+            if v ~= lp and v.Character then
+                local hrp = v.Character:FindFirstChild("HumanoidRootPart")
+                local hum = v.Character:FindFirstChildOfClass("Humanoid")
+                if hrp and hum then
+                    local kind = "player"
+                    if Grid and Grid.inSafeZone(hrp.Position) then
+                        kind = "safe"
+                    else
+                        local wl = EZ.Flags.AuraWhitelist
+                        if type(wl) == "table" and wl[v.Name] then kind = "friend" end
+                        if EZ.Flags.AuraSkipFriends ~= false then
+                            local isFriend = false
+                            pcall(function() isFriend = v:IsFriendsWith(lp.UserId) == true end)
+                            if isFriend then kind = "friend" end
+                        end
+                    end
+                    wanted[v.Character] = {
+                        kind = kind, root = hrp, dist = (hrp.Position - origin).Magnitude,
+                        name = v.Name, hum = hum, player = v,
+                    }
+                end
+            end
+        end
+    end
+    -- bots + mobs
+    if EZ.Flags.ESPBots or EZ.Flags.ESPMobs then
+        for _, spec in { { "VL_Bots", EZ.Flags.ESPBots, "bot" }, { "VL_Mobs", EZ.Flags.ESPMobs, "mob" } } do
+            local folder = workspace:FindFirstChild(spec[1])
+            if folder and spec[2] then
+                for _, m in ipairs(folder:GetChildren()) do
+                    local hum = m:FindFirstChildOfClass("Humanoid")
+                    local root = m:FindFirstChild("HumanoidRootPart")
+                    if hum and root and hum.Health > 0 and root.Parent then
+                        wanted[m] = {
+                            kind = spec[3], root = root, dist = (root.Position - origin).Magnitude,
+                            name = m.Name, hum = hum,
+                        }
+                    end
+                end
+            end
+        end
+    end
+    -- drops
+    if EZ.Flags.ESPDrops then
+        local drops = workspace:FindFirstChild("VL_Drops")
+        if drops then
+            for _, d in ipairs(drops:GetChildren()) do
+                if d:IsA("BasePart") and d.Parent then
+                    local itemId = d:GetAttribute("Item")
+                    local def = itemId and ItemsCfg and ItemsCfg.Defs[itemId]
+                    wanted[d] = {
+                        kind = "drop", root = d, dist = (d.Position - origin).Magnitude,
+                        name = def and def.name or itemId or "item",
+                        count = tonumber(d:GetAttribute("Count")) or 1,
+                        glint = d:GetAttribute("Glint") == true,
+                    }
+                end
+            end
+        end
+    end
+    -- distance filter
+    for model, data in pairs(wanted) do
+        if data.dist > maxDist then wanted[model] = nil end
+    end
+    -- highlight cap: nearest 28
+    local sorted, n = {}, 0
+    for model, data in pairs(wanted) do
+        n = n + 1
+        sorted[n] = { model = model, data = data }
+    end
+    table.sort(sorted, function(a, b) return a.data.dist < b.data.dist end)
+    for i, row in ipairs(sorted) do
+        row.data.glow = i <= 28 and EZ.Flags.ESPGlow ~= false
+    end
+    return wanted, myRoot
+end
+
+local function espUpdate()
+    local wanted, myRoot = espCollect()
+    if not wanted or not myRoot then return end
+    -- create/update
+    for model, data in pairs(wanted) do
+        local entry = espEnsure(model, data.kind, data.root)
+        if entry.billboard then
+            local c = ESP_KINDS[data.kind]
+            local k = math.clamp(140 / (data.dist + 8), 0.45, 1.5)
+            pcall(function()
+                entry.billboard.Size = UDim2.fromOffset(220 * k, 96 * k)
+                entry.billboard.StudsOffset = Vector3.new(0, data.kind == "drop" and 1.6 or 3.2, 0)
+                entry.nameL.TextColor3 = c.color
+                local prefix = data.kind == "friend" and "✓ " or ""
+                entry.nameL.Text = prefix .. data.name
+                local extra = {}
+                if data.hum then
+                    local frac = math.clamp((data.hum.Health / math.max(1, data.hum.MaxHealth)), 0, 1)
+                    entry.hpFill.Size = UDim2.fromScale(frac, 1)
+                    entry.hpFill.BackgroundColor3 = Color3.fromRGB(
+                        math.floor(220 - 140 * frac), math.floor(90 + 130 * frac), 80)
+                    entry.hpBG.Visible = frac > 0.001
+                    if EZ.Flags.ESPStats then
+                        if data.player then
+                            table.insert(extra, string.format("❤%d K%d", tonumber(data.player:GetAttribute("Hearts")) or 0, tonumber(data.player:GetAttribute("TotalKills")) or 0))
+                        else
+                            table.insert(extra, string.format("%.0f hp", data.hum.Health))
+                        end
+                    end
+                else
+                    entry.hpBG.Visible = false
+                end
+                if data.kind == "drop" then
+                    table.insert(extra, (data.glint and "✨ " or "") .. data.name .. " x" .. data.count)
+                end
+                if EZ.Flags.ESPDistanceOn then
+                    table.insert(extra, string.format("%.0f studs", data.dist))
+                end
+                entry.infoL.Text = table.concat(extra, "  ·  ")
+            end)
+        end
+        -- highlight (capped)
+        local existing = model:FindFirstChild("LS_ESP_Glow")
+        if data.glow and not existing then
+            pcall(function()
+                local hl = Instance.new("Highlight")
+                hl.Name = "LS_ESP_Glow"
+                hl.FillColor = ESP_KINDS[data.kind].hl
+                hl.FillTransparency = 0.82
+                hl.OutlineColor = ESP_KINDS[data.kind].hl
+                hl.OutlineTransparency = 0.05
+                hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+                hl.Parent = model
+            end)
+        elseif not data.glow and existing then
+            pcall(function() existing:Destroy() end)
+        end
+    end
+    -- cleanup gone/out-of-range models
+    for model, entry in pairs(ESPState.entries) do
+        if not wanted[model] then
+            espEntryDestroy(entry)
+        end
+    end
+end
+
+local function espTracersFrame()
+    local drawing = Drawing
+    if not (drawing and drawing.new) then return end
+    local cam = workspace.CurrentCamera
+    if not cam then return end
+    local vp = cam.ViewportSize
+    local from = Vector2.new(vp.X / 2, vp.Y)
+    local want = {}
+    if EZ.Flags.ESPTracers then
+        for model, entry in pairs(ESPState.entries) do
+            local root = entry.root
+            if root and root.Parent then
+                local pos, onScreen = cam:WorldToViewportPoint(root.Position)
+                if onScreen then
+                    table.insert(want, { model = model, to = Vector2.new(pos.X, pos.Y) })
+                end
+            end
+        end
+        table.sort(want, function(a, b)
+            local ea, eb = ESPState.entries[a.model], ESPState.entries[b.model]
+            return (ea and ea.dist or 0) < (eb and eb.dist or 0)
+        end)
+    end
+    for i = 1, math.min(#want, 20) do
+        local line = ESPState.tracers[i]
+        if not line then
+            line = drawing.new("Line")
+            line.Thickness = 1.5
+            ESPState.tracers[i] = line
+        end
+        local entry = ESPState.entries[want[i].model]
+        line.Color = entry and ESP_KINDS[entry.kind].color or Color3.new(1, 1, 1)
+        line.From = from
+        line.To = want[i].to
+        line.Visible = true
+    end
+    for i = #want + 1, #ESPState.tracers do
+        pcall(function() ESPState.tracers[i].Visible = false end)
+    end
+end
+
+-- ESP UI
+local secEsp = TabESP:AddSection("ESP")
+secEsp:AddToggle("ESPPlayers", {
+    Text = "Players (name · hearts · kills)",
+    Default = true,
+    Tooltip = "Glow + label on every player. Players inside the safe zone render gray, whitelisted / Roblox friends render blue with a ✓ mark.",
+})
+secEsp:AddToggle("ESPBots", {
+    Text = "Training bots",
+    Default = true,
+    Tooltip = "Orange glow + hp on the map's training bots.",
+})
+secEsp:AddToggle("ESPMobs", {
+    Text = "Mobs (skeletons, zombies...)",
+    Default = true,
+    Tooltip = "Purple glow + hp on mobs.",
+})
+secEsp:AddToggle("ESPDrops", {
+    Text = "Drops on the ground",
+    Default = true,
+    Tooltip = "Gold label with the item name, stack count and a ✨ marker for enchanted (glint) items.",
+})
+local secEspDisplay = TabESP:AddSection("Display")
+secEspDisplay:AddSlider("ESPDistance", {
+    Text = "Show within",
+    Min = 50, Max = 1200, Default = 250, Increment = 10, Suffix = " studs",
+})
+secEspDisplay:AddToggle("ESPGlow", {
+    Text = "Body glow (highlight boxes)",
+    Default = true,
+    Tooltip = "Always-on-top outline glow, capped at the 28 nearest targets (Roblox renders at most ~31 highlights).",
+})
+secEspDisplay:AddToggle("ESPDistanceOn", {
+    Text = "Show distance (studs)",
+    Default = true,
+})
+secEspDisplay:AddToggle("ESPStats", {
+    Text = "Show hearts/kills on players",
+    Default = true,
+})
+secEspDisplay:AddToggle("ESPTracers", {
+    Text = "Tracers (screen-bottom to target)",
+    Default = false,
+    Tooltip = "Colored lines from the bottom of the screen to each visible target, nearest 20. Needs the executor's Drawing library.",
+})
+
+task.spawn(function()
+    while RUNNING do
+        pcall(espUpdate)
+        task.wait(0.1)
+    end
+end)
+
+local espTracerConn
+espTracerConn = RunService.RenderStepped:Connect(espTracersFrame)
+track(espTracerConn)
+
+----------------------------------------------------------------
 -- Live renderers
 ----------------------------------------------------------------
 task.spawn(function()
@@ -1166,6 +1522,14 @@ local function destroy()
         GameConfig.Movement.BaseMovementSpeed = SpeedORIG.base
         GameConfig.Movement.SprintSpeed = SpeedORIG.sprint
     end
+    -- tear down every ESP artifact
+    for _, entry in pairs(ESPState.entries) do
+        espEntryDestroy(entry)
+    end
+    for _, line in pairs(ESPState.tracers) do
+        pcall(function() line:Remove() end)
+    end
+    ESPState.tracers = {}
 end
 
 EZ:OnDestroy(function()
