@@ -1411,8 +1411,8 @@ secAuraTune:AddSlider("AuraRange", {
 })
 secAuraTune:AddSlider("AuraCadence", {
     Text = "Attack cadence",
-    Min = 1, Max = 1.6, Default = 1.05, Increment = 0.05, Suffix = "x cooldown",
-    Tooltip = "Multiplier on the held weapon's cooldown between swings. 1.0 = exactly full charge every hit (max damage, identical pacing to a fast human); damage drops by the charge curve if you go under 1.0. Higher = more human-looking pauses.",
+    Min = 0.85, Max = 1.6, Default = 0.96, Increment = 0.01, Suffix = "x cooldown",
+    Tooltip = "Multiplier on the held weapon's cooldown between swings. 0.96 = fastest the server still pays FULL charge for (it grants full charge once elapsed + half a tick reaches the cooldown; verified in Rules.chargeStep) - about 9% more full-charge crits than 1.05. Going lower borrows from the server's 0.06 s early-swing budget, which runs dry and then guts your damage, so 0.96 is the sweet spot. Higher = more human-looking pauses.",
 })
 secAuraTune:AddToggle("AuraLog", {
     Text = "Log every aura swing",
@@ -1948,7 +1948,13 @@ task.spawn(function()
                 Aura.current = nil
                 return
             end
-            local mult = math.clamp(tonumber(EZ.Flags.AuraCadence) or 1.05, 1, 3)
+            -- sub-cooldown cadence: the server's chargeStep (Rules) grants
+            -- FULL charge once elapsed + half a tick (0.025 s) reaches the
+            -- weapon cooldown, so ~0.96x lands every swing at full charge
+            -- without touching the overspend budget. Below that each swing
+            -- borrows from the 0.06 s ChargeTolerance budget, which
+            -- accumulates and starves later swings once exhausted.
+            local mult = math.clamp(tonumber(EZ.Flags.AuraCadence) or 0.96, 0.85, 3)
             if os.clock() - Aura.lastFire < auraCooldown() * mult then return end
 
             local target, info = auraPick(tonumber(EZ.Flags.AuraRange) or 8.5)
@@ -2263,6 +2269,15 @@ local function espEntryDestroy(entry)
             pcall(function() obj:Remove() end)
         end
         entry.d = nil
+    end
+    -- the v3.1 HUD pools are ROBLOX INSTANCES (entry.ui.container Frame and
+    -- its children) — they have no :Remove(); without this the container
+    -- survived every entry cleanup and any entity that left while its box
+    -- was on screen froze there forever (espEntryDestroy was a no-op for
+    -- HUD entries: nothing has written entry.d since the ScreenGui rewrite).
+    if entry.ui then
+        pcall(function() entry.ui.container:Destroy() end)
+        entry.ui = nil
     end
     ESPState.entries[entry.model] = nil
 end
@@ -2968,7 +2983,7 @@ for _, pair in {
     { "ESPPlayers", true }, { "ESPBots", true }, { "ESPMobs", true }, { "ESPDrops", true },
     { "BodyFill", true }, { "ESPDistanceOn", true }, { "ESPStats", true }, { "ESPTracers", false },
     { "ESPDistance", 250 }, { "AuraSkipFriends", true }, { "AuraCrit", true },
-    { "AuraRange", 8.5 }, { "AuraCadence", 1.05 }, { "SpeedMult", 2 }, { "ProtectFriends", true },
+    { "AuraRange", 8.5 }, { "AuraCadence", 0.96 }, { "SpeedMult", 2 }, { "ProtectFriends", true },
     { "AutoEat", false }, { "EatThreshold", 17 }, { "EatPriority", "best" }, { "NoEatSlow", false },
 } do
     if EZ.Flags[pair[1]] == nil then
