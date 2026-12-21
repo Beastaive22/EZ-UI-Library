@@ -1295,12 +1295,30 @@ log:Info("LifeSteal Mine Aura loaded")
 -- Auto Trash event feed -> the activity log. The engine's sweep loop
 -- reports "nothing matches" every Cooldown while idling; that one is
 -- skipped here so the log stays readable (the Session panel still shows it).
+local TrashNote, TrashNoteAt = "-", 0
 Trash.OnEvent = function(kind, text)
-    if text == "nothing matches the junk rules" then return end
     if kind == "warn" then
+        TrashNote, TrashNoteAt = tostring(text), os.clock()
         log:Warn("Trash: " .. tostring(text))
-    else
+    elseif text ~= "nothing matches the junk rules" then
         log:Info("Trash: " .. tostring(text))
+    end
+end
+
+-- Guard: auto-eat parks the off-hand shield in a bag slot (10-36) for the
+-- length of every bite, and a trash sweep scanning the bag would BinQuick
+-- it — three shields were lost exactly this way before this guard. Skip
+-- sweeps while an eat swap is out or an eat cycle is running; the swap
+-- restores within ~2 s and the loop retries after its Cooldown.
+do
+    local origSweep = Trash.SweepOnce
+    Trash.SweepOnce = function()
+        if Eat.swappedFrom ~= nil or Eat.state ~= "idle" then
+            return false, "eat swap in progress - sweep skipped"
+        end
+        Trash.Config.JunkIds.shield = nil -- every sweep: SaveManager's deferred
+        -- autoload can re-add Shield after the load-time strip ran
+        return origSweep()
     end
 end
 
@@ -2473,6 +2491,22 @@ local function espUiPool(entry, gui)
     u.info.TextXAlignment = Enum.TextXAlignment.Center
     u.info.ZIndex = 11
     u.info.Parent = container
+    -- HP number running vertically alongside the bar (rotated -90 so it
+    -- reads bottom-to-top like the fill direction)
+    u.hptext = Instance.new("TextLabel")
+    u.hptext.Name = "hptext"
+    u.hptext.BackgroundTransparency = 1
+    u.hptext.Font = Enum.Font.GothamBold
+    u.hptext.TextSize = 10
+    u.hptext.TextStrokeTransparency = 0.5
+    u.hptext.TextXAlignment = Enum.TextXAlignment.Center
+    u.hptext.TextYAlignment = Enum.TextYAlignment.Center
+    u.hptext.Rotation = -90
+    u.hptext.AnchorPoint = Vector2.new(0.5, 0.5)
+    u.hptext.TextColor3 = Color3.new(1, 1, 1)
+    u.hptext.ZIndex = 11
+    u.hptext.Visible = false
+    u.hptext.Parent = container
     entry.ui = u
     return u
 end
@@ -2549,6 +2583,17 @@ local function espDrawFrame()
         u.hpfill.Size = UDim2.fromScale(1, frac)
         u.hpfill.BackgroundColor3 = Color3.fromRGB(
             math.floor(230 - 150 * frac), math.floor(90 + 150 * frac), 70)
+        u.hptext.Visible = entry.hum ~= nil
+        if entry.hum then
+            u.hptext.Text = string.format("%d/%d",
+                math.floor(entry.hum.Health + 0.5), math.floor(entry.hum.MaxHealth + 0.5))
+            -- same green -> yellow -> red ramp as the bar fill, so the number
+            -- always matches the health color of the bar it belongs to
+            u.hptext.TextColor3 = Color3.fromRGB(
+                math.floor(230 - 150 * frac), math.floor(90 + 150 * frac), 70)
+            u.hptext.Position = UDim2.fromOffset(minX - barW - 10, minY + h / 2)
+            u.hptext.Size = UDim2.fromOffset(h, 14)
+        end
         u.name.Visible = true
         u.name.Position = UDim2.fromOffset(minX - 30, minY - 18)
         u.name.Size = UDim2.fromOffset(w + 60, 14)
@@ -2859,13 +2904,14 @@ task.spawn(function()
                 rankState = "LOCKED (no rank/pass)"
             end
             countersP:Set(string.format(
-                "Fired: %d   Accepted: %d   Denied: %d\nSweeps: %d   Reach shrinks: %d\nRadius: %.1f blocks   Remotes: %s\nRank mine: %s   Locked blocks in reach: %d\nTrash: %d trashed, %d denied   last: %s\nPoints: %d   Upgrades: %d bought, %d spent   last: %s",
+                "Fired: %d   Accepted: %d   Denied: %d\nSweeps: %d   Reach shrinks: %d\nRadius: %.1f blocks   Remotes: %s\nRank mine: %s   Locked blocks in reach: %d\nTrash: %d trashed, %d denied   last: %s\nPoints: %d   Upgrades: %d bought, %d spent   last: %s\nTrash note: %s",
                 Stats.fired, Stats.accepted, Stats.denied, Stats.sweeps, Stats.reaches,
                 radiusBlocks, (BreakStart and BreakFinish) and "ok" or "MISSING",
                 rankState, Stats.rankSkipped,
                 Trash.Stats.trashed, Trash.Stats.denied, Trash.Stats.lastSweep,
                 Upgrades.Points(), Upgrades.Stats.bought, Upgrades.Stats.spent,
-                Upgrades.Stats.lastBuy))
+                Upgrades.Stats.lastBuy,
+                (os.clock() - TrashNoteAt < 120) and TrashNote or "-"))
 
             local regen = nextRegenAt()
             local smCount = 0
@@ -3001,6 +3047,8 @@ Trash.Config.KeepEnchanted = EZ.Flags.TrashKeepEnchanted ~= false
 Trash.Config.DropWhileInCombat = EZ.Flags.TrashDropCombat == true
 Trash.Config.IncludeHotbar = EZ.Flags.TrashHotbar == true
 Trash.Config.MinHealthPct = EZ.Flags.TrashMinHP or 30
+Trash.Config.JunkIds.shield = nil -- auto-eat parks the off-hand shield in a
+-- bag slot during every bite; a bag-slot shield is never safe to trash
 if EZ.Flags.TrashEnable == true then
     Trash.SetEnabled(true)
 end
