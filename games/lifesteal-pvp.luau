@@ -845,6 +845,8 @@ local AURA_SEQ_BASE = 500000000
 -- = 41) so the sword never leaves the main hand: when the off-hand holds the
 -- shield, one food stack is swapped in for the bite and the shield goes
 -- straight back afterwards. Golden apples are never touched.
+local lastPrune = 0
+
 local Eat = {
     state = "idle", -- idle | eating | verify
     swappedFrom = nil, -- hotbar slot whose stack is currently in the off-hand
@@ -1167,6 +1169,7 @@ local TabESP = Window:AddTab("ESP", "eye")
 local TabStatus = Window:AddTab("Status", "chart-line")
 local TabTrash = Window:AddTab("Trash", "trash-2")
 local TabUpg = Window:AddTab("Upgrades", "trending-up")
+local TabPerf = Window:AddTab("Perf", "gauge")
 
 ----------------------------------------------------------------
 -- MAIN tab
@@ -1645,6 +1648,66 @@ secSpeed:AddSlider("SpeedMult", {
     end,
 })
 local speedP = secSpeed:AddParagraph({ Title = "Speed Patch", Content = "-" })
+
+----------------------------------------------------------------
+-- PERF tab (client FPS + stability)
+----------------------------------------------------------------
+local Lighting = game:GetService("Lighting")
+local secPerf = TabPerf:AddSection("Game rendering")
+local shadowsORIG = Lighting.GlobalShadows
+secPerf:AddToggle("PerfNoShadows", {
+    Text = "Disable shadows",
+    Default = false,
+    Tooltip = "Turns Lighting.GlobalShadows off - dynamic shadows are one of the heaviest per-pixel costs in Roblox, especially in a busy PVP scene. Restored when toggled off or on unload.",
+    Callback = function(v)
+        if v then
+            Lighting.GlobalShadows = false
+        else
+            Lighting.GlobalShadows = shadowsORIG
+        end
+    end,
+})
+
+local fxORIG = {}
+local function setPostEffects(disabled)
+    for _, d in ipairs(Lighting:GetChildren()) do
+        if d:IsA("PostEffect") then
+            if disabled then
+                if fxORIG[d] == nil then fxORIG[d] = d.Enabled end
+                d.Enabled = false
+            elseif fxORIG[d] ~= nil then
+                d.Enabled = fxORIG[d]
+            end
+        end
+    end
+    if not disabled then fxORIG = {} end
+end
+secPerf:AddToggle("PerfNoFX", {
+    Text = "Disable lighting effects (bloom / sun rays / color correction / DoF)",
+    Default = false,
+    Tooltip = "Disables every PostEffect under Lighting - full-screen post processing costs fill-rate every frame. The game looks flatter but renders faster. Restored when toggled off or on unload.",
+    Callback = function(v) setPostEffects(v) end,
+})
+
+secPerf:AddToggle("PerfFpsCap", {
+    Text = "Raise the FPS cap",
+    Default = false,
+    Tooltip = "Roblox caps the client at 60 FPS; this replaces the cap with the value below (0 would be uncapped - 240 is the sane default). Only helps up to your monitor's refresh rate.",
+    Callback = function(v)
+        pcall(function() setfpscap(v and (tonumber(EZ.Flags.PerfFpsVal) or 240) or 60) end)
+    end,
+})
+secPerf:AddSlider("PerfFpsVal", {
+    Text = "FPS cap value",
+    Min = 60, Max = 360, Default = 240, Increment = 10, Suffix = " fps",
+    Callback = function(v)
+        if EZ.Flags.PerfFpsCap then pcall(function() setfpscap(v) end) end
+    end,
+})
+
+local perfP = secPerf:AddParagraph({ Title = "Live", Content = "-" })
+local fpsCount = 0
+track(RunService.Heartbeat:Connect(function() fpsCount = fpsCount + 1 end))
 
 ----------------------------------------------------------------
 -- Mine Aura loop
@@ -2515,44 +2578,60 @@ local function espDrawFrame()
     local cam = workspace.CurrentCamera
     if not cam then return end
     local gui = espGui()
+    local camC = cam.CFrame
     for model, entry in pairs(ESPState.entries) do
         local root = entry.root
         if not (root and root.Parent) then
-            if entry.ui then entry.ui.container.Visible = false end
+            if entry.ui and entry.ui.container.Visible then
+                entry.ui.container.Visible = false
+                entry._lw = nil
+            end
             continue
         end
         local pos = root.Position
-        local halfW, halfH, centerY
-        if entry.kind == "drop" then
-            local size = root:IsA("BasePart") and root.Size or Vector3.new(1, 1, 1)
-            halfW = math.max(size.X, size.Z) / 2 + 0.5
-            halfH = size.Y / 2 + 0.5
-            centerY = pos.Y
+        -- projection cache: an entity that (and a camera that) has not moved
+        -- since the last frame reuses its screen rect for free
+        local cache = entry._dc
+        local minX, minY, maxX, maxY, onScreen
+        if cache and cache.cam == camC and cache.pos == pos then
+            minX, minY, maxX, maxY, onScreen = cache.minX, cache.minY, cache.maxX, cache.maxY, cache.on
         else
-            halfW = 1.6
-            halfH = 2.9
-            centerY = pos.Y + 0.3
-        end
-        local minX, minY = math.huge, math.huge
-        local maxX, maxY = -math.huge, -math.huge
-        local onScreen = false
-        for cx = -1, 1, 2 do
-            for cy = -1, 1, 2 do
-                for cz = -1, 1, 2 do
-                    local corner = Vector3.new(pos.X + cx * halfW, centerY + cy * halfH, pos.Z + cz * halfW)
-                    local v = cam:WorldToViewportPoint(corner)
-                    if v.Z > 0 then
-                        onScreen = true
-                        if v.X < minX then minX = v.X end
-                        if v.X > maxX then maxX = v.X end
-                        if v.Y < minY then minY = v.Y end
-                        if v.Y > maxY then maxY = v.Y end
+            local halfW, halfH, centerY
+            if entry.kind == "drop" then
+                local size = root:IsA("BasePart") and root.Size or Vector3.new(1, 1, 1)
+                halfW = math.max(size.X, size.Z) / 2 + 0.5
+                halfH = size.Y / 2 + 0.5
+                centerY = pos.Y
+            else
+                halfW = 1.6
+                halfH = 2.9
+                centerY = pos.Y + 0.3
+            end
+            minX, minY = math.huge, math.huge
+            maxX, maxY = -math.huge, -math.huge
+            onScreen = false
+            for cx = -1, 1, 2 do
+                for cy = -1, 1, 2 do
+                    for cz = -1, 1, 2 do
+                        local corner = Vector3.new(pos.X + cx * halfW, centerY + cy * halfH, pos.Z + cz * halfW)
+                        local v = cam:WorldToViewportPoint(corner)
+                        if v.Z > 0 then
+                            onScreen = true
+                            if v.X < minX then minX = v.X end
+                            if v.X > maxX then maxX = v.X end
+                            if v.Y < minY then minY = v.Y end
+                            if v.Y > maxY then maxY = v.Y end
+                        end
                     end
                 end
             end
+            entry._dc = { cam = camC, pos = pos, minX = minX, minY = minY, maxX = maxX, maxY = maxY, on = onScreen }
         end
         if not onScreen then
-            if entry.ui then entry.ui.container.Visible = false end
+            if entry.ui and entry.ui.container.Visible then
+                entry.ui.container.Visible = false
+                entry._lw = nil -- stale cache would suppress the redraw
+            end
             continue
         end
         if maxX - minX < 2 then
@@ -2566,39 +2645,10 @@ local function espDrawFrame()
         local w, h = maxX - minX, maxY - minY
         local col = ESP_KINDS[entry.kind].color
         local u = espUiPool(entry, gui)
-        u.container.Visible = true
-        u.box.Position = UDim2.fromOffset(minX, minY)
-        u.box.Size = UDim2.fromOffset(w, h)
-        u.stroke.Color = col
         local frac = 1
         if entry.hum then
             frac = math.clamp(entry.hum.Health / math.max(1, entry.hum.MaxHealth), 0, 1)
         end
-        local barW = 4
-        u.hpbg.Visible = entry.hum ~= nil
-        u.hpbg.Position = UDim2.fromOffset(minX - barW - 2, minY)
-        u.hpbg.Size = UDim2.fromOffset(barW, h)
-        u.hpfill.Visible = entry.hum ~= nil
-        u.hpfill.Position = UDim2.fromScale(0, 1 - frac)
-        u.hpfill.Size = UDim2.fromScale(1, frac)
-        u.hpfill.BackgroundColor3 = Color3.fromRGB(
-            math.floor(230 - 150 * frac), math.floor(90 + 150 * frac), 70)
-        u.hptext.Visible = entry.hum ~= nil
-        if entry.hum then
-            u.hptext.Text = string.format("%d/%d",
-                math.floor(entry.hum.Health + 0.5), math.floor(entry.hum.MaxHealth + 0.5))
-            -- same green -> yellow -> red ramp as the bar fill, so the number
-            -- always matches the health color of the bar it belongs to
-            u.hptext.TextColor3 = Color3.fromRGB(
-                math.floor(230 - 150 * frac), math.floor(90 + 150 * frac), 70)
-            u.hptext.Position = UDim2.fromOffset(minX - barW - 10, minY + h / 2)
-            u.hptext.Size = UDim2.fromOffset(h, 14)
-        end
-        u.name.Visible = true
-        u.name.Position = UDim2.fromOffset(minX - 30, minY - 18)
-        u.name.Size = UDim2.fromOffset(w + 60, 14)
-        u.name.Text = (entry.kind == "friend" and "[F] " or "") .. tostring(entry.name)
-        u.name.TextColor3 = col
         local parts = {}
         if entry.hum then
             if EZ.Flags.ESPStats then
@@ -2614,11 +2664,51 @@ local function espDrawFrame()
         if EZ.Flags.ESPDistanceOn then
             table.insert(parts, string.format("%d studs", math.floor((entry.dist or 0) + 0.5)))
         end
-        u.info.Visible = #parts > 0
-        u.info.Position = UDim2.fromOffset(minX - 40, maxY + 1)
-        u.info.Size = UDim2.fromOffset(w + 80, 12)
-        u.info.Text = table.concat(parts, " | ")
-        u.info.TextColor3 = col
+        local infoText = table.concat(parts, " | ")
+        local hpText = entry.hum and string.format("%d/%d",
+            math.floor(entry.hum.Health + 0.5), math.floor(entry.hum.MaxHealth + 0.5)) or nil
+        local nameText = (entry.kind == "friend" and "[F] " or "") .. tostring(entry.name)
+        -- write-skip: a pixel-identical box with identical text costs zero
+        -- property writes — the expensive part of this loop
+        local rx, ry = math.floor(minX + 0.5), math.floor(minY + 0.5)
+        local rw, rh = math.floor(w + 0.5), math.floor(h + 0.5)
+        local lw = entry._lw
+        if not lw or lw.x ~= rx or lw.y ~= ry or lw.w ~= rw or lw.h ~= rh
+            or lw.col ~= col or lw.frac ~= frac or lw.hpt ~= hpText
+            or lw.info ~= infoText or lw.name ~= nameText then
+            u.container.Visible = true
+            u.box.Position = UDim2.fromOffset(minX, minY)
+            u.box.Size = UDim2.fromOffset(w, h)
+            u.stroke.Color = col
+            local barW = 4
+            u.hpbg.Visible = entry.hum ~= nil
+            u.hpbg.Position = UDim2.fromOffset(minX - barW - 2, minY)
+            u.hpbg.Size = UDim2.fromOffset(barW, h)
+            u.hpfill.Visible = entry.hum ~= nil
+            u.hpfill.Position = UDim2.fromScale(0, 1 - frac)
+            u.hpfill.Size = UDim2.fromScale(1, frac)
+            u.hpfill.BackgroundColor3 = Color3.fromRGB(
+                math.floor(230 - 150 * frac), math.floor(90 + 150 * frac), 70)
+            u.hptext.Visible = entry.hum ~= nil
+            if entry.hum then
+                u.hptext.Text = hpText
+                u.hptext.TextColor3 = u.hpfill.BackgroundColor3
+                u.hptext.Position = UDim2.fromOffset(minX - barW - 10, minY + h / 2)
+                u.hptext.Size = UDim2.fromOffset(h, 14)
+            end
+            u.name.Visible = true
+            u.name.Position = UDim2.fromOffset(minX - 30, minY - 18)
+            u.name.Size = UDim2.fromOffset(w + 60, 14)
+            u.name.Text = nameText
+            u.name.TextColor3 = col
+            u.info.Visible = #infoText > 0
+            u.info.Position = UDim2.fromOffset(minX - 40, (minY + h) + 1)
+            u.info.Size = UDim2.fromOffset(w + 80, 12)
+            u.info.Text = infoText
+            u.info.TextColor3 = col
+            entry._lw = { x = rx, y = ry, w = rw, h = rh, col = col, frac = frac,
+                hpt = hpText, info = infoText, name = nameText }
+        end
     end
 end
 
@@ -2653,22 +2743,49 @@ local function espBodyParts(entry)
     return parts
 end
 
+local partTick = 0
 local function espPartsFrame()
     if not (Drawing and Drawing.new) then return end
+    partTick = partTick + 1
+    if partTick % 2 == 0 then return end -- 30 Hz is plenty for body fills
     local cam = workspace.CurrentCamera
     if not cam then return end
     local wantFill = EZ.Flags.BodyFill ~= false
+    local camC = cam.CFrame
     for model, entry in pairs(ESPState.entries) do
         if entry.kind == "drop" then continue end
-        local active = wantFill and entry.root and entry.root.Parent
+        local root = entry.root
+        local active = wantFill and root and root.Parent
         if not active then
-            for part, sq in pairs(espPartPool(entry)) do
-                pcall(function() sq.Visible = false end)
+            if not entry._phidden then
+                for part, sq in pairs(espPartPool(entry)) do
+                    pcall(function() sq.Visible = false end)
+                end
+                entry._phidden = true
             end
             continue
         end
+        entry._phidden = nil
+        local pos = root.Position
+        -- whole-entry skip: a still entity in a still camera has identical
+        -- part rects — zero projections and zero writes for it
+        local pc = entry._pc
+        if pc and pc.cam == camC and pc.pos == pos and pc.kind == entry.kind then
+            continue
+        end
+        entry._pc = { cam = camC, pos = pos, kind = entry.kind }
         local col = entry.color or ESP_KINDS[entry.kind].color
-        local parts = espBodyParts(entry)
+        -- body parts are cached; the mesh only changes on respawn/equip
+        local bp = entry._bp
+        if not bp or os.clock() - bp.at > 1 then
+            local scanned = espBodyParts(entry)
+            if bp and #scanned ~= bp.n then
+                entry._pc = nil -- mesh changed: force one full redraw
+            end
+            bp = { parts = scanned, at = os.clock(), n = #scanned }
+            entry._bp = bp
+        end
+        local parts = bp.parts
         local seen = {}
         local pool = espPartPool(entry)
         if parts then
@@ -2695,7 +2812,7 @@ local function espPartsFrame()
                 end
                 local sq = pool[part]
                 if not onScreen then
-                    if sq then pcall(function() sq.Visible = false end) end
+                    if sq and sq.Visible then pcall(function() sq.Visible = false end) end
                     continue
                 end
                 if not sq then
@@ -2716,16 +2833,23 @@ local function espPartsFrame()
                 end
                 minX, minY = math.floor(minX), math.floor(minY)
                 maxX, maxY = math.floor(maxX), math.floor(maxY)
-                sq.Position = Vector2.new(minX, minY)
-                sq.Size = Vector2.new(maxX - minX, maxY - minY)
-                sq.Color = col
-                sq.Visible = true
+                local pw = entry._pw
+                if not pw then pw = {} entry._pw = pw end
+                local last = pw[part]
+                if not last or last.x ~= minX or last.y ~= minY or last.w ~= (maxX - minX) or last.col ~= col then
+                    sq.Position = Vector2.new(minX, minY)
+                    sq.Size = Vector2.new(maxX - minX, maxY - minY)
+                    sq.Color = col
+                    sq.Visible = true
+                    pw[part] = { x = minX, y = minY, w = maxX - minX, col = col }
+                end
             end
         end
         for part, sq in pairs(pool) do
             if not seen[part] or not part.Parent then
                 pcall(function() sq:Remove() end)
                 pool[part] = nil
+                if entry._pw then entry._pw[part] = nil end
             end
         end
     end
@@ -3000,6 +3124,28 @@ task.spawn(function()
                     pcall(function() handle:Set(line) end)
                 end
             end
+            local fps = fpsCount * 2 -- renderers tick every 0.5 s
+            fpsCount = 0
+            perfP:Set(string.format("FPS: %d   Entities: %d\nCap: %s   Shadows: %s   FX: %s",
+                fps,
+                (function() local n = 0; for _ in pairs(ESPState.entries) do n = n + 1 end return n end)(),
+                EZ.Flags.PerfFpsCap and (tonumber(EZ.Flags.PerfFpsVal) or 240) or "60 (Roblox)",
+                Lighting.GlobalShadows and "on" or (EZ.Flags.PerfNoShadows and "OFF" or "on"),
+                EZ.Flags.PerfNoFX and "OFF" or "on"))
+
+            -- housekeeping: stale keys would otherwise grow unbounded over a
+            -- long session (RecentCell during mining, dead characters in the
+            -- aura's invulnerability tracker pin old character instances)
+            if os.clock() - (lastPrune or 0) > 5 then
+                lastPrune = os.clock()
+                local nowC = os.clock()
+                for key, untilT in pairs(RecentCell) do
+                    if nowC > untilT then RecentCell[key] = nil end
+                end
+                for char, t in pairs(Aura.victimAt) do
+                    if nowC - t > 10 or char.Parent == nil then Aura.victimAt[char] = nil end
+                end
+            end
         end)
         task.wait(0.5)
     end
@@ -3114,6 +3260,10 @@ local function destroy()
     pcall(function()
         if getgenv().__LS_UPGRADES_DESTROY then getgenv().__LS_UPGRADES_DESTROY() end
     end)
+    -- restore the perf toggles
+    pcall(function() Lighting.GlobalShadows = shadowsORIG end)
+    pcall(function() setPostEffects(false) end)
+    pcall(function() setfpscap(60) end)
     -- tear down the ESP HUD gui
     if ESPState.gui then
         pcall(function() ESPState.gui:Destroy() end)
