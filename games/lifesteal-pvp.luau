@@ -153,6 +153,7 @@ local Trash = {
                                -- so bin can NEVER work mid-fight (verified live)
         CombatMaxPerSweep = 6,   -- fewer drops per sweep mid-fight
         CombatHoldUntil = 0,     -- pause the combat fallback when drops are refused too
+        BulkGuardMax = 15,       -- stop auto trash after this many disposals/60s (0 = off)
         Cooldown = 30,       -- seconds between automatic sweeps
         MinHealthPct = 30,   -- skip while below this HP
         MaxPerSweep = 12,    -- disposal cap per sweep (token-bucket courtesy)
@@ -461,7 +462,7 @@ local function sweepSlotList(list, modeOverride)
     end
     Trash.Stats.trashed = Trash.Stats.trashed + trashed
     return trashed > 0, string.format("%d %s (%d attempted)", trashed,
-        mode == "drop" and "dropped" or "trashed", attempted)
+        mode == "drop" and "dropped" or "trashed", attempted), trashed
 end
 
 function Trash.SweepOnce()
@@ -529,9 +530,32 @@ function Trash.SweepOnce()
         for i = 1, cap do trimmed[i] = junk[i] end
         junk = trimmed
     end
-    local ok, msg = sweepSlotList(junk, mode)
+    local ok, msg, count = sweepSlotList(junk, mode)
     Trash.Stats.swept = Trash.Stats.swept + 1
     Trash.Stats.lastSweep = msg
+    -- BULK CIRCUIT BREAKER: a rules mistake must never silently empty the
+    -- bag. If too many items are disposed inside one minute, stop the
+    -- engine and say so loudly — re-enable from the Trash tab.
+    if (tonumber(count) or 0) > 0 then
+        local bulkMax = tonumber(Trash.Config.BulkGuardMax) or 15
+        if bulkMax > 0 then
+            Trash.Stats.bulk = Trash.Stats.bulk or {}
+            local bw = Trash.Stats.bulk
+            local nowClock = os.clock()
+            for i = #bw, 1, -1 do
+                if nowClock - bw[i] > 60 then table.remove(bw, i) end
+            end
+            for _ = 1, count do bw[#bw + 1] = nowClock end
+            if #bw >= bulkMax then
+                Trash.SetEnabled(false)
+                Trash.Stats.bulk = {}
+                if Trash.OnEvent then
+                    pcall(Trash.OnEvent, "warn", "BULK GUARD: " .. tostring(bulkMax)
+                        .. "+ items disposed in 60s — auto trash STOPPED. Check the rules, re-enable it in the Trash tab.")
+                end
+            end
+        end
+    end
     -- combat-drop calibration: two consecutive all-denied tagged sweeps
     -- probably mean the server refuses drops mid-combat too — pause the
     -- fallback for 60 s instead of spamming refused InvDrops
@@ -1709,6 +1733,12 @@ secRules:AddToggle("TrashCombatDrop", {
     Default = true,
     Tooltip = "The server force-closes every trash-bin session the moment you are combat-tagged, so bin mode can NEVER work mid-fight (that is the game, not a bug). With this on, tagged sweeps automatically throw the junk out of the bag instead (State.drop: no session, no window) and switch back to true-delete bin sweeps once the tag clears. Dropped junk boomerangs back to your bag if you stand still, so anything that comes home gets properly deleted between fights. Off = old behavior: wait for calm windows, bin only.",
     Callback = function(v) Trash.Config.CombatFallback = v end,
+})
+secRules:AddSlider("TrashBulkGuard", {
+    Text = "Bulk guard: stop after",
+    Min = 0, Max = 60, Default = 15, Increment = 5,
+    Tooltip = "Safety circuit breaker: if auto trash disposes this many items within one minute it STOPS itself and logs a warning, so a wrong junk rule can never silently empty your bag. 0 = off.",
+    Callback = function(v) Trash.Config.BulkGuardMax = v end,
 })
 secRules:AddToggle("TrashKeepEnchanted", {
     Text = "Never trash enchanted items",
@@ -5199,6 +5229,7 @@ Trash.Config.JunkCategories = EZ.Flags.TrashCats or {}
 Trash.Config.MaxRarity = EZ.Flags.TrashMaxRarity or "common"
 Trash.Config.KeepEnchanted = EZ.Flags.TrashKeepEnchanted ~= false
 Trash.Config.CombatFallback = (EZ.Flags.TrashCombatDrop ~= false) or (EZ.Flags.TrashDropCombat == true)
+Trash.Config.BulkGuardMax = tonumber(EZ.Flags.TrashBulkGuard) or 15
 Trash.Config.DropWhileInCombat = EZ.Flags.TrashDropCombat == true -- legacy
 Trash.Config.IncludeHotbar = EZ.Flags.TrashHotbar == true
 Trash.Config.MinHealthPct = EZ.Flags.TrashMinHP or 30
