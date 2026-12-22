@@ -154,6 +154,7 @@ local Trash = {
         CombatMaxPerSweep = 6,   -- fewer drops per sweep mid-fight
         CombatHoldUntil = 0,     -- pause the combat fallback when drops are refused too
         BulkGuardMax = 15,       -- stop auto trash after this many disposals/60s (0 = off)
+        AutoJunk = false,    -- smart mode: the engine decides junk itself (no lists)
         Cooldown = 30,       -- seconds between automatic sweeps
         MinHealthPct = 30,   -- skip while below this HP
         MaxPerSweep = 12,    -- disposal cap per sweep (token-bucket courtesy)
@@ -275,6 +276,114 @@ function Trash.BagOptions()
         table.sort(out)
     end
     return out
+end
+
+----------------------------------------------------------------
+-- SMART AUTO JUNK: reads the inventory and decides itself - no lists.
+-- KEEPS: equipped armor (37-40), off-hand (41), hotbar (1-9), noDrop items,
+--        ALL food (the auto-eat supply), books, keys, apples, gifts,
+--        hearts, vouchers, buckets/shields (misc), anything epic/end
+--        rarity, netherite-tier gear, and ENCHANTED items.
+-- TRASHES: placeable blocks, plain duplicate copies beyond the first,
+--          and gear that is a lower tier than the best of its own kind
+--          you carry or wear (an iron sword while you have diamond+).
+local TIER_RANK = { starter = 1, mid = 2, ["end"] = 3 }
+local KIND_PREFIXES = { "netherite_", "diamond_", "crystal_", "lifesteal_", "iron_", "stone_", "wooden_", "golden_" }
+
+local function itemKind(id)
+    for _, p in ipairs(KIND_PREFIXES) do
+        if id:sub(1, #p) == p then return id:sub(#p + 1) end
+    end
+    return id
+end
+
+local function autoJunkProtected(id, def, e)
+    if not def then return true end -- unknown items are never auto-trashed
+    if def.noDrop then return true end
+    if def.food then return true end -- the auto-eat supply
+    if def.category == "misc" or def.category == "book" then return true end
+    if def.rarity == "epic" or def.rarity == "end" then return true end
+    if id:sub(1, 10) == "netherite_" then return true end
+    if id:find("key", 1, true) or id:find("apple", 1, true) or id:find("gift", 1, true)
+        or id:find("heart", 1, true) or id:find("voucher", 1, true) then return true end
+    if e.e and next(e.e) ~= nil then return true end -- enchanted = keep (user rule)
+    return false
+end
+
+function Trash.AutoJunkList()
+    local out = {}
+    if not (State and Items and Items.Defs and State.inv) then return out end
+    local inv = State.inv
+    local byId, ordered = {}, {}
+    for slot = 10, 36 do
+        local e = inv[slot]
+        if e and type(e.i) == "string" then
+            byId[e.i] = byId[e.i] or {}
+            table.insert(byId[e.i], slot)
+            ordered[#ordered + 1] = { slot = slot, e = e }
+        end
+    end
+    -- best tier per gear kind (bag + held weapon + worn armor)
+    local bestTier = {}
+    local function consider(id)
+        local def = id and Items.Defs[id]
+        local rank = def and TIER_RANK[def.tier]
+        if rank then
+            local kind = itemKind(id)
+            if rank > (bestTier[kind] or 0) then bestTier[kind] = rank end
+        end
+    end
+    pcall(function()
+        local held = State.held and State.held()
+        if held and held.i then consider(held.i) end
+    end)
+    for _, a in ipairs({ 37, 38, 39, 40 }) do
+        local e = inv[a]
+        if e then consider(e.i) end
+    end
+    for _, rec in ipairs(ordered) do consider(rec.e.i) end
+    -- classify
+    for _, rec in ipairs(ordered) do
+        local slot, e = rec.slot, rec.e
+        local id = e.i
+        local def = Items.Defs[id]
+        if not autoJunkProtected(id, def, e) then
+            if def.category == "block" then
+                out[#out + 1] = { slot = slot, id = id, n = tonumber(e.n) or 1,
+                    name = def.name or id, why = "block" }
+            else
+                local copies = byId[id] or {}
+                local keepSlot = copies[1] or slot
+                for _, c in ipairs(copies) do
+                    local ce = inv[c]
+                    if ce and (ce.d or math.huge) > ((inv[keepSlot] and inv[keepSlot].d) or math.huge) then
+                        keepSlot = c
+                    end
+                end
+                if #copies > 1 and slot ~= keepSlot then
+                    out[#out + 1] = { slot = slot, id = id, n = tonumber(e.n) or 1,
+                        name = def.name or id, why = "duplicate (x" .. #copies .. ")" }
+                else
+                    local rank = TIER_RANK[def.tier]
+                    local kind = itemKind(id)
+                    local best = bestTier[kind] or 0
+                    if rank and best > rank then
+                        out[#out + 1] = { slot = slot, id = id, n = tonumber(e.n) or 1,
+                            name = def.name or id,
+                            why = "downgrade (" .. tostring(def.tier) .. " < "
+                                .. (best == 3 and "end" or best == 2 and "mid" or "starter") .. ")" }
+                    end
+                end
+            end
+        end
+    end
+    return out
+end
+
+-- the list the active mode would dispose right now
+function Trash.PendingList()
+    if Trash.Config.AutoJunk then return Trash.AutoJunkList() end
+    return Trash.Preview()
 end
 
 function Trash.Preview()
@@ -486,8 +595,11 @@ function Trash.SweepOnce()
     if healthPct() < hpFloor then
         return false, string.format("hp below %d%% — skipped", hpFloor)
     end
-    local junk = Trash.Preview()
+    local junk = Trash.PendingList()
     if #junk == 0 then
+        if Trash.Config.AutoJunk then
+            return false, "nothing looks like junk (auto junk)"
+        end
         -- near-miss diagnosis: items that match the id/category rules but
         -- were kept by the rarity floor or the enchanted-keep rule — the
         -- silent-filter trap that made trash look "broken" twice now
@@ -1695,6 +1807,13 @@ secTrash:AddButton({
         end
         if n == 0 and log then log:Info("Trash: nothing matches the rules right now") end
     end,
+})
+
+secTrash:AddToggle("TrashAutoJunk", {
+    Text = "AUTO JUNK (decides itself - no lists to configure)",
+    Default = false,
+    Tooltip = "Reads your inventory and decides junk on its own. ALWAYS keeps: your equipped armor, off-hand, hotbar, all food (auto-eat supply), books, keys, apples, gifts, hearts, vouchers, shields/buckets, anything epic/end rarity, all netherite, and every ENCHANTED item. Trashes only: placeable blocks, plain duplicate copies beyond the first, and gear that is a lower tier than the best of its kind you carry or wear. The bulk guard below still backstops every sweep.",
+    Callback = function(v) Trash.Config.AutoJunk = v end,
 })
 
 local secRules = TabTrash:AddSection("Junk rules")
@@ -5208,7 +5327,7 @@ for _, pair in {
     { "ESPDistance", 250 }, { "AuraSkipFriends", true }, { "AuraCrit", true },
     { "AuraRange", 8.5 }, { "AuraCadence", 0.96 }, { "SpeedMult", 2 }, { "ProtectFriends", true },
     { "AutoEat", false }, { "EatThreshold", 17 }, { "EatPriority", "best" }, { "NoEatSlow", false },
-    { "EatCombat", true }, { "TrashCombatDrop", true },
+    { "EatCombat", true }, { "TrashCombatDrop", true }, { "TrashAutoJunk", false },
     { "FarmBots", true }, { "FarmMobs", true }, { "FarmLoot", true },
     { "FarmLootTier", "high" }, { "FarmThreatSkip", true }, { "FarmThreatMax", 40 },
     { "FarmDmgWindow", 30 }, { "FarmRetreatSec", 4 }, { "FarmMultiPlayers", 2 },
@@ -5230,6 +5349,7 @@ Trash.Config.MaxRarity = EZ.Flags.TrashMaxRarity or "common"
 Trash.Config.KeepEnchanted = EZ.Flags.TrashKeepEnchanted ~= false
 Trash.Config.CombatFallback = (EZ.Flags.TrashCombatDrop ~= false) or (EZ.Flags.TrashDropCombat == true)
 Trash.Config.BulkGuardMax = tonumber(EZ.Flags.TrashBulkGuard) or 15
+Trash.Config.AutoJunk = EZ.Flags.TrashAutoJunk == true
 Trash.Config.DropWhileInCombat = EZ.Flags.TrashDropCombat == true -- legacy
 Trash.Config.IncludeHotbar = EZ.Flags.TrashHotbar == true
 Trash.Config.MinHealthPct = EZ.Flags.TrashMinHP or 30
