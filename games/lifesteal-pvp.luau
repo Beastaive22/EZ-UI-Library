@@ -486,7 +486,38 @@ function Trash.SweepOnce()
         return false, string.format("hp below %d%% — skipped", hpFloor)
     end
     local junk = Trash.Preview()
-    if #junk == 0 then return false, "nothing matches the junk rules" end
+    if #junk == 0 then
+        -- near-miss diagnosis: items that match the id/category rules but
+        -- were kept by the rarity floor or the enchanted-keep rule — the
+        -- silent-filter trap that made trash look "broken" twice now
+        local keptRarity, keptEnch = 0, 0
+        if State and Items then
+            local first = Trash.Config.IncludeHotbar and 1 or 10
+            local floorRank = RARITY_RANK[Trash.Config.MaxRarity or "common"]
+            for slot = first, 36 do
+                local e = State.inv[slot]
+                local def = e and Items.Defs[e.i]
+                if e and def and not def.noDrop then
+                    local idMatch = (Trash.Config.JunkIds and Trash.Config.JunkIds[e.i] == true)
+                        or (Trash.Config.JunkCategories and def.category
+                            and Trash.Config.JunkCategories[def.category] == true)
+                    if idMatch then
+                        if Trash.Config.KeepEnchanted ~= false and e.e and next(e.e) ~= nil then
+                            keptEnch = keptEnch + 1
+                        elseif floorRank and rarityRank(def.rarity) > floorRank then
+                            keptRarity = keptRarity + 1
+                        end
+                    end
+                end
+            end
+        end
+        if keptRarity + keptEnch > 0 then
+            return false, string.format(
+                "nothing trashed: %d id-matches kept by filters (rarity floor: %d, enchanted: %d) — set 'Only trash rarity up to' = any and untick 'Never trash enchanted'",
+                keptRarity + keptEnch, keptRarity, keptEnch)
+        end
+        return false, "nothing matches the junk rules"
+    end
     local cap
     if mode == "drop" then
         cap = tonumber(Trash.Config.CombatMaxPerSweep) or (tonumber(Trash.Config.MaxPerSweep) or 6)
