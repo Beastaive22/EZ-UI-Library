@@ -860,6 +860,12 @@ local Eat = {
     swapFails = 0,
     eats = 0,
     failed = 0,
+    inCombatOk = nil, -- nil = unknown, true = tagged bites accepted, false = refused
+    inCombatRetryAt = 0,
+    startedTagged = false,
+    verifyExtends = 0,
+    swapAt = nil,
+    stuckSince = nil,
     lastError = "",
     lastOffhand = "-",
 }
@@ -885,11 +891,12 @@ local function setNoEatSlow(enabled)
     local function bind(char)
         if not char then return end
         eatSlowConns[#eatSlowConns + 1] = char:GetAttributeChangedSignal("ItemUseFactor"):Connect(function()
-            if char:GetAttribute("Eating") and char:GetAttribute("ItemUseFactor") ~= 1 then
+            if (char:GetAttribute("Eating") or char:GetAttribute("Drawing"))
+                and char:GetAttribute("ItemUseFactor") ~= 1 then
                 char:SetAttribute("ItemUseFactor", 1)
             end
         end)
-        if char:GetAttribute("Eating") then
+        if char:GetAttribute("Eating") or char:GetAttribute("Drawing") then
             char:SetAttribute("ItemUseFactor", 1)
         end
     end
@@ -1135,9 +1142,14 @@ if HitConfirm then
         if q - AURA_SEQ_BASE > Aura.seq then return end -- stale/unknown seq
         if info.rejected then
             Aura.rejects = Aura.rejects + 1
-            Aura.lastReject = tostring(info.reason or info.reject)
+            Aura.lastReject = tostring(info.reason or info.reject or info.r
+                or info.why or info.msg or info.code or "?")
             botActivity("aura", "attack rejected: " .. Aura.lastReject)
             if log then log:Warn("Aura attack rejected: " .. Aura.lastReject) end
+            -- a rejected swing must not burn a full weapon cooldown: retry
+            -- shortly (most rejections are the 0.5 s victim invulnerability
+            -- window — another attacker hit them, or our previous swing)
+            Aura.retryAt = os.clock() + 0.35
         else
             Aura.hits = Aura.hits + 1
             Aura.damage = Aura.damage + (tonumber(dmg) or 0)
@@ -1466,9 +1478,14 @@ secEat:AddToggle("AutoEat", {
     end,
 })
 secEat:AddSlider("EatThreshold", {
-    Text = "Eat when food below",
+    Text = "Eat when food at or below",
     Min = 6, Max = 19, Default = 17, Increment = 1,
-    Tooltip = "Hearts only regenerate while food is 18+, so 17 eats as soon as regen would stall. Lower saves food; higher (18) never lets regen stop.",
+    Tooltip = "Eats the moment food reaches this value or lower — 19 keeps hunger at 19+ forever, 17 sits just under the regen floor (18+ regenerates hearts). The old build ate one point late (< instead of <=); fixed.",
+})
+secEat:AddToggle("EatCombat", {
+    Text = "Eat while in combat (self-calibrating)",
+    Default = true,
+    Tooltip = "Whether the server accepts bites while combat-tagged was unverified, so the old build only ate in calm windows — while PVPing you are tagged almost always, which looked like 'only eats sometimes'. On: it eats during fights and remembers the server's answer — the first refused bite stops mid-fight attempts until reload. Off: calm windows only.",
 })
 secEat:AddDropdown("EatPriority", {
     Text = "Food to eat",
@@ -1486,6 +1503,34 @@ secEat:AddToggle("NoEatSlow", {
     end,
 })
 local eatP = secEat:AddParagraph({ Title = "Auto Eat", Content = "-" })
+
+----------------------------------------------------------------
+-- BOW AURA controls
+----------------------------------------------------------------
+local secBow = TabCombat:AddSection("Bow Aura (off-hand)")
+secBow:AddToggle("BowAura", {
+    Text = "Bow Aura (auto full-draw at the nearest enemy — no aiming)",
+    Default = false,
+    Tooltip = "HOLD A BOW in your selected slot and this draws/releases it automatically: full server-timed 1.0 s draw, then a claimed direction straight at the nearest legal enemy with gravity compensation and movement lead — your camera never has to face them. MAIN-HAND by design: the off-hand stays free for buff items (lollipop = strength). The Kill Aura stands down while the bow draws. ~3.5 damage per arrow — pair with the No eat slowdown override (it also covers the bow draw slow). Friends and safe-zone players are never targeted.",
+    Callback = function(v)
+        if log then log:Info("Bow Aura " .. (v and "ON" or "OFF")) end
+    end,
+})
+secBow:AddSlider("BowRange", {
+    Text = "Bow range",
+    Min = 15, Max = 300, Default = 120, Increment = 5, Suffix = " studs",
+    Tooltip = "Only fires at enemies within this range (and beyond 8 — point blank belongs to the Kill Aura). Long shots arc hard: the drop compensation scales with distance.",
+})
+secBow:AddSlider("BowLead", {
+    Text = "Movement lead",
+    Min = 0, Max = 2, Default = 1, Increment = 0.05, Suffix = "x",
+    Tooltip = "How much of the target's velocity to lead by (the arrow takes time to fly). 1 = full physics lead. Lower if enemies juke; raise it on runners.",
+})
+secBow:AddToggle("BowLog", {
+    Text = "Log every bow release",
+    Default = false,
+})
+local bowP = secBow:AddParagraph({ Title = "Bow Aura", Content = "-" })
 
 ----------------------------------------------------------------
 -- TRASH tab (auto trash)
@@ -1889,6 +1934,12 @@ local function auraTargets()
     return list
 end
 
+-- Farm brain (engine lives at the end of the file): shared threat table the
+-- aura consults so it never swings at a player who is out-kitting us, and a
+-- per-victim kill log the brain uses to respect the server's 60 s AntiFarm
+-- reward cooldown. Bots/mobs never appear in threat; players never in killedAt.
+local Farm = { threat = {}, killedAt = {} }
+
 local function auraPick(range)
     if not (Rules and Grid) then return nil, { name = "rules/grid missing" } end
     local cam = workspace.CurrentCamera
@@ -1956,6 +2007,16 @@ local function auraPick(range)
                     debugNote(char, "in safe zone")
                     return
                 end
+                -- Farm brain rule: never swing at a player whose live threat
+                -- score says they out-kit us — every hit on us while we keep
+                -- fighting them is pure heart loss. Bots never get scores.
+                if player and (EZ.Flags.FarmThreatSkip ~= false) then
+                    local th = Farm.threat[player.Name]
+                    if th and (th.score or 0) >= (tonumber(EZ.Flags.FarmThreatMax) or 40) then
+                        debugNote(char, "threat too high — skipped")
+                        return
+                    end
+                end
                 local center, half = Rules.hitbox(hrp.Position, Rules.poseOf(char))
                 local dir = (hrp.Position - origin).Unit
                 local rayD = Rules.rayBox(origin, dir, center, half)
@@ -1969,9 +2030,16 @@ local function auraPick(range)
                     debugNote(char, "LOS blocked by " .. hit.Instance.Name)
                     return
                 end
-                if rayD < (bestD or math.huge) then
+                -- class priority: players/bots before mobs — a mob only wins
+                -- the pick if it is genuinely closer than the humanoid by the
+                -- bias distance (default 3 studs)
+                local bias = 0
+                if not player and not dummy then
+                    bias = math.clamp(tonumber(EZ.Flags.AuraMobBias) or 3, 0, 20)
+                end
+                if rayD + bias < (bestD or math.huge) then
                     best = { char = char, hrp = hrp, d = rayD, look = dir, dummy = dummy }
-                    bestD = rayD
+                    bestD = rayD + bias
                     debugNote(char, string.format("PICKED ray=%.1f", rayD))
                 end
             end)
@@ -2012,6 +2080,18 @@ local function auraCooldown()
     return cd
 end
 
+local Bow = {
+    state = "idle", -- idle | drawing
+    drawEnd = 0,
+    shots = 0,
+    hits = 0,
+    lastShot = "-",
+    lastLoopError = "",
+    dropMul = 1, -- self-calibration factor from observed misses
+}
+local BOW_DRAW_TIME = 1.02 -- MaxDrawTicks 20 / TickRate 20 + sync buffer
+local BOW_EYE = 1.5 -- arrow spawns ~eye height above the root
+
 local function auraFire(target)
     local cam = workspace.CurrentCamera
     if not cam then return end
@@ -2031,6 +2111,16 @@ local function auraFire(target)
     pcall(function()
         sprinting = Movement ~= nil and Movement.sprinting == true
     end)
+    if EZ.Flags.AuraCrit then
+        -- The crit rule is charged + airborne + falling + NOT sprinting. The
+        -- farm keeps the character moving (sprinting) while the aura swings,
+        -- and a claimed 1.5-block fall alongside sprinting=true was being
+        -- denied the crit — this was the "hits stopped registering well"
+        -- regression (each swing paid the 0.2+0.8q^2 charge-scaled base
+        -- instead of the 1.5x crit). While crit-claiming, the sprint flag is
+        -- claimed false so the payload is coherent.
+        sprinting = false
+    end
     Attack:FireServer(target.char, target.look, sprinting, false, {
         o = cam.CFrame.Position,
         t = target.hrp.Position,
@@ -2067,6 +2157,10 @@ task.spawn(function()
                 Aura.current = nil
                 return
             end
+            if Bow.state == "drawing" then
+                Aura.current = nil
+                return -- the main hand is drawing the bow
+            end
             if UseMod and UseMod.isEating and UseMod.isEating() then
                 Aura.current = nil
                 return
@@ -2079,6 +2173,10 @@ task.spawn(function()
             -- accumulates and starves later swings once exhausted.
             local mult = math.clamp(tonumber(EZ.Flags.AuraCadence) or 0.96, 0.85, 3)
             if os.clock() - Aura.lastFire < auraCooldown() * mult then return end
+            -- a REJECTED swing retries quickly instead of waiting a full
+            -- weapon cooldown (most rejections are the 0.5 s victim
+            -- invulnerability window) — part of the hit-registration fix
+            if Aura.retryAt and os.clock() < Aura.retryAt then return end
 
             local target, info = auraPick(tonumber(EZ.Flags.AuraRange) or 8.5)
             if not target then
@@ -2226,9 +2324,13 @@ local function eatBegin()
     local it = offhandItem()
     if not it then return false end
     Eat.startCount = it.n or 1
+    Eat.startedTagged = combatTagged()
+    Eat.verifyExtends = 0
     EatStartR:FireServer(OFFHAND)
     Eat.state = "eating"
-    Eat.finishAt = os.clock() + EAT_TIME + 0.15
+    -- Finish is sent 2.05 s after Start (server floor ~1.4 s): the margin
+    -- absorbs lag jitter so a fast-arriving Finish is never refused
+    Eat.finishAt = os.clock() + EAT_TIME + 0.45
     return true
 end
 
@@ -2251,13 +2353,12 @@ task.spawn(function()
             end
 
             if Eat.state == "eating" then
-                -- if the player starts their own eat, let the game's session
-                -- own the bite instead of racing it
-                if UseMod and UseMod.isEating and UseMod.isEating() then
-                    pcall(function() EatCancelR:FireServer() end)
-                    Eat.state = "idle"
-                    return
-                end
+                -- NOTE: no isEating() check here. The server sets
+                -- Character.Eating=true for OUR OWN session (that is how the
+                -- game marks every bite), so a naive "back off if the player
+                -- is eating" check cancelled our own sessions depending on
+                -- replication timing — a top cause of "only eats sometimes".
+                -- Manual eats are handled by the idle gate below.
                 if not alive() then
                     pcall(function() EatCancelR:FireServer() end)
                     Eat.state = "idle"
@@ -2268,20 +2369,23 @@ task.spawn(function()
                 if now >= Eat.finishAt then
                     EatFinishR:FireServer()
                     Eat.state = "verify"
-                    Eat.verifyAt = now + 1.5
+                    Eat.verifyAt = now + 2.5
                 end
                 return
             end
 
             if Eat.state == "verify" then
-                -- the server's inventory sync can lag the Finish by a beat,
-                -- so poll: success the moment the stack shrinks, refusal only
-                -- once the whole window passed with no shrink
+                -- success the moment the stack shrinks (server truth)
                 local it = offhandItem()
                 local count = it and (it.n or 0) or 0
                 if count < Eat.startCount then
                     Eat.eats = Eat.eats + 1
                     Eat.lastError = ""
+                    if Eat.startedTagged then
+                        Eat.inCombatOk = true -- tagged bites ARE accepted
+                        Eat.inCombatRetryAt = nil
+                        Eat.startedTagged = false
+                    end
                     if count == 0 and Eat.swappedFrom then
                         eatRestore() -- stack finished: shield goes back now
                     end
@@ -2289,8 +2393,25 @@ task.spawn(function()
                     return
                 end
                 if now < Eat.verifyAt then return end
+                -- lag: the session may still be running server-side — extend
+                -- the window (max 2x) instead of declaring a refusal
+                if UseMod and UseMod.isEating and UseMod.isEating()
+                    and (Eat.verifyExtends or 0) < 2 then
+                    Eat.verifyExtends = (Eat.verifyExtends or 0) + 1
+                    Eat.verifyAt = now + 2
+                    return
+                end
                 Eat.failed = Eat.failed + 1
                 Eat.lastError = "bite refused — backing off"
+                if Eat.startedTagged then
+                    -- refused mid-combat: pause tagged eats for 120 s, then
+                    -- TRY AGAIN (one lag-fluffed bite must not disable
+                    -- combat eating forever)
+                    Eat.inCombatOk = false
+                    Eat.inCombatRetryAt = serverNow() + 120
+                    Eat.startedTagged = false
+                    Eat.lastError = "eats refused while tagged — retrying in 2 min"
+                end
                 eatRestore()
                 Eat.backoffUntil = now + 5
                 Eat.state = "idle"
@@ -2300,16 +2421,38 @@ task.spawn(function()
             -- state == "idle"
             if now < Eat.backoffUntil then return end
             if not alive() then return end
-            if UseMod and UseMod.isEating and UseMod.isEating() then return end
-            if combatTagged() then
-                if Eat.swappedFrom then eatRestore() end -- combat: shield time
+            if UseMod and UseMod.isEating and UseMod.isEating() then
+                -- stuck-session recovery: a bite lasts 1.6 s; if the server
+                -- still flags "eating" after 6 s the flag never cleared —
+                -- cancel it or the engine stays locked out forever
+                Eat.stuckSince = Eat.stuckSince or now
+                if now - Eat.stuckSince > 6 then
+                    Eat.stuckSince = nil
+                    pcall(function() EatCancelR:FireServer() end)
+                end
+                return
+            end
+            Eat.stuckSince = nil
+
+            -- the threshold is "eat at or below this food value": 19 keeps
+            -- hunger at 19+, never dropping to 18. (The old < check made a
+            -- 19 slider eat at 18 — user-reported bug.)
+            local threshold = tonumber(EZ.Flags.EatThreshold) or 17
+            if foodStat() > threshold then
+                if Eat.swappedFrom then eatRestore() end
                 return
             end
 
-            local threshold = tonumber(EZ.Flags.EatThreshold) or 17
-            if foodStat() >= threshold then
-                if Eat.swappedFrom then eatRestore() end
-                return
+            -- combat: EatCombat (default on) eats while tagged. A refused
+            -- tagged bite pauses combat eating for 120 s (inCombatRetryAt),
+            -- then retries — never a permanent lock.
+            if combatTagged() then
+                local paused = Eat.inCombatOk == false
+                    and serverNow() < (Eat.inCombatRetryAt or 0)
+                if paused or EZ.Flags.EatCombat ~= true then
+                    if Eat.swappedFrom then eatRestore() end -- combat: shield time
+                    return
+                end
             end
 
             if now < Eat.nextAt then return end -- swap landing / eat retry gate
@@ -2322,8 +2465,13 @@ task.spawn(function()
                 return
             end
 
-            -- a swap we already made has not landed: the server refused the move
+            -- a swap we made has not landed in the off-hand yet: under lag
+            -- the server ack takes up to ~1 s, so a failure only counts
+            -- after a 1.2 s window (the old build counted a fail every
+            -- 0.1 s tick and aborted the swap + backed off 5 s — another
+            -- big "only eats sometimes" cause)
             if Eat.swappedFrom then
+                if Eat.swapAt and now - Eat.swapAt < 1.2 then return end
                 Eat.swapFails = Eat.swapFails + 1
                 if Eat.swapFails >= 3 then
                     Eat.lastError = "swap not landing — backing off"
@@ -2332,6 +2480,7 @@ task.spawn(function()
                     Eat.backoffUntil = now + 5
                     return
                 end
+                -- else: fall through and re-fire the same swap below
             end
 
             -- off-hand has no usable food: swap the best stack in
@@ -2345,12 +2494,13 @@ task.spawn(function()
             Eat.displacedId = offNow and offNow.i or nil
             local srcIt = InvState.inv[src]
             Eat.swapInId = srcIt and srcIt.i or nil
+            if not Eat.swappedFrom then Eat.swapFails = 0 end
             local moved
             pcall(function() moved = InvState.predictMove(src, OFFHAND, nil) end)
             if moved then
                 Eat.swappedFrom = src
-                Eat.nextAt = now + 0.3
-                Eat.swapFails = 0
+                Eat.swapAt = now
+                Eat.nextAt = now + 0.5
             else
                 Eat.lastError = "swap refused"
                 Eat.backoffUntil = now + 2
@@ -2360,6 +2510,149 @@ task.spawn(function()
             Eat.lastError = tostring(err)
         end
         task.wait(0.1)
+    end
+end)
+
+
+----------------------------------------------------------------
+-- Bow Aura (off-hand bow: draw/release with claimed ballistics)
+----------------------------------------------------------------
+-- Mechanics verified live 2026-12-20:
+--   * BowDraw(slot) starts a session; the charge is SERVER-TIMED from the
+--     BowDraw arrival (the Drawing attribute is client-writable but
+--     validated >= the server draw start — backdating is rejected, zero-
+--     claiming fires a min-power arrow that drops into the dirt). Full
+--     draw = MaxDrawTicks 20 = exactly 1.0 s. No faster.
+--   * BowRelease(lookVector) is the ONLY payload — the direction is fully
+--     client-claimed: the shot flies where we say, no camera aiming
+--     needed (confirmed: hit at 21 studs with the camera facing away).
+--   * Arrow: speed = power * SpeedPerPower (3) studs/tick, Gravity .05,
+--     Drag .99 — the release solution compensates drop + target lead.
+--   * The bow lives in the OFF-HAND slot so the sword stays equipped: the
+--     melee aura and this run at the same time.
+
+local function bowTarget(range)
+    if not (Rules and Grid) then return nil end
+    local cam = workspace.CurrentCamera
+    if not cam then return nil end
+    local myHrp = myRoot()
+    if not myHrp then return nil end
+    local best, bestD
+    for _, t in ipairs(auraTargets()) do
+        local char = (typeof(t) == "Instance" and t) or (type(t) == "table" and t.c or nil)
+        if typeof(char) == "Instance" then
+            local ok = pcall(function()
+                local hum = char:FindFirstChildOfClass("Humanoid")
+                local hrp = char:FindFirstChild("HumanoidRootPart")
+                if not (hum and hum.Health > 0 and hrp) then return end
+                if char:GetAttribute("VL_VanishHidden") == true then return end
+                if char:GetAttribute("Blocking") ~= nil then return end
+                local player = Players:GetPlayerFromCharacter(char)
+                if player then
+                    local gm = player:GetAttribute("GameMode")
+                    if gm == "creative" or gm == "spectator" or player:GetAttribute("Vanished") then return end
+                    local wl = EZ.Flags.AuraWhitelist
+                    if type(wl) == "table" and wl[player.Name] then return end
+                    if EZ.Flags.AuraSkipFriends ~= false then
+                        local isFriend = false
+                        pcall(function() isFriend = player:IsFriendsWith(lp.UserId) == true end)
+                        if isFriend then return end
+                    end
+                elseif not EZ.Flags.AuraMobs then
+                    return
+                end
+                if char:GetAttribute("VL_TrainingOwner") == lp.UserId and not EZ.Flags.AuraAutoDummy then return end
+                if Grid.inSafeZone(hrp.Position) then return end
+                local d = (hrp.Position - myHrp.Position).Magnitude
+                if d < 8 or d > range then return end -- melee aura owns point blank
+                if not bestD or d < bestD then
+                    best, bestD = { char = char, hrp = hrp, d = d }, d
+                end
+            end)
+        end
+    end
+    return best
+end
+
+-- ballistic release solution: origin -> lead point, drop-compensated
+local function bowSolution(target)
+    local myR = myRoot()
+    if not myR then return nil end
+    local origin = (myR.Position + Vector3.new(0, BOW_EYE, 0))
+    local vel = target.hrp.AssemblyLinearVelocity or Vector3.zero
+    local flat = Vector3.new(vel.X, 0, vel.Z)
+    local t = target.d / (3 * 0.97) -- flight ticks estimate at full power
+    local aim = target.hrp.Position + flat * (t / 20) * (tonumber(EZ.Flags.BowLead) or 1)
+    -- gravity drop grows with square of flight time; dropMul self-corrects
+    local drop = 0.5 * 0.05 * t * t * Bow.dropMul
+    aim = aim + Vector3.new(0, drop, 0)
+    return (aim - origin).Unit
+end
+
+task.spawn(function()
+    while RUNNING do
+        local ok, err = pcall(function()
+            if not active("BowAura") then
+                if Bow.state ~= "idle" then
+                    pcall(function() Net.get("BowCancel"):FireServer() end)
+                    Bow.state = "idle"
+                end
+                return
+            end
+            if not (Attack and Rules and Grid and Net) then return end
+            -- MAIN-hand design: the bow is whatever the selected slot holds
+            -- (the off-hand stays free for buff items like the lollipop).
+            -- The melee aura stands down while we draw.
+            local held = InvState and InvState.held and InvState.held()
+            if not (held and held.i and held.i:find("bow")) then
+                if Bow.state == "drawing" then
+                    pcall(function() Net.get("BowCancel"):FireServer() end)
+                    Bow.state = "idle"
+                end
+                Bow.lastShot = "hold a bow to run the bow aura"
+                return
+            end
+            local now = os.clock()
+            if Bow.state == "drawing" then
+                if now >= Bow.drawEnd then
+                    local target = Bow.target
+                    if not (target and target.hrp and target.hrp.Parent) then
+                        pcall(function() Net.get("BowCancel"):FireServer() end)
+                        Bow.state = "idle"
+                        return
+                    end
+                    local look = bowSolution(target)
+                    if look then
+                        Net.get("BowRelease"):FireServer(look)
+                        Bow.shots = Bow.shots + 1
+                        Bow.lastShot = string.format("%s @ %.0f studs", target.char.Name, target.d)
+                        if EZ.Flags.BowLog and log then
+                            log:Info("Bow: released at " .. Bow.lastShot)
+                        end
+                    else
+                        pcall(function() Net.get("BowCancel"):FireServer() end)
+                    end
+                    Bow.state = "idle"
+                    Bow.nextAt = now + 0.12
+                end
+                return
+            end
+            -- state == idle
+            if now < (Bow.nextAt or 0) then return end
+            if not alive() then return end
+            if UseMod and UseMod.isEating and UseMod.isEating() then return end
+            if lp:GetAttribute("GameMode") == "spectator" then return end
+            local target = bowTarget(tonumber(EZ.Flags.BowRange) or 120)
+            Bow.target = target
+            if not target then return end
+            Bow.state = "drawing"
+            Bow.drawEnd = now + BOW_DRAW_TIME
+            Net.get("BowDraw"):FireServer(InvState.selected)
+        end)
+        if not ok then
+            Bow.lastLoopError = tostring(err)
+        end
+        task.wait(0.05)
     end
 end)
 
@@ -3197,6 +3490,1554 @@ task.spawn(function()
 end)
 
 ----------------------------------------------------------------
+-- FARM (auto-farm brain) — 2026-12-21
+----------------------------------------------------------------
+-- Decision layer over the existing Kill Aura. The aura keeps swinging (it
+-- already owns cadence/crit/safe-zone/whitelist); this brain owns the
+-- walking, the target choice, the loot, the retreats, the eats and repairs.
+--
+-- Everything below is probed live 2026-12-21 (game note "Auto Farm brain"):
+--   * movement = Movement.touchMove (Vector2, yaw-space; keyboard always
+--     wins, so your own WASD is a built-in override) + Movement.jumpHeld;
+--     sprint engages itself at input magnitude >= 0.8 and the sim reports
+--     it to the server — no hooks, no teleports, honest walking.
+--   * AntiFarm: re-killing a victim within 60 s pays NOTHING (cross-server).
+--     killedAt per victim + a 63 s hold; a dead body's loot is still real.
+--   * hurt attribution = the Hurt remote's 7th arg (attacker model).
+--   * loot = walk over VL_Drops parts (server proximity-picks, 120 s life).
+--   * repair = Blacksmith NPC (48, 27, 0), Repair(slot, Rules.itemSig(e)),
+--     station-gated server-side; budget-capped ($60 default), Robux
+--     repair_all never touched.
+--   * spawn border: while combat-tagged the safe-zone square cannot be
+--     crossed either way, so the router never routes through it when
+--     tagged, and never walks INTO it while tagged.
+--   * the Grinch (17.5k HP, 70-damage slam) is excluded from targeting AND
+--     repelled by pathing — never fought, never walked near.
+
+-- Everything below lives inside one function: Luau caps every function at
+-- 200 locals, and the top-level chunk of this 4.5k-line module was already
+-- at the ceiling — a function gives the farm its own fresh budget
+-- (farmMain() runs immediately; closures capture what they need).
+local function farmMain()
+local UIS = game:GetService("UserInputService")
+local CamFX
+pcall(function() CamFX = require(lp.PlayerScripts.VLClient.Modules.CameraFX) end)
+local BlacksmithCfg
+pcall(function() BlacksmithCfg = require(VL.Config.Blacksmith) end)
+local HurtR, RepairR
+if Net and Net.get then
+    pcall(function() HurtR = Net.get("Hurt") end)
+    pcall(function() RepairR = Net.get("Repair") end)
+end
+
+-- Farm already exists (aura threat/killedAt tables). Everything else lands
+-- on it so the aura's pick loop sees threat live.
+Farm.Config = {
+    Enabled = false,        -- FarmEnable mirror
+    EngagePlayers = false,  -- walk toward real players as targets (default: bots+mobs only)
+    ThreatMax = 40,         -- score at which we retreat / the aura refuses
+    ThreatResume = 18,
+    DmgWindow = 30,         -- damage taken per 5 s that forces a retreat
+    RetreatSec = 4,
+    MultiPlayers = 2,       -- real players within 35 studs that force a retreat
+    Radius = 220,           -- target search radius
+    MobRange = 50,          -- mobs are only engaged when near (they drop presents)
+    LootRadius = 60,
+    LootTier = "high",      -- "high" = T1 ids/rarity | "medium" = T1+T2
+    GappleHP = 45,          -- hp% below which a golden apple gets eaten
+    RepairPct = 25,         -- armor/weapon durability% that triggers a trip
+    RepairBudget = 60,      -- hard session cap (user rule)
+    AFKIdleSec = 20,
+    AFKWhenIdle = true,
+}
+
+-- controls have no callbacks by design: the engine copies the flags into
+-- Config once per second so every slider works live (and after autoload)
+local function farmSyncFlags()
+    Farm.Config.Radius = tonumber(EZ.Flags.FarmRadius) or Farm.Config.Radius
+    Farm.Config.MobRange = tonumber(EZ.Flags.FarmMobRange) or Farm.Config.MobRange
+    Farm.Config.LootRadius = tonumber(EZ.Flags.FarmLootRadius) or Farm.Config.LootRadius
+    Farm.Config.LootTier = EZ.Flags.FarmLootTier or Farm.Config.LootTier
+    Farm.Config.GappleHP = tonumber(EZ.Flags.FarmGappleHP) or Farm.Config.GappleHP
+    Farm.Config.RepairPct = tonumber(EZ.Flags.FarmRepairPct) or Farm.Config.RepairPct
+    Farm.Config.RepairBudget = tonumber(EZ.Flags.FarmRepairBudget) or Farm.Config.RepairBudget
+    Farm.Config.AFKWhenIdle = EZ.Flags.FarmAFKIdle ~= false
+    Farm.Config.DmgWindow = tonumber(EZ.Flags.FarmDmgWindow) or Farm.Config.DmgWindow
+    Farm.Config.RetreatSec = tonumber(EZ.Flags.FarmRetreatSec) or Farm.Config.RetreatSec
+    Farm.Config.MultiPlayers = tonumber(EZ.Flags.FarmMultiPlayers) or Farm.Config.MultiPlayers
+    Farm.Config.EngagePlayers = EZ.Flags.FarmEngagePlayers == true
+end
+Farm.Stats = {
+    kills = 0, killsRewarded = 0, killsLocked = 0,
+    lootPicked = 0, moneyEarned = 0,
+    damageTaken = 0, retreats = 0, repairs = 0, repairSpent = 0,
+    gapples = 0, eats = 0,
+    startedMoney = nil,
+}
+Farm.view = { bots = {}, mobs = {}, players = {}, drops = {}, armor = {} }
+Farm.state = "off"
+Farm.action = "idle"
+Farm.lastError = ""
+Farm.lastDecideAt = 0
+Farm.target = nil        -- { model, name, kind = "bot"|"mob", hrp, hum }
+Farm.lootTarget = nil    -- { part, item, name, pos }
+Farm.retreatUntil = 0
+Farm.healingUntil = 0
+Farm.repairHoldUntil = 0
+Farm.idleSince = os.clock()
+Farm.losSince = nil
+Farm.strafeDir = 1
+Farm.strafeFlipAt = 0
+Farm.jumpUntil = 0
+Farm.manualHoldUntil = 0
+Farm.gappleInCombat = nil -- nil = uncalibrated; true/false after first try
+Farm._eatWasAuto = nil
+
+-- safe-zone geometry for the router: the spawn square (0,0) plus whatever
+-- Game.SafeMine covers — Grid.inSafeZone is authoritative, segment tests
+-- sample it.
+local SPAWN_HALF_BLOCKS = (GameConfig and GameConfig.World and GameConfig.World.SpawnHalfSize) or 21
+local SPAWN_HALF_STUDS = SPAWN_HALF_BLOCKS * BLOCK
+local AFK_POS = Vector3.new(51, 27, 42) -- AFK zone (cash/keys, no hunger drain)
+local BS_POS = Vector3.new(48, 27, 5)   -- Blacksmith NPC front (48, 27, 0)
+local FARM_SERVER_T0 = workspace:GetServerTimeNow()
+
+local function farmLog(kind, text)
+    if log then
+        if kind == "warn" then log:Warn("Farm: " .. text)
+        elseif kind == "err" then log:Error("Farm: " .. text)
+        else log:Info("Farm: " .. text) end
+    end
+end
+
+local function fflat(v)
+    local f = Vector3.new(v.X, 0, v.Z)
+    if f.Magnitude < 1e-4 then return Vector3.zero end
+    return f.Unit
+end
+
+local function myPos()
+    local root = myRoot()
+    return root and root.Position or nil
+end
+
+local function yawCF()
+    local ok, yaw = pcall(function() return CamFX and CamFX.yaw() end)
+    if ok and typeof(yaw) == "number" then
+        return CFrame.Angles(0, math.rad(yaw), 0)
+    end
+    local cam = workspace.CurrentCamera
+    if cam then
+        local look = cam.CFrame.LookVector
+        return CFrame.Angles(0, math.atan2(-look.X, -look.Z), 0)
+    end
+    return CFrame.new()
+end
+
+local function toTouch(dirWorld)
+    local rel = yawCF():VectorToObjectSpace(dirWorld)
+    if rel.Magnitude < 1e-4 then return 0, 0 end
+    return rel.X, -rel.Z
+end
+
+local function serverNow()
+    return workspace:GetServerTimeNow()
+end
+
+-- value tiers for ground drops (T1 = always worth the walk)
+local LOOT_T1 = {}
+local LOOT_T2 = {}
+do
+    local defs = (Items or ItemsCfg) and (Items or ItemsCfg).Defs or {}
+    local function t1(id, def)
+        if def and (def.rarity == "epic" or def.rarity == "end") then return true end
+        if id:find("^netherite_") then return true end
+        if id:find("^book_") or id == "enchanted_book" then return true end
+        if id:find("_key", 1, true) then return true end
+        if id:find("^crystal_") then return true end
+        if id == "golden_apple" or id == "enchanted_golden_apple" then return true end
+        if id == "full_enchanted_netherite_set_voucher" then return true end
+        if id:find("voucher") or id:find("voucher", 1, true) then return true end
+        if id:find("heart", 1, true) then return true end
+        if id == "christmas_epic_gift" or id == "christmas_rare_gift" then return true end
+        return false
+    end
+    local function t2(id, def)
+        if def and def.rarity == "uncommon" then return true end
+        if id:find("^diamond_") or id:find("^iron_") then return true end
+        if id == "christmas_gift" or id == "shield" or id == "bow" or id == "arrow" then return true end
+        if def and def.food then return true end -- steak/bread = food supply
+        return false
+    end
+    for id, def in pairs(defs) do
+        if t1(id, def) then LOOT_T1[id] = true end
+        if not LOOT_T1[id] and t2(id, def) then LOOT_T2[id] = true end
+    end
+end
+
+local function lootTier(id)
+    if LOOT_T1[id] then return 1 end
+    if LOOT_T2[id] then return 2 end
+    return 99
+end
+
+-- trap names: obsidian family + cobweb family, built from Blocks.Types so a
+-- new map variant cannot desync us
+local TRAP_NAMES = {}
+do
+    local BlocksCfg
+    pcall(function() BlocksCfg = require(VL.Config.Blocks) end)
+    for id in pairs(BlocksCfg and BlocksCfg.Types or {}) do
+        local lid = id:lower()
+        if lid:find("obsidian", 1, true) or lid:find("web", 1, true) then
+            TRAP_NAMES[id] = true
+            TRAP_NAMES["sm_" .. id] = true
+        end
+    end
+    TRAP_NAMES.obsidian = true
+    TRAP_NAMES.crying_obsidian = true
+end
+
+-- spatial hazard query near a point: obsidian/cobweb parts + grinch models
+local hazardParams = RaycastParams.new()
+hazardParams.FilterType = Enum.RaycastFilterType.Exclude
+hazardParams.FilterDescendantsInstances = { lp }
+
+local function hazardsNear(pos, radius)
+    local out = {}
+    local ok, parts = pcall(function()
+        return workspace:GetPartBoundsInBox(CFrame.new(pos), Vector3.new(radius * 2, 8, radius * 2), hazardParams)
+    end)
+    if ok and parts then
+        for _, p in ipairs(parts) do
+            if TRAP_NAMES[p.Name] or TRAP_NAMES[(p.Name:lower():gsub("^sm_", ""))] then
+                out[#out + 1] = { kind = "trap", part = p }
+            end
+        end
+    end
+    for _, m in ipairs(Farm.view.mobs) do
+        if m.grinch and m.hrp and (m.hrp.Position - pos).Magnitude < math.max(radius, 30) then
+            out[#out + 1] = { kind = "grinch", part = m.hrp }
+        end
+    end
+    return out
+end
+
+-- steer a direction around hazards: add lateral push away from each hazard
+local function avoidHazards(dir, pos)
+    local steered = dir
+    local near = hazardsNear(pos + dir * 4, 6)
+    for _, h in ipairs(near) do
+        local hp = h.part.Position
+        local away = fflat(pos - hp)
+        if away.Magnitude < 1e-4 then away = Vector3.new(1, 0, 0) end
+        steered = fflat(steered + away * 1.4)
+    end
+    return steered
+end
+
+-- terrain probe along a walking direction (movement params exclude every
+-- character/bot/mob/drop/FX so only real terrain and placed blocks count):
+--   wall  = height of the obstacle in the way (0 = clear, ~3 = 1 block,
+--           >= 6 = 2 blocks, 99 = no top within reach)
+--   drop  = how far the floor falls ~3.4 studs ahead (99 = no floor)
+--   farOK = there is ground ~6 studs ahead (a ledge has a landing)
+local function moveParams()
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    local ex = { lp }
+    local cam = workspace.CurrentCamera
+    if cam then ex[#ex + 1] = cam end
+    for _, folderName in { "VL_Bots", "VL_Mobs", "VL_Drops", "VL_LocalFX", "VL_FrostRockFX", "VL_Projectiles" } do
+        local f = workspace:FindFirstChild(folderName)
+        if f then ex[#ex + 1] = f end
+    end
+    for _, v in ipairs(Players:GetPlayers()) do
+        if v.Character then ex[#ex + 1] = v.Character end
+    end
+    params.FilterDescendantsInstances = ex
+    return params
+end
+
+local function pathProbe(pos, dir)
+    local params = moveParams()
+    local knee = workspace:Raycast(pos + Vector3.new(0, 0.7, 0), dir * 3.4, params)
+    local wall = 0
+    if knee then
+        local top = workspace:Raycast(knee.Position + dir * 0.5 + Vector3.new(0, 6.5, 0), Vector3.new(0, -12, 0), params)
+        wall = top and math.max(0.9, top.Position.Y - pos.Y) or 99
+    end
+    local floor = workspace:Raycast(pos + dir * 3.4 + Vector3.new(0, 2.5, 0), Vector3.new(0, -14, 0), params)
+    local drop = floor and (pos.Y - floor.Position.Y) or 99
+    if drop < 0 then drop = 0 end -- floor slightly above us = ramp, not a fall
+    local far = workspace:Raycast(pos + dir * 6 + Vector3.new(0, 2.5, 0), Vector3.new(0, -14, 0), params)
+    return wall, drop, far ~= nil
+end
+
+-- step rules (user spec): a 1-block wall = hop onto/over it, 2 blocks or
+-- higher = walk around; a fall deeper than 2 blocks = avoid, a ~1-block
+-- ledge = jump it when there is ground to land on across the gap
+local CLIMB_MAX = 5.4 -- just under 2 blocks: still hop-able
+local SAFE_DROP = 5.4 -- falls deeper than this are avoided
+
+local function fallBad(drop, farOK)
+    if drop > 90 then return true end -- no floor: pit / long fall
+    if drop > SAFE_DROP then return true end
+    if drop > 0.9 and not farOK then return true end -- ledge with no landing
+    return false
+end
+
+local function lateralAround(pos, dir)
+    local cross = fflat(dir:Cross(Vector3.yAxis))
+    local options = {}
+    for _, side in ipairs({ 1, -1 }) do
+        options[#options + 1] = fflat(dir + cross * side * 1.2)
+    end
+    for _, side in ipairs({ 1, -1 }) do
+        options[#options + 1] = fflat((CFrame.Angles(0, math.rad(55 * side), 0):VectorToWorldSpace(dir)))
+    end
+    for _, candidate in ipairs(options) do
+        local w, d, f = pathProbe(pos, candidate)
+        if w <= CLIMB_MAX and not fallBad(d, f) then
+            return candidate
+        end
+    end
+    return dir -- dead end in every direction: keep pushing (stuck recovery hops)
+end
+
+local function steerPath(pos, dest)
+    local dir = fflat(dest - pos)
+    local jump = false
+    local wall, drop, farOK = pathProbe(pos, dir)
+    if wall > 0.9 then
+        if wall > CLIMB_MAX or fallBad(drop, farOK) then
+            dir = lateralAround(pos, dir)
+        else
+            jump = true -- 1-block step: hop onto/over it
+        end
+    elseif fallBad(drop, farOK) then
+        dir = lateralAround(pos, dir)
+    elseif drop > 0.9 then
+        jump = true -- small ledge with a landing on the far side
+    end
+    return dir, jump
+end
+
+-- tagged routing around the safe-zone square: a straight segment that
+-- crosses the border is rerouted through the nearest zone corner (kept
+-- outside by 10 studs). Returns nil when the destination itself is inside
+-- the zone (unreachable while tagged).
+local function crossesZone(a, b)
+    local steps = math.max(2, math.floor((b - a).Magnitude / 6))
+    for i = 1, steps - 1 do
+        local p = a:Lerp(b, i / steps)
+        if Grid.inSafeZone(p) then return true end
+    end
+    return false
+end
+
+local function zoneRoute(from, to)
+    if not crossesZone(from, to) then return to end
+    if Grid.inSafeZone(to) then return nil end
+    local h = SPAWN_HALF_STUDS + 10
+    local candidates = {
+        Vector3.new(h, from.Y, h), Vector3.new(h, from.Y, -h),
+        Vector3.new(-h, from.Y, h), Vector3.new(-h, from.Y, -h),
+    }
+    local best, bd
+    for _, c in ipairs(candidates) do
+        local d = crossesZone(from, c) and math.huge
+            or ((c - from).Magnitude + (to - c).Magnitude)
+        if d < (bd or math.huge) then bd = d best = c end
+    end
+    return best
+end
+
+-- destination for walking states: direct when untagged, corner-routed when
+-- the border is up (nil = give up this tick)
+local function walkDest(to)
+    if combatTagged() then return zoneRoute(myPos(), to) end
+    return to
+end
+
+-- ---------------- threat system ----------------
+-- Hurt(char, dmg, crit, kb, attacker, soundType, info, showFx, silent)
+track(HurtR.OnClientEvent:Connect(function(char, dmg, _, _, attacker, _, info)
+    if typeof(char) ~= "Instance" or char ~= lp.Character then return end
+    local d = tonumber(dmg) or 0
+    Farm.Stats.damageTaken = Farm.Stats.damageTaken + d
+    Farm.dmgWindow = (Farm.dmgWindow or {}) -- dmg seen in the last 5 s
+    local now = os.clock()
+    Farm.dmgWindow[#Farm.dmgWindow + 1] = { t = now, d = d }
+    if typeof(attacker) ~= "Instance" then return end
+    local player = Players:GetPlayerFromCharacter(attacker)
+    local name = player and player.Name or attacker.Name
+    local isBot = player == nil and (attacker.Parent == workspace:FindFirstChild("VL_Bots"))
+    local w = player and 1.5 or (isBot and 0.5 or 0.4) -- real players weigh most
+    local th = Farm.threat[name]
+    if not th then
+        th = { score = 0, isPlayer = player ~= nil, isBot = isBot ~= nil, char = attacker }
+        Farm.threat[name] = th
+    end
+    th.score = (th.score or 0) + d * w
+    th.lastAt = now
+    th.char = attacker
+    if EZ.Flags.FarmLog then
+        farmLog("info", string.format("hit by %s for %d (threat %.0f)", name, d, th.score or 0))
+    end
+end))
+
+local function dmg5()
+    local now = os.clock()
+    local sum, keep = 0, {}
+    for _, e in ipairs(Farm.dmgWindow or {}) do
+        if now - e.t < 5 then
+            sum = sum + e.d
+            keep[#keep + 1] = e
+        end
+    end
+    Farm.dmgWindow = keep
+    return sum
+end
+
+local function threatMaxNear(onlyPlayers)
+    local now = os.clock()
+    local best, bestName = 0, nil
+    for name, th in pairs(Farm.threat) do
+        if onlyPlayers and not th.isPlayer then
+            -- skip non-players for this query
+        else
+            -- decay ~14 s half-life; stale attackers are forgotten
+            local age = now - (th.lastAt or 0)
+            if age < 30 then
+                th.score = (th.score or 0) * math.exp(-age / 14)
+                th.lastAt = now
+                local pos = myPos()
+                local c = th.char
+                local near = c and c.Parent and c:FindFirstChild("HumanoidRootPart")
+                    and pos and (c.HumanoidRootPart.Position - pos).Magnitude < 60
+                if near and th.score > best then
+                    best = th.score
+                    bestName = name
+                end
+            elseif age >= 30 then
+                Farm.threat[name] = nil
+            end
+        end
+    end
+    return best, bestName
+end
+
+-- ---------------- perception ----------------
+local function isProtectedPlayer(player)
+    local wl = EZ.Flags.AuraWhitelist
+    if type(wl) == "table" and wl[player.Name] then return true end
+    if EZ.Flags.AuraSkipFriends ~= false then
+        local isFriend = false
+        pcall(function() isFriend = player:IsFriendsWith(lp.UserId) == true end)
+        if isFriend then return true end
+    end
+    return false
+end
+
+local function scanPerception()
+    local pos = myPos()
+    if not pos then return end
+    local now = serverNow()
+    local radius = Farm.Config.Radius
+    -- bots
+    local bots = {}
+    local botsFolder = workspace:FindFirstChild("VL_Bots")
+    if botsFolder then
+        for _, b in ipairs(botsFolder:GetChildren()) do
+            local hum = b:FindFirstChildOfClass("Humanoid")
+            local hrp = b:FindFirstChild("HumanoidRootPart")
+            if hum and hum.Health > 0 and hrp then
+                local d = (hrp.Position - pos).Magnitude
+                if d <= radius then
+                    local cdLeft = 0
+                    local last = Farm.killedAt[b.Name]
+                    if last then cdLeft = math.max(0, last + 63 - now) end
+                    bots[#bots + 1] = {
+                        model = b, name = b.Name, hrp = hrp, hum = hum,
+                        dist = d, hp = math.floor(hum.Health),
+                        cd = cdLeft, zone = Grid.inSafeZone(hrp.Position),
+                    }
+                end
+            end
+        end
+    end
+    table.sort(bots, function(a, b) return a.dist < b.dist end)
+    Farm.view.bots = bots
+    -- mobs (grinch flagged, never targeted)
+    local mobs = {}
+    local mobsFolder = workspace:FindFirstChild("VL_Mobs")
+    if mobsFolder then
+        for _, m in ipairs(mobsFolder:GetChildren()) do
+            local hum = m:FindFirstChildOfClass("Humanoid")
+            local hrp = m:FindFirstChild("HumanoidRootPart")
+            if hum and hum.Health > 0 and hrp then
+                local d = (hrp.Position - pos).Magnitude
+                if d <= radius then
+                    local grinch = m.Name:lower():find("grinch", 1, true) ~= nil
+                    mobs[#mobs + 1] = {
+                        model = m, name = m.Name, hrp = hrp, hum = hum,
+                        dist = d, hp = math.floor(hum.Health),
+                        grinch = grinch, zone = Grid.inSafeZone(hrp.Position),
+                    }
+                end
+            end
+        end
+    end
+    table.sort(mobs, function(a, b) return a.dist < b.dist end)
+    Farm.view.mobs = mobs
+    -- real players (threats / optional engage targets)
+    local players = {}
+    local myHearts = tonumber(lp:GetAttribute("Hearts")) or 0
+    local myKills = tonumber(lp:GetAttribute("TotalKills")) or 0
+    for _, v in ipairs(Players:GetPlayers()) do
+        if v ~= lp and v.Character then
+            local hrp = v.Character:FindFirstChild("HumanoidRootPart")
+            local hum = v.Character:FindFirstChildOfClass("Humanoid")
+            if hrp and hum and hum.Health > 0 then
+                local d = (hrp.Position - pos).Magnitude
+                if d <= math.max(radius, 60) then
+                    local hearts = tonumber(v:GetAttribute("Hearts")) or 0
+                    local kills = tonumber(v:GetAttribute("TotalKills")) or 0
+                    local th = Farm.threat[v.Name]
+                    local score = th and th.score or 0
+                    -- static out-kit proxies (armor/weapon are not readable)
+                    if hearts > myHearts * 1.5 and hearts > 10 then score = score + 10 end
+                    if kills > myKills * 2 and kills > 20 then score = score + 5 end
+                    players[#players + 1] = {
+                        player = v, char = v.Character, hrp = hrp, hum = hum,
+                        name = v.Name, dist = d, hearts = hearts, kills = kills,
+                        threat = score, protected = isProtectedPlayer(v),
+                        zone = Grid.inSafeZone(hrp.Position),
+                    }
+                end
+            end
+        end
+    end
+    table.sort(players, function(a, b) return a.dist < b.dist end)
+    Farm.view.players = players
+    -- ground drops
+    local drops = {}
+    local dropsFolder = workspace:FindFirstChild("VL_Drops")
+    if dropsFolder then
+        for _, dd in ipairs(dropsFolder:GetChildren()) do
+            local part = dd:IsA("BasePart") and dd or dd:FindFirstChildWhichIsA("BasePart", true)
+            if part and part.Parent then
+                local d = (part.Position - pos).Magnitude
+                if d <= Farm.Config.LootRadius then
+                    local id = dd:GetAttribute("Item")
+                    local tier = lootTier(id or "")
+                    if tier <= (Farm.Config.LootTier == "medium" and 2 or 1) then
+                        local born = tonumber(dd:GetAttribute("Born")) or 0
+                        local age = now - born
+                        if age < 105 then
+                            drops[#drops + 1] = {
+                                part = part, item = id,
+                                name = (ItemsCfg and ItemsCfg.Defs[id] and ItemsCfg.Defs[id].name) or id or "item",
+                                count = tonumber(dd:GetAttribute("Count")) or 1,
+                                glint = dd:GetAttribute("Glint") == true,
+                                dist = d, tier = tier, age = age,
+                            }
+                        end
+                    end
+                end
+            end
+        end
+    end
+    table.sort(drops, function(a, b)
+        if a.tier ~= b.tier then return a.tier < b.tier end
+        return a.dist < b.dist
+    end)
+    Farm.view.drops = drops
+    -- armor / weapon durability
+    local armor = {}
+    local inv = State and State.inv
+    if inv and ItemsCfg then
+        local held = State.selected
+        for slot = 37, 40 do
+            local e = inv[slot]
+            local def = e and ItemsCfg.Defs[e.i]
+            if e and e.d ~= nil and def and def.durability then
+                armor[#armor + 1] = {
+                    slot = slot, id = e.i, name = def.name or e.i,
+                    pct = math.floor(e.d / def.durability * 100),
+                    maxDur = def.durability, curDur = e.d,
+                    fullCost = BlacksmithCfg and BlacksmithCfg.RepairFullCost and BlacksmithCfg.RepairFullCost[e.i] or nil,
+                }
+            end
+        end
+        local e = inv[held]
+        local def = e and ItemsCfg.Defs[e.i]
+        if e and e.d ~= nil and def and def.durability and def.weapon then
+            armor[#armor + 1] = {
+                slot = held, id = e.i, name = def.name or e.i,
+                pct = math.floor(e.d / def.durability * 100),
+                maxDur = def.durability, curDur = e.d,
+                fullCost = BlacksmithCfg and BlacksmithCfg.RepairFullCost and BlacksmithCfg.RepairFullCost[e.i] or nil,
+            }
+        end
+        table.sort(armor, function(a, b) return a.pct < b.pct end)
+    end
+    Farm.view.armor = armor
+end
+
+local function worstArmorPct()
+    local worst = 100
+    for _, a in ipairs(Farm.view.armor) do
+        if a.pct < worst then worst = a.pct end
+    end
+    return worst
+end
+
+-- ---------------- eating: golden-apple heal ----------------
+local function absorptionActive()
+    local ok, t = pcall(function()
+        return game:GetService("HttpService"):JSONDecode(lp:GetAttribute("Effects") or "{}")
+    end)
+    if ok and type(t) == "table" and t.absorption then
+        local e = t.absorption.e
+        return type(e) == "number" and e > serverNow()
+    end
+    return false
+end
+
+local function gappleSlot()
+    local inv = State and State.inv
+    if not (inv and ItemsCfg) then return nil end
+    local first, second
+    for slot = 1, 40 do
+        if slot ~= OFFHAND then
+            local it = inv[slot]
+            if it and (it.i == "enchanted_golden_apple" or it.i == "golden_apple") then
+                if it.i == "enchanted_golden_apple" then
+                    first = first or slot
+                else
+                    second = second or slot
+                end
+            end
+        end
+    end
+    return first or second
+end
+
+local function eatGappleNow()
+    -- collision-safe with the auto-eat engine's own sessions
+    if Eat.state ~= "idle" then return false, "eat engine busy" end
+    local UseMod
+    pcall(function() UseMod = require(lp.PlayerScripts.VLClient.Modules.Use) end)
+    if UseMod and UseMod.isEating and UseMod.isEating() then return false, "already eating" end
+    local slot = gappleSlot()
+    if not slot then return false, "no golden apples" end
+    local inv = State.inv
+    local off = inv[OFFHAND]
+    local swappedFrom
+    if off then -- displace what sits in the off-hand (shield / buff item)
+        local moved
+        pcall(function() moved = State.predictMove(slot, OFFHAND, nil) end)
+        if not moved then return false, "off-hand swap refused" end
+        swappedFrom = slot
+        task.wait(0.25)
+    end
+    local before = (inv[slot] and inv[slot].n) or 0
+    pcall(function() EatStartR:FireServer(OFFHAND) end)
+    task.wait(EAT_TIME + 0.45)
+    pcall(function() EatFinishR:FireServer() end)
+    if swappedFrom then
+        pcall(function() State.predictMove(OFFHAND, swappedFrom, nil) end)
+    end
+    local after = (State.inv[slot] and State.inv[slot].n) or 0
+    if after < before or absorptionActive() then
+        Farm.Stats.gapples = Farm.Stats.gapples + 1
+        return true
+    end
+    return false, "bite refused (count unchanged)"
+end
+
+-- ---------------- repair trip ----------------
+local function smithLevel()
+    local ok, t = pcall(function()
+        return game:GetService("HttpService"):JSONDecode(lp:GetAttribute("Upgrades") or "{}")
+    end)
+    if ok and type(t) == "table" then
+        return tonumber(t.smith) or 0
+    end
+    return 0
+end
+
+local function doRepairSession()
+    if not (RepairR and State and Rules) then return false, "repair remote/state missing" end
+    local lvl = smithLevel()
+    local mult = math.max(0.5, 1 - 0.05 * lvl)
+    local budget = Farm.Config.RepairBudget - Farm.Stats.repairSpent
+    if budget <= 0 then return false, "budget spent" end
+    local repaired, spent = 0, 0
+    for _, a in ipairs(Farm.view.armor) do
+        if a.pct < 100 and a.fullCost then
+            local missingFrac = 1 - a.curDur / a.maxDur
+            local est = a.fullCost * missingFrac * mult
+            if spent + est > budget then
+                farmLog("warn", string.format("repair budget cap — %s left for the next trip", tostring(math.floor(Farm.Config.RepairBudget - Farm.Stats.repairSpent - spent))))
+                break
+            end
+            local entry = State.inv and State.inv[a.slot]
+            if entry and entry.i == a.id and (entry.d or 0) < a.maxDur then
+                local moneyBefore = lp:GetAttribute("Money")
+                local durBefore = entry.d
+                local okReply, reply
+                pcall(function() okReply, reply = RepairR:InvokeServer(a.slot, Rules.itemSig(entry)) end)
+                local t0 = os.clock()
+                local done = false
+                while os.clock() - t0 < 1.5 and not done do
+                    task.wait(0.15)
+                    local e2 = State.inv and State.inv[a.slot]
+                    if e2 and e2.i == a.id and (e2.d or 0) > (durBefore or 0) then done = true end
+                end
+                local e2 = State.inv and State.inv[a.slot]
+                local moneyAfter = lp:GetAttribute("Money")
+                if done or ((e2 and e2.d or 0) > (durBefore or 0)) then
+                    local delta = (moneyBefore or 0) - (moneyAfter or 0)
+                    spent = spent + math.max(0, delta)
+                    repaired = repaired + 1
+                    Farm.Stats.repairSpent = Farm.Stats.repairSpent + math.max(0, delta)
+                    farmLog("info", string.format("repaired %s (-$%.1f)", a.name, math.max(0, delta)))
+                else
+                    local reason = type(reply) == "table" and tostring(reply.msg or reply.key or "?") or "no reply"
+                    farmLog("warn", "repair refused: " .. reason)
+                    break
+                end
+            end
+        end
+    end
+    Farm.Stats.repairs = Farm.Stats.repairs + (repaired > 0 and 1 or 0)
+    return repaired > 0, string.format("%d repaired, $%.1f spent this session", repaired, Farm.Stats.repairSpent)
+end
+
+-- ---------------- death / kill-reward tracking ----------------
+-- Bots/mobs are despawned and replaced on death (Humanoid.Died does NOT
+-- fire reliably on the replaced model — verified live: kills paid money
+-- while every Died watcher stayed silent). Detection instead happens in the
+-- decision core: when our engaged target vanishes (model gone / hp <= 0 /
+-- humanoid lost), it died on us. killedAt + a money/points snapshot taken
+-- at engagement classify whether the kill paid or hit the 60 s AntiFarm lock.
+local function beginTargetWatch(name, model, hum)
+    local prev = Farm.lastTargetName
+    if prev then
+        local pm = Farm.lastTargetModel
+        local ph = Farm.lastTargetHum
+        local elapsed = os.clock() - (Farm.lastTargetAt or 0)
+        local gone = (pm == nil) or (pm.Parent == nil)
+            or (ph == nil) or (ph.Parent ~= pm) or (ph.Health <= 0)
+        if gone and elapsed > 1.2 then
+            -- the previous body vanished while we were on it: a kill
+            Farm.killedAt[prev] = serverNow()
+            Farm.Stats.kills = Farm.Stats.kills + 1
+            local snap = Farm.lastTargetSnap
+            local nm = prev
+            task.spawn(function()
+                task.wait(2.5)
+                local m1 = lp:GetAttribute("Money") or 0
+                local h1 = lp:GetAttribute("Hearts") or 0
+                local p1 = lp:GetAttribute("KillPoints") or 0
+                local paid = (m1 - (snap.money or 0)) > 0.01
+                    or (h1 - (snap.hearts or 0)) > 0
+                    or (p1 - (snap.pts or 0)) > 0
+                if paid then
+                    Farm.Stats.killsRewarded = Farm.Stats.killsRewarded + 1
+                    Farm.Stats.moneyEarned = Farm.Stats.moneyEarned + (m1 - (snap.money or 0))
+                    if EZ.Flags.FarmLog then
+                        farmLog("info", string.format("kill on %s PAID (+$%.1f, +%.0f pts, +%.0f hearts)",
+                            nm, m1 - (snap.money or 0), p1 - (snap.pts or 0), h1 - (snap.hearts or 0)))
+                    end
+                else
+                    Farm.Stats.killsLocked = Farm.Stats.killsLocked + 1
+                    if EZ.Flags.FarmLog then
+                        farmLog("info", "kill on " .. nm .. " was inside the 60s reward lock (no pay)")
+                    end
+                end
+            end)
+            prev = nil
+        elseif pm == model and elapsed <= 8 then
+            return -- same live body, keep watching it
+        end
+    end
+    Farm.lastTargetName = name
+    Farm.lastTargetModel = model
+    Farm.lastTargetHum = hum
+    Farm.lastTargetAt = os.clock()
+    Farm.lastTargetSnap = {
+        money = lp:GetAttribute("Money") or 0,
+        hearts = lp:GetAttribute("Hearts") or 0,
+        pts = lp:GetAttribute("KillPoints") or 0,
+    }
+end
+
+-- ---------------- drive ----------------
+local function setDrive(dirWorld, jump)
+    Farm.driveDir = dirWorld
+    if jump then Farm.jumpUntil = os.clock() + 0.15 end
+end
+
+local function applyDrive()
+    local pos = myPos()
+    local dir = Farm.driveDir
+    -- manual override: any movement key held wins over the farm
+    local manual = UIS:IsKeyDown(Enum.KeyCode.W) or UIS:IsKeyDown(Enum.KeyCode.A)
+        or UIS:IsKeyDown(Enum.KeyCode.S) or UIS:IsKeyDown(Enum.KeyCode.D)
+    if manual then
+        pcall(function()
+            Movement.touchMove = nil
+            Movement.jumpHeld = false
+        end)
+        return
+    end
+    if not pos or not dir or dir.Magnitude < 1e-3 or Farm.state == "off" then
+        pcall(function()
+            Movement.touchMove = nil
+            Movement.jumpHeld = false
+        end)
+        return
+    end
+    dir = avoidHazards(dir, pos)
+    local tx, ty = toTouch(dir)
+    if math.abs(tx) < 0.12 and math.abs(ty) < 0.12 then
+        pcall(function() Movement.touchMove = nil end)
+        return
+    end
+    pcall(function()
+        Movement.touchMove = Vector2.new(tx, ty)
+        Movement.jumpHeld = os.clock() < Farm.jumpUntil
+    end)
+end
+
+local function stopDrive()
+    Farm.driveDir = nil
+    pcall(function()
+        Movement.touchMove = nil
+        Movement.jumpHeld = false
+    end)
+end
+
+-- the one walking helper every state uses: path-step logic + trap dodge
+local function driveToward(pos, dest)
+    local dir, jump = steerPath(pos, dest)
+    local safe = avoidHazards(dir, pos)
+    if safe:Dot(dir) < 0.2 then
+        safe = lateralAround(pos, dir)
+        safe = avoidHazards(safe, pos)
+    end
+    setDrive(safe, jump)
+end
+
+-- CAMERA: always face the way we run, and snap onto the target while the
+-- aura swings. Drives the game's own CameraFX.setLook (the same state mouse
+-- input writes), so the movement sim's yaw, the touchMove conversion and the
+-- aura's camera-origin payload all stay consistent. Never touches the camera
+-- while your own WASD is held (manual override).
+local function shortestAngleDeg(a)
+    return (a + 180) % 360 - 180
+end
+
+local faceConn
+faceConn = RunService.RenderStepped:Connect(function()
+    if Farm.state == "off" or not (CamFX and CamFX.setLook and CamFX.yaw) then return end
+    local manual = UIS:IsKeyDown(Enum.KeyCode.W) or UIS:IsKeyDown(Enum.KeyCode.A)
+        or UIS:IsKeyDown(Enum.KeyCode.S) or UIS:IsKeyDown(Enum.KeyCode.D)
+    if manual then return end
+    local pos = myPos()
+    if not pos then return end
+    local now = os.clock()
+    local dt = math.clamp(now - (Farm._faceT or now), 0, 0.1)
+    Farm._faceT = now
+    local desiredYaw, desiredPitch
+    local t = Farm.target
+    if Farm.state == "fight" and t and t.hrp and t.hrp.Parent then
+        -- aiming: look AT the body we are swinging at (yaw + pitch)
+        local v = t.hrp.Position - (pos + Vector3.new(0, 2.5, 0))
+        if v.Magnitude > 0.05 then
+            local u = v.Unit
+            desiredYaw = math.deg(math.atan2(-u.X, -u.Z))
+            desiredPitch = math.deg(math.asin(math.clamp(u.Y, -1, 1)))
+        end
+    elseif (Farm.state == "retreat" or Farm.state == "heal") then
+        -- kiting: face whoever is hitting us while backing away
+        local tp, bd
+        for _, th in pairs(Farm.threat) do
+            local c = th.char
+            local h = c and c.Parent and c:FindFirstChild("HumanoidRootPart")
+            if h then
+                local d = (h.Position - pos).Magnitude
+                if d < 50 and (th.score or 0) > 5 and d < (bd or math.huge) then
+                    bd, tp = d, h.Position
+                end
+            end
+        end
+        if tp then
+            local v = tp - (pos + Vector3.new(0, 2.5, 0))
+            if v.Magnitude > 0.05 then
+                local u = v.Unit
+                desiredYaw = math.deg(math.atan2(-u.X, -u.Z))
+                desiredPitch = math.deg(math.asin(math.clamp(u.Y, -1, 1)))
+            end
+        end
+    elseif Farm.driveDir and Farm.driveDir.Magnitude > 0.01 then
+        -- running: yaw follows the drive direction, pitch untouched
+        local u = fflat(Farm.driveDir)
+        desiredYaw = math.deg(math.atan2(-u.X, -u.Z))
+    end
+    if not desiredYaw then return end
+    local ok, curYaw = pcall(function() return CamFX.yaw() end)
+    if not ok or typeof(curYaw) ~= "number" then return end
+    local rate = (Farm.state == "fight") and 18 or 10
+    local a = shortestAngleDeg(desiredYaw - curYaw)
+    local newYaw = curYaw + a * (1 - math.exp(-rate * dt))
+    pcall(function() CamFX.setLook(newYaw, desiredPitch) end)
+end)
+track(faceConn)
+
+-- ---------------- decision core ----------------
+local function nearestThreatPos()
+    local pos = myPos()
+    if not pos then return nil end
+    local best, bd
+    for name, th in pairs(Farm.threat) do
+        local c = th.char
+        local hrp = c and c.Parent and c:FindFirstChild("HumanoidRootPart")
+        if hrp then
+            local d = (hrp.Position - pos).Magnitude
+            if d < 50 and (th.score or 0) > 5 and d < (bd or math.huge) then
+                bd = d
+                best = hrp.Position
+            end
+        end
+    end
+    return best
+end
+
+local function pickTarget()
+    -- bots first (trash gear, free hearts), cooldown-locked ones skipped;
+    -- grinch never; safe-zone never; the brain only walks toward players
+    -- when EngagePlayers is on (the aura defends regardless)
+    local best, bestScore
+    if EZ.Flags.FarmBots ~= false then
+        for _, b in ipairs(Farm.view.bots) do
+            if b.cd <= 0 and not b.zone then
+                local score = b.dist + (b.hp * 0.15) -- soft prefer low-hp bots
+                if not bestScore or score < bestScore then
+                    best, bestScore = { model = b.model, name = b.name, kind = "bot", hrp = b.hrp, hum = b.hum, dist = b.dist, hp = b.hp }, score
+                end
+            end
+        end
+    end
+    if EZ.Flags.FarmMobs ~= false then
+        for _, m in ipairs(Farm.view.mobs) do
+            if not m.grinch and not m.zone and m.dist <= Farm.Config.MobRange then
+                local score = m.dist + 4 -- mobs rank below bots
+                if not bestScore or score < bestScore then
+                    best, bestScore = { model = m.model, name = m.name, kind = "mob", hrp = m.hrp, hum = m.hum, dist = m.dist, hp = m.hp }, score
+                end
+            end
+        end
+    end
+    if Farm.Config.EngagePlayers then
+        for _, p in ipairs(Farm.view.players) do
+            if not p.zone and not p.protected and p.threat < (tonumber(EZ.Flags.FarmThreatMax) or 40) then
+                local score = p.dist + 8 -- players rank below bots+mobs by default
+                if not bestScore or score < bestScore then
+                    best, bestScore = { model = p.char, name = p.name, kind = "player", hrp = p.hrp, hum = p.hum, dist = p.dist, hp = nil, player = p.player }, score
+                end
+            end
+        end
+    end
+    return best
+end
+
+local function pickLoot()
+    for _, d in ipairs(Farm.view.drops) do
+        if d.part and d.part.Parent then
+            -- a drop inside the safe zone is unreachable while tagged
+            if not (combatTagged() and Grid.inSafeZone(d.part.Position)) then
+                return d
+            end
+        end
+    end
+    return nil
+end
+
+local function retreatDirection()
+    local pos = myPos()
+    if not pos then return Vector3.zero end
+    local away = Vector3.zero
+    local tp = nearestThreatPos()
+    if tp then away = fflat(pos - tp) end
+    -- untagged: the spawn square blocks TAGGED pursuers — run there when close
+    if not combatTagged() then
+        local zc = Vector3.new(0, pos.Y, 0)
+        if (pos - zc).Magnitude < 80 and Grid.inSafeZone(zc) == false then
+            away = fflat(away + fflat(zc - pos) * 1.2)
+        elseif (pos - zc).Magnitude < 120 then
+            away = fflat(away + fflat(zc - pos) * 1.2)
+        end
+    end
+    if away.Magnitude < 1e-3 then away = Vector3.new(math.random() - 0.5, 0, math.random() - 0.5) end
+    return fflat(away)
+end
+
+-- flee-drive: same step/cliff logic as everything else (never retreat off a
+-- cliff), plus border-slide when tagged so we do not grind the spawn wall
+local function retreatDrive()
+    local pos = myPos()
+    if not pos then return end
+    local dir = retreatDirection()
+    if combatTagged() and Grid.inSafeZone(pos + dir * 8) then
+        local cross = fflat(dir:Cross(Vector3.yAxis))
+        for _, side in ipairs({ 1, -1 }) do
+            local slide = fflat(dir + cross * side)
+            if not Grid.inSafeZone(pos + slide * 8) then
+                dir = slide
+                break
+            end
+        end
+    end
+    local dest = pos + dir * 10
+    local d2, jump = steerPath(pos, dest)
+    d2 = avoidHazards(d2, pos)
+    setDrive(d2, jump)
+end
+
+local function shouldRetreat()
+    local tm, tn = threatMaxNear()
+    if tm >= (tonumber(EZ.Flags.FarmThreatMax) or 40) then
+        return true, "threat: " .. tostring(tn)
+    end
+    if dmg5() >= Farm.Config.DmgWindow then
+        return true, "damage burst"
+    end
+    local nearReal = 0
+    for _, p in ipairs(Farm.view.players) do
+        if not p.protected and not p.zone and p.dist < 35 then
+            nearReal = nearReal + 1
+        end
+    end
+    if nearReal >= Farm.Config.MultiPlayers and dmg5() > 0 then
+        return true, tostring(nearReal) .. " real players near"
+    end
+    return false, nil
+end
+
+local function farmDecide(dt)
+    local pos = myPos()
+    if not pos then return end
+    local hum = lp.Character and lp.Character:FindFirstChildOfClass("Humanoid")
+    if not (hum and hum.Health > 0) or spectator() then
+        Farm.state = "idle"
+        stopDrive()
+        Farm.action = "waiting to respawn"
+        return
+    end
+
+    -- stuck recovery: a drive exists but the character is not moving for
+    -- 1.2 s -> hop and jink sideways (walls the probes missed, heads, etc.)
+    local rootNow = myRoot()
+    if Farm.driveDir and rootNow then
+        local vel = rootNow.AssemblyLinearVelocity
+        if Vector3.new(vel.X, 0, vel.Z).Magnitude < 0.7 then
+            Farm.stuckAt = Farm.stuckAt or os.clock()
+            if os.clock() - Farm.stuckAt > 1.2 then
+                Farm.stuckJitter = (Farm.stuckJitter or 0) + 1
+                Farm.jumpUntil = os.clock() + 0.35
+                local jitter = fflat(Farm.driveDir:Cross(Vector3.yAxis))
+                    * ((Farm.stuckJitter % 2 == 0) and 1 or -1)
+                Farm.driveDir = fflat(Farm.driveDir + jitter * 0.9)
+                Farm.stuckAt = os.clock() - 0.5
+            end
+        else
+            Farm.stuckAt = nil
+        end
+    end
+
+    -- healing in progress: keep backing off until the bite lands
+    if os.clock() < Farm.healingUntil then
+        Farm.state = "heal"
+        retreatDrive()
+        Farm.action = "eating a golden apple — backing off"
+        return
+    end
+
+    -- retreat state
+    if os.clock() < Farm.retreatUntil then
+        Farm.state = "retreat"
+        retreatDrive()
+        Farm.action = "retreating"
+        return
+    end
+
+    -- threat triggers
+    local retreating, why = shouldRetreat()
+    if retreating then
+        Farm.Stats.retreats = Farm.Stats.retreats + 1
+        Farm.retreatUntil = os.clock() + Farm.Config.RetreatSec
+        farmLog("warn", "retreating — " .. why)
+        Farm.state = "retreat"
+        retreatDrive()
+        Farm.action = "retreat: " .. why
+        return
+    end
+
+    -- golden-apple heal
+    local hpPct = hum.Health / math.max(1, hum.MaxHealth) * 100
+    if hpPct < Farm.Config.GappleHP and not absorptionActive() then
+        local taggedNow = combatTagged()
+        if Farm.gappleInCombat ~= false or not taggedNow then
+            local okEat, err = eatGappleNow()
+            if okEat then
+                Farm.Stats.eats = Farm.Stats.eats + 1
+                Farm.healingUntil = os.clock() + 2.4
+                Farm.state = "heal"
+                retreatDrive()
+                Farm.action = "ate a golden apple"
+                farmLog("info", "gapple eaten (absorption up), backing off")
+                return
+            elseif err == "bite refused (count unchanged)" and taggedNow and Farm.gappleInCombat == nil then
+                -- first mid-combat bite refused: stop trying mid-fight
+                Farm.gappleInCombat = false
+                farmLog("warn", "server refuses gapples while combat-tagged — eating only between fights")
+            elseif err ~= "no golden apples" and err ~= "eat engine busy" and err ~= "already eating" then
+                farmLog("warn", "gapple: " .. tostring(err))
+            end
+        end
+        -- no apple available: still back off a moment so regen can work
+        if hpPct < Farm.Config.GappleHP * 0.7 then
+            Farm.retreatUntil = os.clock() + 2
+            retreatDrive()
+            Farm.state = "heal"
+            Farm.action = "low hp, no gapples — backing off"
+            return
+        end
+    end
+
+    -- repair trip (never mid-fight; aborts only on REAL-player threat —
+    -- bot/mob hits are trash and must not block repairs)
+    local tm = threatMaxNear(true)
+    local worst = worstArmorPct()
+    if worst < Farm.Config.RepairPct
+        and serverNow() > Farm.repairHoldUntil
+        and tm < 25
+        and (lp:GetAttribute("Money") or 0) > 15 then
+        Farm.state = "repair"
+        local rdest = walkDest(BS_POS)
+        if not rdest then
+            stopDrive()
+            Farm.action = "repair unreachable — the tagged border is up, waiting"
+            return
+        end
+        local d = (pos - rdest).Magnitude
+        if d > 10 then
+            driveToward(pos, rdest)
+            Farm.action = string.format("walking to the Blacksmith (armor %d%%)", worst)
+            return
+        end
+        stopDrive()
+        local okRep, msg = doRepairSession()
+        if okRep then
+            Farm.action = "repaired: " .. msg
+        else
+            Farm.repairHoldUntil = serverNow() + 240
+            Farm.action = "repair: " .. msg
+        end
+        return
+    end
+
+    -- loot (between fights, or a very close drop during one)
+    local loot = pickLoot()
+    if loot and EZ.Flags.FarmLoot ~= false then
+        local fighting = Aura.current and (os.clock() - (Aura.lastFire or 0) < 1.2)
+        local wantLoot = (not fighting) or loot.dist < 14
+        if wantLoot then
+            Farm.state = "loot"
+            Farm.lootTarget = loot
+            local lpos = loot.part.Position
+            local dist = (lpos - pos).Magnitude
+            if dist <= 2.4 then
+                -- walking over it is enough; wait a beat for the server pickup
+                stopDrive()
+                Farm.action = string.format("looting %s%s x%d", loot.glint and "ENCHANTED " or "", loot.name, loot.count)
+                return
+            end
+            local ldest = walkDest(lpos)
+            if not ldest then
+                stopDrive()
+                Farm.action = "loot is behind the tagged border — skipped"
+                return
+            end
+            driveToward(pos, ldest)
+            Farm.action = string.format("loot: %s%s x%d @ %dm", loot.glint and "ENCHANTED " or "", loot.name, loot.count, math.floor(loot.dist))
+            return
+        end
+    end
+
+    -- target selection
+    local target = pickTarget()
+    if target then
+        Farm.target = target
+        beginTargetWatch(target.name, target.model, target.hum)
+        local tpos = target.hrp.Position
+        local dist = (tpos - pos).Magnitude
+        if dist > 7.0 then
+            Farm.state = "engage"
+            local edest = walkDest(tpos)
+            if not edest then
+                stopDrive()
+                Farm.target = nil
+                Farm.action = "target is behind the tagged border — dropping it"
+                return
+            end
+            driveToward(pos, edest)
+            Farm.action = string.format("%s %s (%dm, %d hp%s)", target.kind, target.name, math.floor(dist), target.hp or 0,
+                Farm.killedAt[target.name] and string.format(", lock %.0fs", math.max(0, Farm.killedAt[target.name] + 63 - serverNow())) or "")
+            Farm.losSince = nil
+        else
+            -- FIGHT: circle-strafe inside aura reach; the aura swings on its own
+            Farm.state = "fight"
+            local now = os.clock()
+            if now > Farm.strafeFlipAt then
+                Farm.strafeDir = (math.random() < 0.5) and -1 or 1
+                Farm.strafeFlipAt = now + 1.2 + math.random() * 1.3
+            end
+            local radial = fflat(tpos - pos)
+            local tangent = fflat(radial:Cross(Vector3.yAxis)) * Farm.strafeDir
+            local corr = 0
+            if dist > 7.6 then corr = 1 elseif dist < 6.0 then corr = -1 end
+            local moveDir = fflat(tangent + radial * (corr * 0.9))
+            -- jump occasionally to break bot aim, more when stuck
+            local jump = math.random() < 0.04
+            -- target vanished behind a block for too long: push to regain LOS
+            local hit = auraRayExclude(pos + Vector3.new(0, 1.5, 0), fflat(tpos - pos), math.min(dist, 12))
+            if hit and (hit.Position - (pos + Vector3.new(0, 1.5, 0))).Magnitude < dist - 1 then
+                moveDir = fflat(radial + tangent * 0.5)
+                jump = true
+            end
+            setDrive(moveDir, jump)
+            Farm.action = string.format("fighting %s %s (%dm)", target.kind, target.name, math.floor(dist))
+        end
+        Farm.idleSince = os.clock()
+        return
+    end
+
+    -- nothing to fight: AFK park or roam
+    Farm.target = nil
+    if Farm.Config.AFKWhenIdle and (os.clock() - Farm.idleSince) > Farm.Config.AFKIdleSec then
+        Farm.state = "afk"
+        local dest = AFK_POS
+        if combatTagged() then
+            -- tagged: park just OUTSIDE the border on the way in
+            local dirZ = fflat(AFK_POS - pos)
+            local t = 0
+            while t < (AFK_POS - pos).Magnitude do
+                local p = pos + dirZ * t
+                if Grid.inSafeZone(p) then
+                    dest = pos + dirZ * math.max(0, t - 6)
+                    break
+                end
+                t = t + 2
+            end
+        end
+        local d = (pos - dest).Magnitude
+        if d > 4 then
+            driveToward(pos, dest)
+            Farm.action = string.format("afk-parking (%dm)", math.floor(d))
+        else
+            stopDrive()
+            Farm.action = "afk-parked (cash/keys ticking, cooldowns clearing)"
+        end
+        return
+    end
+    Farm.state = "roam"
+    -- wander toward the nearest alive bot even if cooldown-locked (warm-up),
+    -- else a random point
+    local nearest, nd
+    for _, b in ipairs(Farm.view.bots) do
+        if not b.zone and (not nd or b.dist < nd) then nearest, nd = b, b.dist end
+    end
+    local dest
+    if nearest and nd > 30 then
+        dest = nearest.hrp.Position
+    elseif not Farm.roamPoint or (pos - Farm.roamPoint).Magnitude < 8 then
+        local angle = math.random() * math.pi * 2
+        local r = 30 + math.random() * 60
+        local x = math.clamp(pos.X + math.cos(angle) * r, -330, 330)
+        local z = math.clamp(pos.Z + math.sin(angle) * r, -330, 330)
+        Farm.roamPoint = Vector3.new(x, pos.Y, z)
+    end
+    dest = dest or Farm.roamPoint
+    if dest then
+        local wdest = walkDest(dest)
+        if not wdest then
+            Farm.roamPoint = nil
+            stopDrive()
+            Farm.action = "roam point unreachable while tagged — picking another"
+            return
+        end
+        driveToward(pos, wdest)
+        Farm.action = "roaming (all targets on cooldown or out of range)"
+    end
+end
+
+-- farm master loop (the ONE loop for the brain)
+task.spawn(function()
+    while RUNNING do
+        local ok, err = pcall(function()
+            if not (active("FarmEnable")) then
+                if Farm.state ~= "off" then
+                    Farm.state = "off"
+                    stopDrive()
+                    if Farm._eatWasAuto ~= nil then
+                        EZ.Flags.AutoEat = Farm._eatWasAuto
+                        Farm._eatWasAuto = nil
+                    end
+                end
+                return
+            end
+            -- keep hunger maintenance on while the farm runs (auto-eat uses
+            -- off-hand bites; gapples stay excluded there by design)
+            if EZ.Flags.AutoEat ~= true and Farm._eatWasAuto == nil then
+                Farm._eatWasAuto = EZ.Flags.AutoEat == true
+                EZ.Flags.AutoEat = true
+                farmLog("info", "auto-eat forced ON while the farm runs (off-hand food)")
+            end
+            -- perception at ~1 Hz, decisions + drive at 10 Hz
+            if os.clock() - Farm.lastDecideAt > 1 then
+                Farm.lastDecideAt = os.clock()
+                farmSyncFlags()
+                scanPerception()
+            end
+            farmDecide(0.1)
+            applyDrive()
+            -- stuck recovery handled inside steering (jump + hazard dodge)
+        end)
+        if not ok then
+            Farm.lastError = tostring(err)
+            stopDrive()
+            if log then log:Error("farm loop error: " .. tostring(err)) end
+            task.wait(1)
+        end
+        task.wait(0.1)
+    end
+end)
+
+----------------------------------------------------------------
+-- FARM tab
+----------------------------------------------------------------
+local TabFarm = Window:AddTab("Farm", "target")
+
+local secFarm = TabFarm:AddSection("Auto Farm")
+secFarm:AddToggle("FarmEnable", {
+    Text = "AUTO FARM (bots + mobs brain)",
+    Default = false,
+    Tooltip = "Walks you to bots/mobs, lets the Kill Aura swing, loots high-value drops off the bodies, eats golden apples and retreats when hurt, respects the server's 60 s kill-reward cooldown (never re-kills a bot whose rewards are locked), avoids obsidian/cobweb traps and holes, routes around the safe zone while combat-tagged, and repairs armor/sword at the Blacksmith under a hard cash budget. Real players are NEVER hunted (only auto-defended) unless you turn the engage toggle below. Requires MASTER ENABLE and the Kill Aura toggle on.",
+    Callback = function(v)
+        if v and EZ.Flags.KillAura ~= true then
+            EZ.Flags.KillAura = true
+            if auraHandle then pcall(function() auraHandle:Set(true) end) end
+            if log then log:Info("Farm turned the Kill Aura on (it does the swinging)") end
+        end
+        if log then log:Info("Farm " .. (v and "ENABLED" or "disabled")) end
+    end,
+})
+secFarm:AddToggle("FarmBots", {
+    Text = "Farm bots (fake players)",
+    Default = true,
+    Tooltip = "Walk to and kill the map's fake-player bots. They respawn, drop loot, and pay hearts + cash + killpoints per kill (60 s cooldown per bot).",
+})
+secFarm:AddToggle("FarmMobs", {
+    Text = "Farm mobs (skeletons, zombies)",
+    Default = true,
+    Tooltip = "Also walk to and kill mobs. They rank below bots (mobs only drop presents) but are never ignored. The Grinch is ALWAYS excluded and avoided — its slam does 70 damage.",
+})
+secFarm:AddToggle("FarmLoot", {
+    Text = "Pick up loot off the ground",
+    Default = true,
+    Tooltip = "Walks over high-value drops on the ground — golden/enchanted apples, any netherite piece, any enchant book, any key, epic gifts, vouchers, hearts — and optionally medium-tier loot (diamond/iron gear, arrows, food).",
+})
+secFarm:AddDropdown("FarmLootTier", {
+    Text = "Loot tier",
+    Values = { high = "High only (apples, netherite, books, keys)", medium = "High + medium (diamond/iron, arrows, food)" },
+    Default = "high",
+    Tooltip = "What counts as worth the walk. High = always worth it. Medium adds common combat supplies.",
+    Callback = function(v) Farm.Config.LootTier = v end,
+})
+
+local secFarmThreat = TabFarm:AddSection("Threat & retreat")
+secFarmThreat:AddToggle("FarmThreatSkip", {
+    Text = "Never swing at dangerous players (threat skip)",
+    Default = true,
+    Tooltip = "The Kill Aura refuses to attack a player whose threat score is over the threshold below — every hit we take from someone out-kitting us is heart loss. Bots are never scored.",
+})
+secFarmThreat:AddSlider("FarmThreatMax", {
+    Text = "Threat retreat at",
+    Min = 10, Max = 200, Default = 40, Increment = 5,
+    Tooltip = "Score a player reaches that makes us retreat (and the aura refuse them). Damage we take from a real player counts x1.5, bots x0.5, mobs x0.4; scores decay over ~14 s. Players with 1.5x your hearts or 2x your kills also start with a small score.",
+})
+secFarmThreat:AddSlider("FarmDmgWindow", {
+    Text = "Damage burst retreat",
+    Min = 5, Max = 100, Default = 30, Increment = 5, Suffix = " dmg/5s",
+    Tooltip = "Retreat whenever you take this much damage within 5 s, no matter who from — the 'doing too much damage, run' rule.",
+})
+secFarmThreat:AddSlider("FarmRetreatSec", {
+    Text = "Retreat for",
+    Min = 1, Max = 10, Default = 4, Increment = 1, Suffix = "s",
+    Tooltip = "How long to run after a threat trigger before reassessing. Retreating runs away from the threat, or toward the spawn border if you are not tagged (tagged pursuers cannot follow you in).",
+})
+secFarmThreat:AddSlider("FarmMultiPlayers", {
+    Text = "Retreat when real players near",
+    Min = 2, Max = 5, Default = 2, Increment = 1,
+    Tooltip = "If this many real players are within 35 studs AND you took recent damage, retreat — never fight a group of real people. Bots do not count.",
+})
+
+local secFarmHeal = TabFarm:AddSection("Heal & repair")
+secFarmHeal:AddSlider("FarmGappleHP", {
+    Text = "Eat golden apple at HP",
+    Min = 20, Max = 80, Default = 45, Increment = 5, Suffix = "%",
+    Tooltip = "Below this HP a golden apple is eaten (off-hand bite, shield restored after) while backing away. Regular hunger is maintained by Auto Eat, which the farm forces on. If the server refuses bites while combat-tagged, the farm calibrates itself to only eat between fights.",
+})
+secFarmHeal:AddSlider("FarmRepairPct", {
+    Text = "Repair trip when a piece below",
+    Min = 5, Max = 60, Default = 25, Increment = 5, Suffix = "%",
+    Tooltip = "Any armor piece (or your held sword) under this durability% sends you to the Blacksmith NPC between fights. Uses the cash repair remote — never the Robux repair-all.",
+})
+secFarmHeal:AddSlider("FarmRepairBudget", {
+    Text = "Repair budget cap",
+    Min = 10, Max = 300, Default = 60, Increment = 5, Suffix = "$",
+    Tooltip = "Hard cash cap per session for repairs (your rule: never more than $60). The actual charge is read from the server per piece and counted against this.",
+})
+secFarmHeal:AddButton({
+    Text = "Repair now (walk to Blacksmith)",
+    Tooltip = "One repair trip right now if anything is damaged, regardless of the durability trigger.",
+    Callback = function()
+        if EZ.Flags.MasterEnable ~= true then
+            if log then log:Warn("Master is off") end
+            return
+        end
+        scanPerception()
+        local okRep, msg = doRepairSession()
+        if log then
+            if okRep then log:Info("Farm: " .. msg) else log:Warn("Farm: " .. msg) end
+        end
+    end,
+})
+
+local secFarmMisc = TabFarm:AddSection("Tuning")
+secFarmMisc:AddSlider("FarmRadius", {
+    Text = "Target search radius",
+    Min = 40, Max = 500, Default = 220, Increment = 10, Suffix = " studs",
+    Tooltip = "How far the brain looks for bots/mobs. Loot has its own radius below.",
+})
+secFarmMisc:AddSlider("FarmLootRadius", {
+    Text = "Loot search radius",
+    Min = 15, Max = 150, Default = 60, Increment = 5, Suffix = " studs",
+})
+secFarmMisc:AddToggle("FarmAFKIdle", {
+    Text = "AFK-park when nothing to do",
+    Default = true,
+    Tooltip = "When every bot is inside the 60 s reward cooldown and nothing is lootable, walk to the AFK zone (cash + chest keys tick there, no hunger drain) and stand until work reappears. While tagged it parks at the border instead.",
+})
+secFarmMisc:AddSlider("AuraMobBias", {
+    Text = "Mobs rank below humanoids by",
+    Min = 0, Max = 10, Default = 3, Increment = 0.5, Suffix = " studs",
+    Tooltip = "Kill-aura pick bias: a mob must be this much closer than a bot/player to win the swing. 0 = pure distance. Your rule: bots/players before mobs.",
+})
+secFarmMisc:AddSlider("FarmMobRange", {
+    Text = "Engage mobs only within",
+    Min = 10, Max = 120, Default = 50, Increment = 5, Suffix = " studs",
+    Tooltip = "Mobs only drop presents, so they are only worth killing when near. Bots are chased anywhere within the search radius; mobs beyond this distance are ignored.",
+})
+secFarmMisc:AddToggle("FarmLog", {
+    Text = "Log farm decisions",
+    Default = false,
+    Tooltip = "Threat hits, kills and their reward classification, loot picks, retreats. Off by default.",
+})
+
+local secFarmStatus = TabFarm:AddSection("Status")
+local farmStateP = secFarmStatus:AddParagraph({ Title = "Farm", Content = "-" })
+local farmTargetsP = secFarmStatus:AddParagraph({ Title = "Targets & Cooldowns", Content = "-" })
+local farmLootP = secFarmStatus:AddParagraph({ Title = "Loot & Threats", Content = "-" })
+local farmGearP = secFarmStatus:AddParagraph({ Title = "Gear", Content = "-" })
+
+task.spawn(function()
+    while RUNNING do
+        pcall(function()
+            local money = lp:GetAttribute("Money") or 0
+            if Farm.Stats.startedMoney == nil then Farm.Stats.startedMoney = money end
+            farmStateP:Set(string.format(
+                "State: %s\nDoing: %s\nKills: %d (%d paid, %d in cooldown-lock)\nMoney earned: +$%.1f (total $%.1f)\nLoot picked: %d   Gapples: %d   Retreats: %d\nRepairs: %d trips, $%.1f spent\nMaster: %s   Aura: %s   Speed: %s",
+                Farm.state, Farm.action,
+                Farm.Stats.kills, Farm.Stats.killsRewarded, Farm.Stats.killsLocked,
+                Farm.Stats.moneyEarned, money - (Farm.Stats.startedMoney or money),
+                Farm.Stats.lootPicked, Farm.Stats.gapples, Farm.Stats.retreats,
+                Farm.Stats.repairs, Farm.Stats.repairSpent,
+                EZ.Flags.MasterEnable == true and "ON" or "OFF",
+                EZ.Flags.KillAura == true and "ON" or "OFF",
+                EZ.Flags.SpeedHack == true and "x" .. tostring(EZ.Flags.SpeedMult or 2) or "normal"))
+
+            local t = {}
+            local locked = 0
+            for _, b in ipairs(Farm.view.bots) do
+                if b.cd > 0 then locked = locked + 1 end
+            end
+            for i, b in ipairs(Farm.view.bots) do
+                if i > 5 then break end
+                t[#t + 1] = string.format("%s %dm hp%d%s", b.name, math.floor(b.dist), b.hp,
+                    b.cd > 0 and string.format(" [lock %.0fs]", b.cd) or "")
+            end
+            local mobN = 0
+            for _, m in ipairs(Farm.view.mobs) do
+                if not m.grinch then mobN = mobN + 1 end
+            end
+            farmTargetsP:Set(string.format(
+                "Bots in range: %d (%d reward-locked)\nMobs in range: %d (grinch excluded)\n%s",
+                #Farm.view.bots, locked, mobN,
+                (#t > 0) and table.concat(t, "\n") or "none"))
+
+            local lt = {}
+            for i, d in ipairs(Farm.view.drops) do
+                if i > 4 then break end
+                lt[#lt + 1] = string.format("%s%s x%d %dm", d.glint and "ENCHANTED " or "", d.name, d.count, math.floor(d.dist))
+            end
+            local th = {}
+            for name, t2 in pairs(Farm.threat) do
+                if (t2.score or 0) > 3 then
+                    th[#th + 1] = string.format("%s: %.0f", name, t2.score)
+                end
+            end
+            table.sort(th)
+            farmLootP:Set(string.format(
+                "Drops worth walking: %d\n%s\nThreats: %s",
+                #Farm.view.drops,
+                (#lt > 0) and table.concat(lt, "\n") or "none",
+                (#th > 0) and table.concat(th, " | ") or "none"))
+
+            local parts = {}
+            for _, a in ipairs(Farm.view.armor) do
+                parts[#parts + 1] = string.format("%s %d%%", a.name, a.pct)
+            end
+            local smithL = smithLevel()
+            farmGearP:Set(string.format(
+                "%s\nRepair trigger: below %d%%   Budget: $%d (spent $%.1f)\nSmith discount: -%d%%   Money: $%.2f",
+                (#parts > 0) and table.concat(parts, " | ") or "no durability data",
+                Farm.Config.RepairPct, Farm.Config.RepairBudget, Farm.Stats.repairSpent,
+                smithL * 5, money))
+        end)
+        task.wait(0.5)
+    end
+end)
+end -- farm section function
+farmMain()
+
+----------------------------------------------------------------
 -- Final wiring (AFTER every element exists)
 ----------------------------------------------------------------
 pcall(function()
@@ -3222,6 +5063,13 @@ for _, pair in {
     { "ESPDistance", 250 }, { "AuraSkipFriends", true }, { "AuraCrit", true },
     { "AuraRange", 8.5 }, { "AuraCadence", 0.96 }, { "SpeedMult", 2 }, { "ProtectFriends", true },
     { "AutoEat", false }, { "EatThreshold", 17 }, { "EatPriority", "best" }, { "NoEatSlow", false },
+    { "EatCombat", true },
+    { "FarmBots", true }, { "FarmMobs", true }, { "FarmLoot", true },
+    { "FarmLootTier", "high" }, { "FarmThreatSkip", true }, { "FarmThreatMax", 40 },
+    { "FarmDmgWindow", 30 }, { "FarmRetreatSec", 4 }, { "FarmMultiPlayers", 2 },
+    { "FarmRadius", 220 }, { "FarmMobRange", 50 }, { "FarmLootRadius", 60 }, { "FarmGappleHP", 45 },
+    { "FarmRepairPct", 25 }, { "FarmRepairBudget", 60 }, { "FarmAFKIdle", true },
+    { "FarmEngagePlayers", false }, { "FarmLog", false }, { "AuraMobBias", 3 },
 } do
     if EZ.Flags[pair[1]] == nil then
         EZ.Flags[pair[1]] = pair[2]
@@ -3252,6 +5100,21 @@ Upgrades.Config.Targets = {}
 if EZ.Flags.UpgEnable == true then
     Upgrades.SetEnabled(true)
 end
+
+-- Farm brain: re-sync the engine config from the normalized flags (the
+-- engine reads some flags live; these copy into Farm.Config) and restore
+-- forced-on flags if a saved config left them off.
+Farm.Config.EngagePlayers = EZ.Flags.FarmEngagePlayers == true
+Farm.Config.Radius = tonumber(EZ.Flags.FarmRadius) or 220
+Farm.Config.LootRadius = tonumber(EZ.Flags.FarmLootRadius) or 60
+Farm.Config.LootTier = EZ.Flags.FarmLootTier or "high"
+Farm.Config.GappleHP = tonumber(EZ.Flags.FarmGappleHP) or 45
+Farm.Config.RepairPct = tonumber(EZ.Flags.FarmRepairPct) or 25
+Farm.Config.RepairBudget = tonumber(EZ.Flags.FarmRepairBudget) or 60
+Farm.Config.AFKWhenIdle = EZ.Flags.FarmAFKIdle ~= false
+Farm.Config.DmgWindow = tonumber(EZ.Flags.FarmDmgWindow) or 30
+Farm.Config.RetreatSec = tonumber(EZ.Flags.FarmRetreatSec) or 4
+Farm.Config.MultiPlayers = tonumber(EZ.Flags.FarmMultiPlayers) or 2
 
 radiusBlocks = math.min(tonumber(EZ.Flags.ReachBlocks) or 5, 6)
 
@@ -3297,6 +5160,22 @@ local function destroy()
     Eat.state = "idle"
     eatRestore()
     setNoEatSlow(false)
+    -- stop the farm brain: release the drive and disconnect kill watchers
+    Farm.state = "off"
+    pcall(function()
+        Movement.touchMove = nil
+        Movement.jumpHeld = false
+    end)
+    if Farm._eatWasAuto ~= nil then
+        EZ.Flags.AutoEat = Farm._eatWasAuto
+        Farm._eatWasAuto = nil
+    end
+    if Farm._killConns then
+        for c in pairs(Farm._killConns) do
+            pcall(function() c:Disconnect() end)
+        end
+        Farm._killConns = nil
+    end
     -- stop auto trash + restore any suppressed bin UI listeners
     pcall(function()
         if getgenv().__LS_AUTOTRASH_DESTROY then getgenv().__LS_AUTOTRASH_DESTROY() end
@@ -3357,5 +5236,7 @@ getgenv().__LS_MINEAURA_STATE = {
     Eat = Eat,
     Trash = Trash,
     Upgrades = Upgrades,
+    Bow = Bow,
+    Farm = Farm,
     handles = { master = masterHandle, fast = fastHandle, aura = auraHandle, whitelist = whitelistHandle },
 }
