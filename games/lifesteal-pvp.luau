@@ -1443,6 +1443,13 @@ if HitConfirm then
             -- shortly (most rejections are the 0.5 s victim invulnerability
             -- window — another attacker hit them, or our previous swing)
             Aura.retryAt = os.clock() + 0.35
+            if Eat.state == "eating" then
+                Aura.eatRejects = (Aura.eatRejects or 0) + 1
+                if Aura.eatRejects >= 3 then
+                    Aura.eatRefused = true
+                    if log then log:Warn("Aura: server rejects swings mid-eat - standing down for this bite") end
+                end
+            end
         else
             Aura.hits = Aura.hits + 1
             Aura.damage = Aura.damage + (tonumber(dmg) or 0)
@@ -1771,6 +1778,11 @@ secEat:AddSlider("EatThreshold", {
     Text = "Eat when food at or below",
     Min = 6, Max = 19, Default = 17, Increment = 1,
     Tooltip = "Eats the moment food reaches this value or lower — 19 keeps hunger at 19+ forever, 17 sits just under the regen floor (18+ regenerates hearts). The old build ate one point late (< instead of <=); fixed.",
+})
+secEat:AddToggle("AuraWhileEating", {
+    Text = "Keep swinging while eating (self-calibrating)",
+    Default = true,
+    Tooltip = "The old build paused the Kill Aura for the whole ~2 s bite. The game's own combat module does not block swings while eating (only click input does) and the server's rule was unverified - so the aura now swings straight through bites. If the server rejects mid-eat swings, 3 rejects in one bite stand the aura down until that bite ends, and it retries fresh on the next bite. Off = old always-pause behavior.",
 })
 secEat:AddToggle("EatCombat", {
     Text = "Eat while in combat (self-calibrating)",
@@ -2473,19 +2485,27 @@ task.spawn(function()
             end
             if lp:GetAttribute("GameMode") == "spectator" then return end
             if char:GetAttribute("Blocking") ~= nil then return end -- shield up: swings are refused
-            -- vanilla blocks attack input during an eat and the server's
-            -- behaviour for attacks mid-eat is unverified, so the aura waits
-            if Eat.state == "eating" or Eat.state == "swapin" then
+            -- AURA vs EATS: the old build paused every swing for the whole
+            -- ~2 s bite. The game's own Combat module does NOT block swings
+            -- while eating (only the click-input layer does) and the
+            -- server's rule was unverified - so the aura now swings straight
+            -- through bites (AuraWhileEating, default on). Calibration: if
+            -- the server rejects 3 swings in one bite, stand down until
+            -- that bite ends and retry fresh next bite.
+            local eatingNow = (Eat.state == "eating")
+                or (UseMod and UseMod.isEating and UseMod.isEating() == true)
+            if eatingNow and not Aura.lastEating then
+                Aura.eatRefused = false -- new bite: retry mid-eat swings
+                Aura.eatRejects = 0
+            end
+            Aura.lastEating = eatingNow
+            if eatingNow and (EZ.Flags.AuraWhileEating == false or Aura.eatRefused) then
                 Aura.current = nil
                 return
             end
             if Bow.state == "drawing" then
                 Aura.current = nil
                 return -- the main hand is drawing the bow
-            end
-            if UseMod and UseMod.isEating and UseMod.isEating() then
-                Aura.current = nil
-                return
             end
             -- sub-cooldown cadence: the server's chargeStep (Rules) grants
             -- FULL charge once elapsed + half a tick (0.025 s) reaches the
@@ -2615,6 +2635,16 @@ local function eatRestore()
     if not (Eat.swappedFrom and InvState) then return end
     local inv = InvState.inv
     local off = inv[OFFHAND]
+    if off == nil then
+        -- our swapped-in food is GONE (the user ate it themselves with a
+        -- held right-click) and the off-hand is empty: pull the displaced
+        -- item (their bow) straight back instead of stranding it in the bag
+        pcall(function() InvState.predictMove(Eat.swappedFrom, OFFHAND, nil) end)
+        Eat.swappedFrom = nil
+        Eat.displacedId = nil
+        Eat.swapInId = nil
+        return
+    end
     if off ~= nil and Eat.swapInId and off.i ~= Eat.swapInId then
         -- someone else's item is in the off-hand now — leave their layout alone
         Eat.swappedFrom = nil
@@ -2755,6 +2785,20 @@ task.spawn(function()
                 return
             end
             Eat.stuckSince = nil
+
+            -- never yank the off-hand while the player is actively using it:
+            -- a bow draw (Character.Drawing, the server-set draw timestamp)
+            -- or a HELD RIGHT CLICK means our swap would displace the drawn
+            -- item mid-use and strand it in the bag. Wait instead.
+            do
+                local UIS = game:GetService("UserInputService")
+                local charNow = lp.Character
+                local drawing = charNow and charNow:GetAttribute("Drawing") ~= nil
+                if drawing or UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton2) then
+                    Eat.lastError = "off-hand in use (draw / right-click) - waiting"
+                    return
+                end
+            end
 
             -- the threshold is "eat at or below this food value": 19 keeps
             -- hunger at 19+, never dropping to 18. (The old < check made a
@@ -5392,7 +5436,8 @@ for _, pair in {
     { "ESPDistance", 250 }, { "AuraSkipFriends", true }, { "AuraCrit", true },
     { "AuraRange", 8.5 }, { "AuraCadence", 0.96 }, { "SpeedMult", 2 }, { "ProtectFriends", true },
     { "AutoEat", false }, { "EatThreshold", 17 }, { "EatPriority", "best" }, { "NoEatSlow", false },
-    { "EatCombat", true }, { "TrashCombatDrop", true }, { "TrashAutoJunk", false },
+    { "EatCombat", true }, { "AuraWhileEating", true },
+    { "TrashCombatDrop", true }, { "TrashAutoJunk", false },
     { "TrashWhitelist", false }, { "TrashEnchDupes", false }, { "TrashScanEvery", 2 },
     { "FarmBots", true }, { "FarmMobs", true }, { "FarmLoot", true },
     { "FarmLootTier", "high" }, { "FarmThreatSkip", true }, { "FarmThreatMax", 40 },
