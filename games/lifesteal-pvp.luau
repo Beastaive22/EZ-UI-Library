@@ -2475,6 +2475,16 @@ local function isEatFood(def, id)
     return true
 end
 
+-- PRESSURE ALWAYS (user rule 2026-12-22): a swing KILLS the server's eat
+-- session (probe-verified live: Eating=true at 0.4s, the aura's swings
+-- cancelled it before Finish, zero consumption). The aura therefore never
+-- pauses for bites - the EAT waits instead: no bite starts while the aura
+-- is engaging (a swing within the last 2 s), and it fires the moment the
+-- pressure stops (target dead/out of reach/between fights).
+local function auraEngaged()
+    return os.clock() - (Aura.lastFire or 0) < 2
+end
+
 -- highest hunger value wins; a bigger stack breaks ties (fewer swaps)
 local function bestFoodSlot()
     if not (InvState and ItemsCfg) then return nil end
@@ -2613,7 +2623,9 @@ task.spawn(function()
                     Eat.wasEating = true
                 elseif Eat.startedAt and now - Eat.startedAt > 0.5 then
                     if Eat.wasEating then
-                        if (Eat.restarts or 0) < 2 then
+                        -- the fight resumed mid-bite (aura swinging again):
+                        -- restarts are pointless churn, restore immediately
+                        if not auraEngaged() and (Eat.restarts or 0) < 2 then
                             local it = offhandItem()
                             if it then
                                 Eat.restarts = (Eat.restarts or 0) + 1
@@ -2624,8 +2636,9 @@ task.spawn(function()
                                 return
                             end
                         end
-                        -- restarts exhausted: the food stays in the off-hand
-                        -- (the user may be eating it themselves) - verify path
+                        -- restarts exhausted or pressure resumed: the food
+                        -- stays in the off-hand (the user may be eating it
+                        -- themselves) - the verify path restores the bow
                         Eat.state = "verify"
                         Eat.verifyAt = now + 2.5
                         return
@@ -2737,6 +2750,14 @@ task.spawn(function()
             local threshold = tonumber(EZ.Flags.EatThreshold) or 17
             if foodStat() > threshold then
                 if Eat.swappedFrom then eatRestore() end
+                return
+            end
+
+            -- PRESSURE ALWAYS: no bite while the kill aura is engaging -
+            -- every swing kills the session, so starting one mid-fight is
+            -- pure churn (swap out, die, swap back). Wait for the gap.
+            if auraEngaged() then
+                Eat.lastError = "kill aura engaging - bite waits for a gap"
                 return
             end
 
@@ -4446,6 +4467,9 @@ end
 local function eatGappleNow()
     -- collision-safe with the auto-eat engine's own sessions
     if Eat.state ~= "idle" then return false, "eat engine busy" end
+    -- PRESSURE ALWAYS: a swing kills the bite (probe-verified) - never try
+    -- while the kill aura is engaging; the heal lands in the first gap
+    if auraEngaged() then return false, "kill aura engaging" end
     local UseMod
     pcall(function() UseMod = require(lp.PlayerScripts.VLClient.Modules.Use) end)
     if UseMod and UseMod.isEating and UseMod.isEating() then return false, "already eating" end
