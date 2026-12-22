@@ -115,17 +115,21 @@ local EatStartR = VLRemotes and find(VLRemotes, "EatStart", 5)
 local EatFinishR = VLRemotes and find(VLRemotes, "EatFinish", 5)
 local EatCancelR = VLRemotes and find(VLRemotes, "EatCancel", 5)
 ----------------------------------------------------------------
--- Auto Trash engine - integrated verbatim from
+-- Auto Trash engine v2 - re-integrated from
 -- "Downloads/Roblox Script Projects/LifeSteal PVP/auto-trash.luau"
--- (mechanics verified live 2026-12-20, see that file's header: bin-session
--- true delete via MenuCommand("bin") + BinQuick, invisible-window
--- suppression via getconnections, combat/HP gates, drop-mode boomerang
--- caveat). Service locals and `find` above are the module's own. Do not
--- edit the logic here - edit the source file and re-integrate.
+-- (2026-12-22 rewrite: the ticked junk list is the ONLY decision -
+-- no whitelist mode, no auto-junk, no rarity floor, no enchanted
+-- keep, no shield strip. Bin true-delete when calm; waits out the
+-- combat tag instead of dropping. Bulk guard now syncs the UI
+-- toggle. Mechanics re-verified live 2026-12-22, see the source
+-- file header for the full inventory/trash mechanics doc.)
+-- Service locals, find and VL above are the module's own.
+-- Do not edit the logic here - edit the source file and re-integrate.
 ----------------------------------------------------------------
 ----------------------------------------------------------------
--- Engine (no UI beyond Trash.OnEvent)
+-- Engine
 ----------------------------------------------------------------
+
 -- replace a previous load of this engine (crashed or superseded)
 if getgenv().__LS_AUTOTRASH_LOADED then
     pcall(function() getgenv().__LS_AUTOTRASH_DESTROY() end)
@@ -145,26 +149,16 @@ local BinClose = Net and Net.get and Net.get("BinClose")
 
 local Trash = {
     Config = {
-        Enabled = false,     -- master switch (SetEnabled writes this)
-        Mode = "bin",        -- "bin" = silent true-delete (default) | "drop" = ground (boomerangs if you stand still)
-        DropWhileInCombat = false, -- legacy flag, honored as a fallback enable
-        CombatFallback = true, -- combat-tagged sweeps fall back to drop mode: the
-                               -- server force-closes every bin session on the tag,
-                               -- so bin can NEVER work mid-fight (verified live)
-        CombatMaxPerSweep = 20,  -- max items per drop burst
-        WhitelistMode = false,   -- throw EVERYTHING not on the keep-list (inverse of junk rules)
-        ThrowEnchantedDupes = false, -- whitelist mode: enchanted copies are trash too
+        Enabled = false,
+        DropWhileTagged = false, -- opt-in: drop junk on the ground while combat-tagged
+                                 -- (boomerangs back if you stand still - see header)
         ScanEvery = 2,           -- seconds between full-inventory scans
-        CombatHoldUntil = 0,     -- pause the combat fallback when drops are refused too
-        BulkGuardMax = 15,       -- stop auto trash after this many disposals/60s (0 = off)
-        AutoJunk = false,    -- smart mode: the engine decides junk itself (no lists)
-        Cooldown = 30,       -- seconds between automatic sweeps
-        MinHealthPct = 30,   -- skip while below this HP
-        MaxPerSweep = 20,    -- disposal cap per sweep
-        Gap = 0.6,           -- min seconds between fires (verify window; lag-safe)
+        MaxPerSweep = 40,        -- bin deletes per sweep (a full bag needs ~27)
+        DropCap = 12,            -- ground drops per tagged sweep (loot scatter cap)
         IncludeHotbar = false,
-        KeepEnchanted = true,
-        MaxRarity = "common",
+        MinHealthPct = 0,        -- bin mode has no window; HP gate off by default
+        BulkGuardMax = 40,       -- verified disposals/60s backstop (0 = off)
+        KeepEnchanted = true,    -- enchanted items are NEVER auto-trashed while on
         JunkIds = { cobble = true },
         JunkCategories = {},
     },
@@ -172,18 +166,13 @@ local Trash = {
         swept = 0, trashed = 0, fired = 0, denied = 0, aborts = 0,
         combatDrops = 0,
         lastSweep = "-", lastError = "",
-        items = {}, -- [itemId] = lifetime count trashed
+        items = {},           -- [itemId] = lifetime count disposed
         recentlyDropped = {}, -- [itemId] = os.clock() of the last drop (boomerang skip)
     },
     OnEvent = nil,
+    _uiSync = nil,
     _loop = nil,
 }
-
-local RARITY_RANK = { starter = 0, common = 1, uncommon = 2, rare = 3, epic = 4, ["end"] = 5 }
-
-local function rarityRank(r)
-    return RARITY_RANK[r] or 99 -- unknown rarity = keep
-end
 
 local function combatTagged()
     local now = workspace:GetServerTimeNow()
@@ -201,16 +190,22 @@ local function healthPct()
     return hum.Health / math.max(1, hum.MaxHealth) * 100
 end
 
+local function eatingNow()
+    local char = lp.Character
+    if char and char:GetAttribute("Eating") then return true end
+    return false
+end
+
+-- THE decision. Ticked id or ticked category = junk. Everything else in the
+-- bag is kept. Hard keeps (not configurable): noDrop (starter kit) and
+-- unknown defs. ENCHANTED items are kept unless KeepEnchanted is explicitly
+-- turned off in the UI - the 2026-12-22 incidents: enchanted gear must
+-- never be deleted just because its id is ticked as junk.
 local function junkReason(entry, def)
-    if not (entry and def) then return nil end -- unknown items are kept
+    if not (entry and def) then return nil end
     if def.noDrop then return nil end
     if Trash.Config.KeepEnchanted ~= false and entry.e and next(entry.e) ~= nil then
         return nil
-    end
-    local floor = Trash.Config.MaxRarity
-    if floor and floor ~= "any" then
-        local fr = RARITY_RANK[floor]
-        if fr and rarityRank(def.rarity) > fr then return nil end
     end
     if Trash.Config.JunkIds and Trash.Config.JunkIds[entry.i] then return "id" end
     if Trash.Config.JunkCategories and def.category
@@ -225,9 +220,6 @@ function Trash.ItemName(id)
     return (def and def.name) or id
 end
 
--- display-name <-> id mapping for the dropdown (all 82 Items.Defs entries,
--- names verified unique live 2026-12-20). LabelsToIds also accepts raw ids
--- so an older saved config that stored ids keeps working.
 local LabelToId
 local function labelMap()
     if not LabelToId and Items and Items.Defs then
@@ -242,7 +234,7 @@ end
 function Trash.IdFromLabel(label)
     local m = labelMap()
     if m and m[label] then return m[label] end
-    if Items and Items.Defs and Items.Defs[label] then return label end -- already an id
+    if Items and Items.Defs and Items.Defs[label] then return label end
     return nil
 end
 
@@ -256,7 +248,6 @@ function Trash.LabelsToIds(selection)
     return out
 end
 
--- every item in the game as display names (dropdown-ready, searchable)
 function Trash.AllItemOptions()
     local out = {}
     if Items and Items.Defs then
@@ -281,151 +272,6 @@ function Trash.BagOptions()
     return out
 end
 
-----------------------------------------------------------------
--- SMART AUTO JUNK: reads the inventory and decides itself - no lists.
--- KEEPS: equipped armor (37-40), off-hand (41), hotbar (1-9), noDrop items,
---        ALL food (the auto-eat supply), books, keys, apples, gifts,
---        hearts, vouchers, buckets/shields (misc), anything epic/end
---        rarity, netherite-tier gear, and ENCHANTED items.
--- TRASHES: placeable blocks, plain duplicate copies beyond the first,
---          and gear that is a lower tier than the best of its own kind
---          you carry or wear (an iron sword while you have diamond+).
-local TIER_RANK = { starter = 1, mid = 2, ["end"] = 3 }
-local KIND_PREFIXES = { "netherite_", "diamond_", "crystal_", "lifesteal_", "iron_", "stone_", "wooden_", "golden_" }
-
-local function itemKind(id)
-    for _, p in ipairs(KIND_PREFIXES) do
-        if id:sub(1, #p) == p then return id:sub(#p + 1) end
-    end
-    return id
-end
-
-local function autoJunkProtected(id, def, e)
-    if not def then return true end -- unknown items are never auto-trashed
-    if def.noDrop then return true end
-    if def.food then return true end -- the auto-eat supply
-    if def.category == "misc" or def.category == "book" then return true end
-    if def.rarity == "epic" or def.rarity == "end" then return true end
-    if id:sub(1, 10) == "netherite_" then return true end
-    if id:find("key", 1, true) or id:find("apple", 1, true) or id:find("gift", 1, true)
-        or id:find("heart", 1, true) or id:find("voucher", 1, true) then return true end
-    if e.e and next(e.e) ~= nil then return true end -- enchanted = keep (user rule)
-    return false
-end
-
-function Trash.AutoJunkList()
-    local out = {}
-    if not (State and Items and Items.Defs and State.inv) then return out end
-    local inv = State.inv
-    local byId, ordered = {}, {}
-    for slot = 10, 36 do
-        local e = inv[slot]
-        if e and type(e.i) == "string" then
-            byId[e.i] = byId[e.i] or {}
-            table.insert(byId[e.i], slot)
-            ordered[#ordered + 1] = { slot = slot, e = e }
-        end
-    end
-    -- best tier per gear kind (bag + held weapon + worn armor)
-    local bestTier = {}
-    local function consider(id)
-        local def = id and Items.Defs[id]
-        local rank = def and TIER_RANK[def.tier]
-        if rank then
-            local kind = itemKind(id)
-            if rank > (bestTier[kind] or 0) then bestTier[kind] = rank end
-        end
-    end
-    pcall(function()
-        local held = State.held and State.held()
-        if held and held.i then consider(held.i) end
-    end)
-    for _, a in ipairs({ 37, 38, 39, 40 }) do
-        local e = inv[a]
-        if e then consider(e.i) end
-    end
-    for _, rec in ipairs(ordered) do consider(rec.e.i) end
-    -- classify
-    for _, rec in ipairs(ordered) do
-        local slot, e = rec.slot, rec.e
-        local id = e.i
-        local def = Items.Defs[id]
-        if not autoJunkProtected(id, def, e) then
-            if def.category == "block" then
-                out[#out + 1] = { slot = slot, id = id, n = tonumber(e.n) or 1,
-                    name = def.name or id, why = "block" }
-            else
-                local copies = byId[id] or {}
-                local keepSlot = copies[1] or slot
-                for _, c in ipairs(copies) do
-                    local ce = inv[c]
-                    if ce and (ce.d or math.huge) > ((inv[keepSlot] and inv[keepSlot].d) or math.huge) then
-                        keepSlot = c
-                    end
-                end
-                if #copies > 1 and slot ~= keepSlot then
-                    out[#out + 1] = { slot = slot, id = id, n = tonumber(e.n) or 1,
-                        name = def.name or id, why = "duplicate (x" .. #copies .. ")" }
-                else
-                    local rank = TIER_RANK[def.tier]
-                    local kind = itemKind(id)
-                    local best = bestTier[kind] or 0
-                    if rank and best > rank then
-                        out[#out + 1] = { slot = slot, id = id, n = tonumber(e.n) or 1,
-                            name = def.name or id,
-                            why = "downgrade (" .. tostring(def.tier) .. " < "
-                                .. (best == 3 and "end" or best == 2 and "mid" or "starter") .. ")" }
-                    end
-                end
-            end
-        end
-    end
-    return out
-end
-
--- WHITELIST MODE: the inverse of the junk rules. Everything in the bag
--- that is not on the keep-list gets thrown. Keeps (hard, not configurable):
---   * hotbar 1-9 / armor 37-40 / offhand 41 (slots, structurally)
---   * noDrop items, ALL food (auto-eat supply), books, misc (keys,
---     buckets, shields, vouchers), epic/end rarity, netherite_, crystal_
--- Configurable: enchanted copies (ThrowEnchantedDupes, default keep).
-function Trash.WhitelistList()
-    local out = {}
-    if not (State and Items and Items.Defs and State.inv) then return out end
-    local inv = State.inv
-    for slot = 10, 36 do
-        local e = inv[slot]
-        local def = e and Items.Defs[e.i]
-        if e and type(e.i) == "string" and def and not def.noDrop then
-            local id = e.i
-            local kept = nil
-            if def.food then kept = "food"
-            elseif def.category == "book" or def.category == "misc" then kept = def.category
-            elseif def.rarity == "epic" or def.rarity == "end" then kept = "rarity"
-            elseif id:sub(1, 10) == "netherite_" then kept = "netherite"
-            elseif id:sub(1, 8) == "crystal_" then kept = "crystal"
-            elseif id:find("key", 1, true) or id:find("apple", 1, true)
-                or id:find("gift", 1, true) or id:find("heart", 1, true)
-                or id:find("voucher", 1, true) then kept = "loot"
-            elseif e.e and next(e.e) ~= nil and not Trash.Config.ThrowEnchantedDupes then
-                kept = "enchanted"
-            end
-            if not kept then
-                out[#out + 1] = { slot = slot, id = id, n = tonumber(e.n) or 1,
-                    name = def.name or id, why = "not whitelisted" }
-            end
-        end
-    end
-    return out
-end
-
--- the list the active mode would dispose right now
-function Trash.PendingList()
-    if Trash.Config.WhitelistMode then return Trash.WhitelistList() end
-    if Trash.Config.AutoJunk then return Trash.AutoJunkList() end
-    return Trash.Preview()
-end
-
 function Trash.Preview()
     local out = {}
     if not (State and Items) then return out end
@@ -446,7 +292,7 @@ function Trash.Preview()
 end
 
 ----------------------------------------------------------------
--- Bin session: invisible (no window ever renders) + combat-safe
+-- Bin session: invisible (no window ever renders)
 ----------------------------------------------------------------
 local Suppressed = {}
 
@@ -477,18 +323,18 @@ local function openBinSession()
     if not (MenuCommand and BinOpen and BinQuick and BinClose) then
         return nil, "remotes missing"
     end
-    if combatTagged() then return nil, "combat-tagged" end
-    -- stale-session recovery: a session the server force-closed can leave
-    -- State.bin.open stuck true client-side, which used to fail EVERY later
-    -- sweep with "a bin window is already open" until reload. Close it.
+    -- stale-session recovery vs manual-bin respect: if State.bin.open is
+    -- true, close ONCE and re-check. If it clears, it was a stale mirror of
+    -- a server force-closed session; if it stays open, a REAL session is
+    -- live (probably the user's own manual bin) - never force-close that.
     if State and State.bin and State.bin.open then
         pcall(function() BinClose:FireServer() end)
         local tStale = os.clock()
-        while State and State.bin and State.bin.open and os.clock() - tStale < 1.5 do
+        while State and State.bin and State.bin.open and os.clock() - tStale < 1 do
             task.wait(0.1)
         end
         if State and State.bin and State.bin.open then
-            return nil, "bin stuck open — could not clear it"
+            return nil, "a bin session is already open (manual bin?)"
         end
     end
 
@@ -502,12 +348,18 @@ local function openBinSession()
         closedByServer = true
     end)
 
-    local ok = pcall(function() MenuCommand:InvokeServer("bin") end)
+    -- the invoke runs DETACHED: a RemoteFunction that never replies (server
+    -- lag spike) would otherwise hang the sweep loop forever on this yield
+    -- (2026-12-22: the whole loop was found suspended exactly here). The
+    -- session state comes from the BinOpen event below, not from the return.
+    task.spawn(function()
+        pcall(function() MenuCommand:InvokeServer("bin") end)
+    end)
     local t0 = os.clock()
     while sessionPayload == nil and not closedByServer and os.clock() - t0 < 8 do
         if combatTagged() then closedByServer = true end
         -- lag: our BinOpen probe may miss the event while the session is
-        -- real — the State module's own mirror is the truth
+        -- real - the State module's own mirror is the truth
         if State and State.bin and State.bin.open then sessionPayload = sessionPayload or {} end
         task.wait(0.1)
     end
@@ -534,34 +386,26 @@ local function openBinSession()
 end
 
 local function sweepSlotList(list, modeOverride)
-    -- which fires an item: bin mode = BinQuick (delete, needs session);
-    -- drop mode = State.drop (the game's own throw-out, no session).
-    -- modeOverride lets SweepOnce fall back to drop while combat-tagged.
-    local mode = modeOverride or Trash.Config.Mode
+    -- bin = BinQuick true delete (needs a session); drop = State.drop
+    local mode = modeOverride or "bin"
     local useBin = mode ~= "drop"
     if not useBin and not (State and State.drop) then
-        return false, "drop mode unavailable (State missing)"
+        return false, "drop mode unavailable (State missing)", 0
     end
 
     local session = nil
     if useBin then
         local err
         session, err = openBinSession()
-        if not session then return false, err end
+        if not session then return false, err, 0 end
     end
 
-    local cap
-    if useBin then
-        cap = tonumber(Trash.Config.MaxPerSweep) or 12
-    else
-        cap = tonumber(Trash.Config.CombatMaxPerSweep) or (tonumber(Trash.Config.MaxPerSweep) or 6)
-    end
+    local cap = useBin and (tonumber(Trash.Config.MaxPerSweep) or 40)
+        or (tonumber(Trash.Config.DropCap) or 12)
 
-    -- BURST FIRING: fire the whole list with tiny spacing (no per-item
-    -- verify wait - that serialized everything and made sweeps feel dead),
-    -- then ONE reconcile window at the end counts what the server actually
-    -- accepted. Refused items simply stay in the bag and the next scan
-    -- (ScanEvery, default 2 s) re-throws them.
+    -- burst firing: fire the whole list with tiny spacing, then ONE
+    -- reconcile window counts what the server actually accepted. Refused
+    -- stacks stay in the bag and the next scan re-throws them.
     local trashed, attempted = 0, 0
     local spacing = useBin and 0.12 or 0.1
     local fired = {}
@@ -575,8 +419,7 @@ local function sweepSlotList(list, modeOverride)
         if entry and entry.i == j.id then
             if not useBin then
                 -- drop boomerang: the server re-picks your own drops up
-                -- within ~6 s while you stand still, so a parked scan would
-                -- drop the same stack forever. Skip what came back recently.
+                -- while you stand still; skip what came home recently
                 local lastDrop = Trash.Stats.recentlyDropped[j.id]
                 if lastDrop and os.clock() - lastDrop < 45 then
                     continue
@@ -595,7 +438,6 @@ local function sweepSlotList(list, modeOverride)
         end
     end
 
-    -- one reconcile window for the whole burst
     local t1 = os.clock()
     while os.clock() - t1 < 0.9 do
         task.wait(0.1)
@@ -621,85 +463,59 @@ local function sweepSlotList(list, modeOverride)
     end
     Trash.Stats.trashed = Trash.Stats.trashed + trashed
     return trashed > 0, string.format("%d %s (%d attempted)", trashed,
-        mode == "drop" and "dropped" or "trashed", attempted), trashed
+        mode == "drop" and "dropped" or "trashed", attempted), trashed, attempted
+end
+
+-- deduped event reporting: idle gates log once per state change, not every
+-- 2 s scan (the activity log stays readable)
+local function report(ok, msg)
+    if ok then
+        Trash._lastWarn = nil
+        if Trash.OnEvent then pcall(Trash.OnEvent, "sweep", msg) end
+        return true, msg
+    end
+    if msg == Trash._lastWarn then return false, msg end
+    Trash._lastWarn = msg
+    if Trash.OnEvent then pcall(Trash.OnEvent, "warn", msg) end
+    return false, msg
 end
 
 function Trash.SweepOnce()
-    -- COMBAT RULE: the server force-closes every bin session the moment you
-    -- are combat-tagged, so bin mode can never dispose anything mid-fight.
-    -- The fallback (CombatFallback, default on) switches tagged sweeps to
-    -- drop mode (State.drop — no session, no window) until the tag clears,
-    -- then normal bin sweeps true-delete what the boomerang brought back.
-    local mode = Trash.Config.Mode
+    if not (State and Items) then return report(false, "State/Items missing") end
     local tagged = combatTagged()
-    if tagged and mode ~= "drop" then
-        local allow = Trash.Config.CombatFallback ~= false
-            or Trash.Config.DropWhileInCombat == true
-        if not allow or os.clock() < (Trash.Config.CombatHoldUntil or 0) then
-            return false, "combat-tagged (bin locked by the server)"
+    local mode = "bin"
+    if tagged then
+        if Trash.Config.DropWhileTagged and os.clock() >= (Trash.Config.CombatHoldUntil or 0) then
+            mode = "drop"
+            Trash.Stats.combatDrops = (Trash.Stats.combatDrops or 0) + 1
+        else
+            return report(false, "bin locked: combat-tagged - waiting for calm")
         end
-        mode = "drop"
-        Trash.Stats.combatDrops = (Trash.Stats.combatDrops or 0) + 1
     end
+    if eatingNow() then return report(false, "eating - sweep skipped") end
     local hpFloor = tonumber(Trash.Config.MinHealthPct) or 0
-    if healthPct() < hpFloor then
-        return false, string.format("hp below %d%% — skipped", hpFloor)
+    if hpFloor > 0 and healthPct() < hpFloor then
+        return report(false, string.format("hp below %d%% - skipped", hpFloor))
     end
-    local junk = Trash.PendingList()
+    local junk = Trash.Preview()
     if #junk == 0 then
-        if Trash.Config.AutoJunk then
-            return false, "nothing looks like junk (auto junk)"
-        end
-        -- near-miss diagnosis: items that match the id/category rules but
-        -- were kept by the rarity floor or the enchanted-keep rule — the
-        -- silent-filter trap that made trash look "broken" twice now
-        local keptRarity, keptEnch = 0, 0
-        if State and Items then
-            local first = Trash.Config.IncludeHotbar and 1 or 10
-            local floorRank = RARITY_RANK[Trash.Config.MaxRarity or "common"]
-            for slot = first, 36 do
-                local e = State.inv[slot]
-                local def = e and Items.Defs[e.i]
-                if e and def and not def.noDrop then
-                    local idMatch = (Trash.Config.JunkIds and Trash.Config.JunkIds[e.i] == true)
-                        or (Trash.Config.JunkCategories and def.category
-                            and Trash.Config.JunkCategories[def.category] == true)
-                    if idMatch then
-                        if Trash.Config.KeepEnchanted ~= false and e.e and next(e.e) ~= nil then
-                            keptEnch = keptEnch + 1
-                        elseif floorRank and rarityRank(def.rarity) > floorRank then
-                            keptRarity = keptRarity + 1
-                        end
-                    end
-                end
-            end
-        end
-        if keptRarity + keptEnch > 0 then
-            return false, string.format(
-                "nothing trashed: %d id-matches kept by filters (rarity floor: %d, enchanted: %d) — set 'Only trash rarity up to' = any and untick 'Never trash enchanted'",
-                keptRarity + keptEnch, keptRarity, keptEnch)
-        end
-        return false, "nothing matches the junk rules"
+        return report(false, "nothing in the bag matches the junk list")
     end
-    local cap
-    if mode == "drop" then
-        cap = tonumber(Trash.Config.CombatMaxPerSweep) or (tonumber(Trash.Config.MaxPerSweep) or 6)
-    else
-        cap = tonumber(Trash.Config.MaxPerSweep) or 12
-    end
+    local cap = mode == "drop" and (tonumber(Trash.Config.DropCap) or 12)
+        or (tonumber(Trash.Config.MaxPerSweep) or 40)
     if #junk > cap then
         local trimmed = {}
         for i = 1, cap do trimmed[i] = junk[i] end
         junk = trimmed
     end
-    local ok, msg, count = sweepSlotList(junk, mode)
+    local ok, msg, count, attempted = sweepSlotList(junk, mode)
     Trash.Stats.swept = Trash.Stats.swept + 1
     Trash.Stats.lastSweep = msg
-    -- BULK CIRCUIT BREAKER: a rules mistake must never silently empty the
-    -- bag. If too many items are disposed inside one minute, stop the
-    -- engine and say so loudly — re-enable from the Trash tab.
+    -- BULK CIRCUIT BREAKER: counts VERIFIED disposals only. When it trips,
+    -- the toggle checkbox is synced OFF via Trash._uiSync - the v1 bug was
+    -- the engine dying silently while the UI still showed "on".
     if (tonumber(count) or 0) > 0 then
-        local bulkMax = tonumber(Trash.Config.BulkGuardMax) or 15
+        local bulkMax = tonumber(Trash.Config.BulkGuardMax) or 40
         if bulkMax > 0 then
             Trash.Stats.bulk = Trash.Stats.bulk or {}
             local bw = Trash.Stats.bulk
@@ -709,34 +525,35 @@ function Trash.SweepOnce()
             end
             for _ = 1, count do bw[#bw + 1] = nowClock end
             if #bw >= bulkMax then
-                Trash.SetEnabled(false)
                 Trash.Stats.bulk = {}
-                if Trash.OnEvent then
-                    pcall(Trash.OnEvent, "warn", "BULK GUARD: " .. tostring(bulkMax)
-                        .. "+ items disposed in 60s — auto trash STOPPED. Check the rules, re-enable it in the Trash tab.")
-                end
+                local guardMsg = string.format(
+                    "BULK GUARD: %d+ items disposed in 60s - auto trash STOPPED. Check the junk list, re-enable it in the Trash tab.",
+                    bulkMax)
+                if Trash.OnEvent then pcall(Trash.OnEvent, "warn", guardMsg) end
+                Trash.SetEnabled(false)
+                return false, guardMsg
             end
         end
     end
-    -- combat-drop calibration: two consecutive all-denied tagged sweeps
-    -- probably mean the server refuses drops mid-combat too — pause the
-    -- fallback for 60 s instead of spamming refused InvDrops
+    -- combat-drop calibration: two consecutive all-denied tagged DROP sweeps
+    -- (attempted > 0, nothing stayed gone) mean the server refuses drops
+    -- mid-combat too - pause the fallback instead of spamming refused fires
     if tagged and mode == "drop" then
-        if ok then
+        if (tonumber(count) or 0) > 0 then
             Trash._combatDropFails = 0
-        else
+        elseif (tonumber(attempted) or 0) > 0 then
             Trash._combatDropFails = (Trash._combatDropFails or 0) + 1
             if Trash._combatDropFails >= 2 then
                 Trash._combatDropFails = 0
                 Trash.Config.CombatHoldUntil = os.clock() + 60
                 if Trash.OnEvent then
-                    pcall(Trash.OnEvent, "warn", "server refuses drops while combat-tagged — pausing fallback 60s")
+                    pcall(Trash.OnEvent, "warn",
+                        "server refuses drops while combat-tagged - pausing fallback 60s")
                 end
             end
         end
     end
-    if Trash.OnEvent then pcall(Trash.OnEvent, ok and "sweep" or "warn", msg) end
-    return ok, msg
+    return report(ok, msg)
 end
 
 function Trash.SweepSlots(slots)
@@ -759,19 +576,25 @@ function Trash.SweepSlots(slots)
 end
 
 function Trash.SetEnabled(v)
-    Trash.Config.Enabled = v == true
+    v = (v == true)
+    -- idempotence is load-bearing: the EZ toggle's Set() ALWAYS fires its
+    -- callback (Library.lua toggle:Set has no silent flag), so _uiSync ->
+    -- Set -> Callback -> SetEnabled would recurse forever without this
+    -- early return (observed: C stack overflow, loop thread born suspended)
+    if Trash.Config.Enabled == v and (not v or Trash._loop) then return end
+    Trash.Config.Enabled = v
     if Trash.OnEvent then
         pcall(Trash.OnEvent, "state", Trash.Config.Enabled and "enabled" or "disabled")
     end
+    if Trash._uiSync then pcall(Trash._uiSync, Trash.Config.Enabled) end
     if Trash.Config.Enabled and not Trash._loop then
         Trash._loop = task.spawn(function()
             while Trash.Config.Enabled do
+                Trash._loopBeat = os.clock() -- liveness probe for external checks
                 local okSweep, msg = pcall(Trash.SweepOnce)
                 if not okSweep then
                     Trash.Stats.lastError = tostring(msg)
-                    if Trash.OnEvent then pcall(Trash.OnEvent, "warn", msg) end
                 end
-                -- full-inventory scan cadence: ScanEvery seconds (default 2)
                 local left = math.clamp(tonumber(Trash.Config.ScanEvery) or 2, 0.5, 60)
                 while left > 0 and Trash.Config.Enabled do
                     local step = math.min(left, 0.25)
@@ -790,7 +613,6 @@ getgenv().__LS_AUTOTRASH_DESTROY = function()
     pcall(function() Trash.SetEnabled(false) end)
     pcall(function() Trash.ForceRestore() end)
 end
-
 
 -- Grid math: cell = floor((world - origin) / BlockSize). The origin and
 -- block size come from the game's own Game config so a map change cannot
@@ -1607,22 +1429,18 @@ local secLog = TabStatus:AddSection("Activity")
 log = secLog:AddLog({ Height = 120, MaxLines = 60 })
 log:Info("LifeSteal Mine Aura loaded")
 
--- Auto Trash event feed -> the activity log. The engine's sweep loop
--- reports "nothing matches" every Cooldown while idling; that one is
--- skipped here so the log stays readable (the Session panel still shows it).
+-- Auto Trash event feed -> the activity log. The engine dedupes its idle
+-- gates itself (a repeated warn only logs on state change), so no extra
+-- filtering is needed here beyond the noise gate below.
 local TrashNote, TrashNoteAt = "-", 0
 Trash.OnEvent = function(kind, text)
     text = tostring(text)
-    -- a GATED attempt (combat / eat swap / hp floor) never touched the
-    -- server, so retry quickly: the engine re-reads Config.Cooldown every
-    -- cycle and clamps to a 5 s floor. Real sweeps restore the full wait.
-    -- (the old Cooldown hack is gone: scans now run every ScanEvery s)
     if kind == "warn" then
         TrashNote, TrashNoteAt = text, os.clock()
-        if text ~= "nothing matches the junk rules" then
+        if text ~= "nothing in the bag matches the junk list" then
             log:Warn("Trash: " .. text)
         end
-    elseif text ~= "nothing matches the junk rules" then
+    elseif text ~= "nothing in the bag matches the junk list" then
         log:Info("Trash: " .. text)
     end
 end
@@ -1631,7 +1449,7 @@ end
 -- length of every bite, and a trash sweep scanning the bag would BinQuick
 -- it — three shields were lost exactly this way before this guard. Skip
 -- sweeps while an eat swap is out or an eat cycle is running; the swap
--- restores within ~2 s and the loop retries after its Cooldown.
+-- restores within ~2 s and the loop retries on the next scan.
 do
     local origSweep = Trash.SweepOnce
     Trash.SweepOnce = function()
@@ -1842,12 +1660,17 @@ local trashHandle
 trashHandle = secTrash:AddToggle("TrashEnable", {
     Text = "Auto trash junk",
     Default = false,
-    Tooltip = "Silently deletes junk from the bag through the game's own trash-bin session. The bin window never appears, it never runs while combat-tagged or below the HP floor, and hotbar/armor are never touched.",
-    Callback = function(v) Trash.SetEnabled(v) end,
+    Tooltip = "Every few seconds the bag is scanned and EVERYTHING you ticked in the junk list below is deleted through the game's own trash-bin session: permanently, nothing on the ground, no window ever appears. Runs only while you are NOT combat-tagged (the server refuses the bin during a fight); the moment the tag clears, your list is flushed within one scan. Hotbar is protected unless you tick the option below; armor and off-hand are never touched.",
+    Callback = function(v)
+        -- reentrancy guard: EZ's toggle Set() always fires this callback,
+        -- including programmatic sets from the engine's own UI sync
+        if Trash._syncingUI then return end
+        Trash.SetEnabled(v)
+    end,
 })
 secTrash:AddButton({
     Text = "Trash once now",
-    Tooltip = "One rules-based pass right now (same safety gates).",
+    Tooltip = "One pass right now (same safety gates).",
     Callback = function()
         local ok, msg = Trash.SweepOnce()
         if log then
@@ -1857,56 +1680,30 @@ secTrash:AddButton({
 })
 secTrash:AddButton({
     Text = "Preview junk (no deletes)",
-    Tooltip = "Lists exactly what a pass would trash with the current rules.",
+    Tooltip = "Lists exactly what a pass would delete with the current junk list.",
     Callback = function()
         local n = 0
         for _, j in ipairs(Trash.Preview()) do
             n = n + 1
             if log then log:Info(string.format("Trash: would delete slot %d - %s x%d", j.slot, j.name, j.n)) end
         end
-        if n == 0 and log then log:Info("Trash: nothing matches the rules right now") end
+        if n == 0 and log then log:Info("Trash: nothing matches the junk list right now") end
     end,
 })
-
-secTrash:AddToggle("TrashWhitelist", {
-    Text = "WHITELIST MODE (throw everything not kept)",
-    Default = false,
-    Tooltip = "The inverse of the junk lists: every 2 s the whole bag is scanned and ANYTHING not on the keep-list is thrown out on the spot. Always kept: hotbar/armor/off-hand slots, noDrop items, ALL food (auto-eat supply), books, keys, buckets/shields/vouchers, epic+end rarity, netherite and crystal gear. Plain diamond/iron dupes and blocks are thrown instantly - combat or not (drop path in combat, true-delete bin when calm). Tick 'Throw enchanted dupes too' if enchanted copies should go as well.",
-    Callback = function(v) Trash.Config.WhitelistMode = v end,
-})
-secTrash:AddToggle("TrashEnchDupes", {
-    Text = "Whitelist: throw enchanted dupes too",
-    Default = false,
-    Tooltip = "Off (default) = enchanted items are always kept, even duplicates. On = in whitelist mode, enchanted copies of gear also get thrown - only your first/best-of stays protected by the other keeps.",
-    Callback = function(v) Trash.Config.ThrowEnchantedDupes = v end,
-})
 secTrash:AddSlider("TrashScanEvery", {
-    Text = "Scan inventory every",
+    Text = "Scan bag every",
     Min = 1, Max = 30, Default = 2, Increment = 1, Suffix = "s",
-    Tooltip = "How often the whole bag is scanned and junk disposed. 2 s default: a full burst takes about a second, so loot lands in the dirt within ~3 s of picking it up.",
+    Tooltip = "How often the bag is scanned and the junk list flushed. 2 s default.",
     Callback = function(v) Trash.Config.ScanEvery = v end,
-})
-secTrash:AddToggle("TrashAutoJunk", {
-    Text = "AUTO JUNK (decides itself - no lists to configure)",
-    Default = false,
-    Tooltip = "Reads your inventory and decides junk on its own. ALWAYS keeps: your equipped armor, off-hand, hotbar, all food (auto-eat supply), books, keys, apples, gifts, hearts, vouchers, shields/buckets, anything epic/end rarity, all netherite, and every ENCHANTED item. Trashes only: placeable blocks, plain duplicate copies beyond the first, and gear that is a lower tier than the best of its kind you carry or wear. The bulk guard below still backstops every sweep.",
-    Callback = function(v) Trash.Config.AutoJunk = v end,
 })
 
 local secRules = TabTrash:AddSection("Junk rules")
-secRules:AddDropdown("TrashMode", {
-    Text = "Dispose mode",
-    Values = { "bin", "drop" },
-    Default = "bin",
-    Tooltip = "bin = silent TRUE delete through the game's trash-bin session: nothing on the ground, window suppressed, combat-locked (skips + aborts on the combat tag). drop = State.drop onto the ground (no session at all) - but your own drops get auto-picked-back-up if you stand near them (verified: 6 s boomerang) and anyone can loot them; only real disposal while moving away.",
-    Callback = function(v) Trash.Config.Mode = v end,
-})
 secRules:AddDropdown("TrashJunkIds", {
     Text = "Junk items (always delete)",
     Multi = true, Searchable = true, AllowEmptySelection = true,
     Values = Trash.AllItemOptions(),
     Default = { Cobblestone = true },
-    Tooltip = "All 82 items in Items.Defs, by display name. Type to search; tick everything you consider junk.",
+    Tooltip = "THE junk list. Every item ticked here is deleted on sight, every scan - with one protection: ENCHANTED items are never touched while 'Never trash enchanted items' is on (your standing rule: enchanted = keep, plain dupes = trash). Steak is the auto-eat food supply - only tick it if you really want it deleted too.",
     Callback = function(t) Trash.Config.JunkIds = Trash.LabelsToIds(t) end,
 })
 secRules:AddDropdown("TrashCats", {
@@ -1914,45 +1711,39 @@ secRules:AddDropdown("TrashCats", {
     Multi = true, AllowEmptySelection = true,
     Values = { "block", "misc", "food", "tool", "weapon", "book" },
     Default = {},
-    Tooltip = "Whole categories (Items.Defs category field).",
+    Tooltip = "Whole categories (Items.Defs category field) - same tick-means-delete rule.",
     Callback = function(t) Trash.Config.JunkCategories = t end,
-})
-secRules:AddDropdown("TrashMaxRarity", {
-    Text = "Only trash rarity up to",
-    Values = { "starter", "common", "uncommon", "rare", "epic", "end", "any" },
-    Default = "common",
-    Tooltip = "Rarity floor applied on top of the id/category rules. Enchanted items and noDrop items are always kept.",
-    Callback = function(v) Trash.Config.MaxRarity = v end,
-})
-secRules:AddToggle("TrashCombatDrop", {
-    Text = "Combat fallback: drop junk while tagged",
-    Default = true,
-    Tooltip = "The server force-closes every trash-bin session the moment you are combat-tagged, so bin mode can NEVER work mid-fight (that is the game, not a bug). With this on, tagged sweeps automatically throw the junk out of the bag instead (State.drop: no session, no window) and switch back to true-delete bin sweeps once the tag clears. Dropped junk boomerangs back to your bag if you stand still, so anything that comes home gets properly deleted between fights. Off = old behavior: wait for calm windows, bin only.",
-    Callback = function(v) Trash.Config.CombatFallback = v end,
-})
-secRules:AddSlider("TrashBulkGuard", {
-    Text = "Bulk guard: stop after",
-    Min = 0, Max = 60, Default = 15, Increment = 5,
-    Tooltip = "Safety circuit breaker: if auto trash disposes this many items within one minute it STOPS itself and logs a warning, so a wrong junk rule can never silently empty your bag. 0 = off.",
-    Callback = function(v) Trash.Config.BulkGuardMax = v end,
 })
 secRules:AddToggle("TrashKeepEnchanted", {
     Text = "Never trash enchanted items",
     Default = true,
+    Tooltip = "ON (your rule): anything with enchants is NEVER deleted, even if its id is ticked in the junk list - only plain (unenchanted) copies of ticked items go. Turn OFF only if you explicitly want enchanted dupes deleted too.",
     Callback = function(v) Trash.Config.KeepEnchanted = v end,
+})
+secRules:AddToggle("TrashDropTagged", {
+    Text = "While tagged: drop junk on the ground",
+    Default = false,
+    Tooltip = "The server refuses the trash bin during combat, so tagged scans just wait for calm. With this ON, tagged scans throw the junk onto the ground instead to free bag space mid-fight - but your own drops get picked back up if you stand still, they are lootable by anyone walking over them, and they only get truly deleted by the next calm bin sweep. Leave OFF for clean behavior.",
+    Callback = function(v) Trash.Config.DropWhileTagged = v end,
+})
+secRules:AddSlider("TrashBulkGuard", {
+    Text = "Bulk guard: stop after",
+    Min = 0, Max = 120, Default = 40, Increment = 5,
+    Tooltip = "Backstop: this many verified deletions within one minute turns auto trash OFF and un-ticks its checkbox, so a wrong junk list can never silently empty your bag (and the toggle can never lie about the engine being dead again). 0 = off.",
+    Callback = function(v) Trash.Config.BulkGuardMax = v end,
 })
 secRules:AddToggle("TrashHotbar", {
     Text = "Include hotbar (1-9)",
     Default = false,
-    Tooltip = "Off = your PVP loadout on 1-9 can never be deleted by the rules.",
+    Tooltip = "Off = your PVP loadout on 1-9 can never be deleted, even if the item is in the junk list.",
     Callback = function(v) Trash.Config.IncludeHotbar = v end,
 })
 secRules:AddSlider("TrashMinHP", {
     Text = "Skip while HP below",
-    Min = 0, Max = 100, Default = 30, Increment = 5, Suffix = "%",
+    Min = 0, Max = 100, Default = 0, Increment = 5, Suffix = "%",
+    Tooltip = "0 = never skip (bin mode shows no window and is safe at any HP). Raise it only if you want sweeps paused while hurt.",
     Callback = function(v) Trash.Config.MinHealthPct = v end,
 })
-
 ----------------------------------------------------------------
 -- UPGRADES tab (auto upgrades)
 ----------------------------------------------------------------
@@ -3932,7 +3723,7 @@ local function farmSyncFlags()
     Farm.Config.RetreatSec = tonumber(EZ.Flags.FarmRetreatSec) or Farm.Config.RetreatSec
     Farm.Config.MultiPlayers = tonumber(EZ.Flags.FarmMultiPlayers) or Farm.Config.MultiPlayers
     if farmHandle then pcall(function() farmHandle:Set(EZ.Flags.FarmEnable == true, true) end) end
-if trashHandle then pcall(function() trashHandle:Set(EZ.Flags.TrashEnable == true, true) end) end
+if trashHandle then pcall(function() trashHandle:Set(Trash.Config.Enabled == true, true) end) end
 if autoEatHandle then pcall(function() autoEatHandle:Set(EZ.Flags.AutoEat == true, true) end) end
 Farm.Config.EngagePlayers = EZ.Flags.FarmEngagePlayers == true
 end
@@ -5437,8 +5228,7 @@ for _, pair in {
     { "AuraRange", 8.5 }, { "AuraCadence", 0.96 }, { "SpeedMult", 2 }, { "ProtectFriends", true },
     { "AutoEat", false }, { "EatThreshold", 17 }, { "EatPriority", "best" }, { "NoEatSlow", false },
     { "EatCombat", true }, { "AuraWhileEating", true },
-    { "TrashCombatDrop", true }, { "TrashAutoJunk", false },
-    { "TrashWhitelist", false }, { "TrashEnchDupes", false }, { "TrashScanEvery", 2 },
+    { "TrashDropTagged", false }, { "TrashScanEvery", 2 },
     { "FarmBots", true }, { "FarmMobs", true }, { "FarmLoot", true },
     { "FarmLootTier", "high" }, { "FarmThreatSkip", true }, { "FarmThreatMax", 40 },
     { "FarmDmgWindow", 30 }, { "FarmRetreatSec", 4 }, { "FarmMultiPlayers", 2 },
@@ -5451,26 +5241,37 @@ for _, pair in {
     end
 end
 
--- Auto Trash: re-sync the engine from the normalized flags (the snippet's
--- own post-autoload block - same nil-flag problem the loop above fixes)
-Trash.Config.Mode = EZ.Flags.TrashMode or "bin"
+-- Auto Trash: re-sync the engine from the normalized flags. v2 semantics:
+-- the ticked junk list is the only decision (no mode / rarity / enchanted /
+-- whitelist layers - those silently overrode the user's selection).
 Trash.Config.JunkIds = Trash.LabelsToIds(EZ.Flags.TrashJunkIds or { Cobblestone = true })
 Trash.Config.JunkCategories = EZ.Flags.TrashCats or {}
-Trash.Config.MaxRarity = EZ.Flags.TrashMaxRarity or "common"
-Trash.Config.KeepEnchanted = EZ.Flags.TrashKeepEnchanted ~= false
-Trash.Config.CombatFallback = (EZ.Flags.TrashCombatDrop ~= false) or (EZ.Flags.TrashDropCombat == true)
-Trash.Config.BulkGuardMax = tonumber(EZ.Flags.TrashBulkGuard) or 15
-Trash.Config.AutoJunk = EZ.Flags.TrashAutoJunk == true
-Trash.Config.WhitelistMode = EZ.Flags.TrashWhitelist == true
-Trash.Config.ThrowEnchantedDupes = EZ.Flags.TrashEnchDupes == true
+Trash.Config.DropWhileTagged = EZ.Flags.TrashDropTagged == true
+Trash.Config.BulkGuardMax = tonumber(EZ.Flags.TrashBulkGuard) or 40
 Trash.Config.ScanEvery = tonumber(EZ.Flags.TrashScanEvery) or 2
-Trash.Config.DropWhileInCombat = EZ.Flags.TrashDropCombat == true -- legacy
 Trash.Config.IncludeHotbar = EZ.Flags.TrashHotbar == true
-Trash.Config.MinHealthPct = EZ.Flags.TrashMinHP or 30
-Trash.Config.JunkIds.shield = nil -- auto-eat parks the off-hand shield in a
--- bag slot during every bite; a bag-slot shield is never safe to trash
+Trash.Config.MinHealthPct = tonumber(EZ.Flags.TrashMinHP) or 0
+Trash.Config.KeepEnchanted = EZ.Flags.TrashKeepEnchanted ~= false
+-- no shield strip: the SweepOnce wrapper above skips sweeps during the
+-- auto-eat swap, so the parked off-hand shield is protected the honest way
+-- UI honesty hook: the bulk guard (or any programmatic SetEnabled) keeps the
+-- checkbox + flag in step with the engine - v1 let the engine die silently
+-- while the toggle still read ON
+Trash._uiSync = function(enabled)
+    enabled = (enabled == true)
+    EZ.Flags.TrashEnable = enabled
+    if trashHandle then
+        Trash._syncingUI = true
+        pcall(function() trashHandle:Set(enabled) end)
+        Trash._syncingUI = nil
+    end
+end
 if EZ.Flags.TrashEnable == true then
-    Trash.SetEnabled(true)
+    -- POST-INCIDENT (2026-12-22, enchanted-armor wipe): the engine NEVER
+    -- auto-starts from a saved config anymore - it is armed but OFF until
+    -- you flip the toggle yourself. Delete this block to restore autoload.
+    EZ.Flags.TrashEnable = false
+    if trashHandle then pcall(function() trashHandle:Set(false) end) end
 end
 
 -- Auto Upgrades: the +1 buttons replaced the target sliders, so auto mode
@@ -5620,5 +5421,5 @@ getgenv().__LS_MINEAURA_STATE = {
     Upgrades = Upgrades,
     Bow = Bow,
     Farm = Farm,
-    handles = { master = masterHandle, fast = fastHandle, aura = auraHandle, whitelist = whitelistHandle },
+    handles = { master = masterHandle, fast = fastHandle, aura = auraHandle, whitelist = whitelistHandle, trash = trashHandle },
 }
