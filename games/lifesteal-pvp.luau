@@ -146,32 +146,34 @@ local MenuCommand = Net and Net.get and Net.get("MenuCommand")
 local BinOpen = Net and Net.get and Net.get("BinOpen")
 local BinQuick = Net and Net.get and Net.get("BinQuick")
 local BinClose = Net and Net.get and Net.get("BinClose")
+local InvSync = Net and Net.get and Net.get("InvSync")
 
 local Trash = {
     Config = {
         Enabled = false,
-        DropWhileTagged = false, -- opt-in: drop junk on the ground while combat-tagged
-                                 -- (boomerangs back if you stand still - see header)
-        ScanEvery = 2,           -- seconds between full-inventory scans
-        MaxPerSweep = 40,        -- bin deletes per sweep (a full bag needs ~27)
-        DropCap = 12,            -- ground drops per tagged sweep (loot scatter cap)
+        DropWhileTagged = true, -- user rule: in combat the bin is locked, throw junk on the ground
+        ScanEvery = 2,          -- fallback full-scan cadence (the event feed is primary)
+        MaxPerSweep = 40,       -- bin deletes per disposal (a full bag needs ~27)
+        DropCap = 12,           -- ground drops per disposal (loot scatter cap)
         IncludeHotbar = false,
-        MinHealthPct = 0,        -- bin mode has no window; HP gate off by default
-        BulkGuardMax = 40,       -- verified disposals/60s backstop (0 = off)
-        KeepEnchanted = true,    -- enchanted items are NEVER auto-trashed while on
+        MinHealthPct = 0,       -- bin mode has no window; HP gate off by default
+        BulkGuardMax = 40,      -- verified disposals/60s backstop (0 = off)
+        KeepEnchanted = true,   -- enchanted items are NEVER auto-trashed while on
         JunkIds = { cobble = true },
         JunkCategories = {},
     },
     Stats = {
         swept = 0, trashed = 0, fired = 0, denied = 0, aborts = 0,
-        combatDrops = 0,
+        combatDrops = 0, events = 0, instant = 0,
         lastSweep = "-", lastError = "",
         items = {},           -- [itemId] = lifetime count disposed
-        recentlyDropped = {}, -- [itemId] = os.clock() of the last drop (boomerang skip)
+        recentlyDropped = {}, -- [itemId] = os.clock() of the last drop (re-drop skip)
     },
+    Queue = {},  -- [slot] = os.clock() when the junk arrived (event feed)
     OnEvent = nil,
     _uiSync = nil,
     _loop = nil,
+    _conn = nil,
 }
 
 local function combatTagged()
@@ -196,11 +198,9 @@ local function eatingNow()
     return false
 end
 
--- THE decision. Ticked id or ticked category = junk. Everything else in the
--- bag is kept. Hard keeps (not configurable): noDrop (starter kit) and
--- unknown defs. ENCHANTED items are kept unless KeepEnchanted is explicitly
--- turned off in the UI - the 2026-12-22 incidents: enchanted gear must
--- never be deleted just because its id is ticked as junk.
+-- THE decision. Ticked id or ticked category = junk. Enchanted items are
+-- kept while KeepEnchanted is on (user rule: enchanted = keep). noDrop and
+-- unknown defs are hard-kept (starter kit safety).
 local function junkReason(entry, def)
     if not (entry and def) then return nil end
     if def.noDrop then return nil end
@@ -390,14 +390,14 @@ local function sweepSlotList(list, modeOverride)
     local mode = modeOverride or "bin"
     local useBin = mode ~= "drop"
     if not useBin and not (State and State.drop) then
-        return false, "drop mode unavailable (State missing)", 0
+        return false, "drop mode unavailable (State missing)", 0, 0
     end
 
     local session = nil
     if useBin then
         local err
         session, err = openBinSession()
-        if not session then return false, err, 0 end
+        if not session then return false, err, 0, 0 end
     end
 
     local cap = useBin and (tonumber(Trash.Config.MaxPerSweep) or 40)
@@ -405,7 +405,7 @@ local function sweepSlotList(list, modeOverride)
 
     -- burst firing: fire the whole list with tiny spacing, then ONE
     -- reconcile window counts what the server actually accepted. Refused
-    -- stacks stay in the bag and the next scan re-throws them.
+    -- stacks stay in the bag and the next feed/scan re-throws them.
     local trashed, attempted = 0, 0
     local spacing = useBin and 0.12 or 0.1
     local fired = {}
@@ -419,9 +419,10 @@ local function sweepSlotList(list, modeOverride)
         if entry and entry.i == j.id then
             if not useBin then
                 -- drop boomerang: the server re-picks your own drops up
-                -- while you stand still; skip what came home recently
+                -- while you stand still; re-drop what came home after a
+                -- short skip (10 s - the user wants the bag EMPTY of junk)
                 local lastDrop = Trash.Stats.recentlyDropped[j.id]
-                if lastDrop and os.clock() - lastDrop < 45 then
+                if lastDrop and os.clock() - lastDrop < 10 then
                     continue
                 end
             end
@@ -467,7 +468,7 @@ local function sweepSlotList(list, modeOverride)
 end
 
 -- deduped event reporting: idle gates log once per state change, not every
--- 2 s scan (the activity log stays readable)
+-- scan (the activity log stays readable)
 local function report(ok, msg)
     if ok then
         Trash._lastWarn = nil
@@ -480,8 +481,9 @@ local function report(ok, msg)
     return false, msg
 end
 
-function Trash.SweepOnce()
-    if not (State and Items) then return report(false, "State/Items missing") end
+-- Shared disposal path for both the event feed and the full scan: mode
+-- selection (bin when calm, drop when tagged if allowed), gates, bulk guard.
+function Trash.runDisposal(list)
     local tagged = combatTagged()
     local mode = "bin"
     if tagged then
@@ -497,18 +499,7 @@ function Trash.SweepOnce()
     if hpFloor > 0 and healthPct() < hpFloor then
         return report(false, string.format("hp below %d%% - skipped", hpFloor))
     end
-    local junk = Trash.Preview()
-    if #junk == 0 then
-        return report(false, "nothing in the bag matches the junk list")
-    end
-    local cap = mode == "drop" and (tonumber(Trash.Config.DropCap) or 12)
-        or (tonumber(Trash.Config.MaxPerSweep) or 40)
-    if #junk > cap then
-        local trimmed = {}
-        for i = 1, cap do trimmed[i] = junk[i] end
-        junk = trimmed
-    end
-    local ok, msg, count, attempted = sweepSlotList(junk, mode)
+    local ok, msg, count, attempted = sweepSlotList(list, mode)
     Trash.Stats.swept = Trash.Stats.swept + 1
     Trash.Stats.lastSweep = msg
     -- BULK CIRCUIT BREAKER: counts VERIFIED disposals only. When it trips,
@@ -535,9 +526,9 @@ function Trash.SweepOnce()
             end
         end
     end
-    -- combat-drop calibration: two consecutive all-denied tagged DROP sweeps
-    -- (attempted > 0, nothing stayed gone) mean the server refuses drops
-    -- mid-combat too - pause the fallback instead of spamming refused fires
+    -- combat-drop calibration: two consecutive all-denied tagged DROP
+    -- disposals (attempted > 0, nothing stayed gone) mean the server refuses
+    -- drops mid-combat - pause instead of spamming refused fires
     if tagged and mode == "drop" then
         if (tonumber(count) or 0) > 0 then
             Trash._combatDropFails = 0
@@ -548,12 +539,29 @@ function Trash.SweepOnce()
                 Trash.Config.CombatHoldUntil = os.clock() + 60
                 if Trash.OnEvent then
                     pcall(Trash.OnEvent, "warn",
-                        "server refuses drops while combat-tagged - pausing fallback 60s")
+                        "server refuses drops while combat-tagged - pausing 60s")
                 end
             end
         end
     end
     return report(ok, msg)
+end
+
+function Trash.SweepOnce()
+    if not (State and Items) then return report(false, "State/Items missing") end
+    local junk = Trash.Preview()
+    if #junk == 0 then
+        return report(false, "nothing in the bag matches the junk list")
+    end
+    local tagged = combatTagged()
+    local cap = tagged and (tonumber(Trash.Config.DropCap) or 12)
+        or (tonumber(Trash.Config.MaxPerSweep) or 40)
+    if #junk > cap then
+        local trimmed = {}
+        for i = 1, cap do trimmed[i] = junk[i] end
+        junk = trimmed
+    end
+    return Trash.runDisposal(junk)
 end
 
 function Trash.SweepSlots(slots)
@@ -575,6 +583,33 @@ function Trash.SweepSlots(slots)
     return ok, msg
 end
 
+----------------------------------------------------------------
+-- EVENT FEED: the game's own inventory change channel
+-- InvSync fires (changes, clearAll, selected, ackSeq) where changes is
+-- { [slotNumber] = entry or nil }. Every junk arrival is queued here
+-- within ~0.1 s of the server knowing about it.
+----------------------------------------------------------------
+function Trash.OnInvSync(changes, clearAll)
+    if not Trash.Config.Enabled then return end
+    if type(changes) ~= "table" or not (State and Items) then return end
+    local first = Trash.Config.IncludeHotbar and 1 or 10
+    for slot, entry in pairs(changes) do
+        local s = tonumber(slot)
+        if s and s >= first and s <= 36 and type(entry) == "table" and type(entry.i) == "string" then
+            local def = Items.Defs[entry.i]
+            if junkReason(entry, def) then
+                if not Trash.Queue[s] then
+                    Trash.Queue[s] = os.clock()
+                    Trash.Stats.events = Trash.Stats.events + 1
+                end
+            end
+        end
+    end
+end
+if InvSync then
+    Trash._conn = InvSync.OnClientEvent:Connect(Trash.OnInvSync)
+end
+
 function Trash.SetEnabled(v)
     v = (v == true)
     -- idempotence is load-bearing: the EZ toggle's Set() ALWAYS fires its
@@ -589,18 +624,55 @@ function Trash.SetEnabled(v)
     if Trash._uiSync then pcall(Trash._uiSync, Trash.Config.Enabled) end
     if Trash.Config.Enabled and not Trash._loop then
         Trash._loop = task.spawn(function()
+            local lastScan = 0
             while Trash.Config.Enabled do
                 Trash._loopBeat = os.clock() -- liveness probe for external checks
-                local okSweep, msg = pcall(Trash.SweepOnce)
-                if not okSweep then
-                    Trash.Stats.lastError = tostring(msg)
+                local didWork = false
+                -- 1) EVENT PATH: drain the junk queue (instant reaction)
+                if next(Trash.Queue) then
+                    local tagged = combatTagged()
+                    local canDispose = not tagged
+                        or (Trash.Config.DropWhileTagged == true
+                            and os.clock() >= (Trash.Config.CombatHoldUntil or 0))
+                    local oldest = math.huge
+                    for _, t in pairs(Trash.Queue) do
+                        if t < oldest then oldest = t end
+                    end
+                    if canDispose and os.clock() - oldest >= 0.4 then
+                        -- 0.4 s debounce: kill-loot bursts become ONE disposal
+                        local list = {}
+                        for slot in pairs(Trash.Queue) do
+                            Trash.Queue[slot] = nil
+                            local e = State and State.inv and State.inv[slot]
+                            if e and type(e.i) == "string" then
+                                local def = Items and Items.Defs[e.i]
+                                if junkReason(e, def) then
+                                    list[#list + 1] = {
+                                        slot = slot, id = e.i,
+                                        n = tonumber(e.n) or 1,
+                                        name = Trash.ItemName(e.i),
+                                    }
+                                end
+                            end
+                        end
+                        if #list > 0 then
+                            Trash.Stats.instant = Trash.Stats.instant + #list
+                            pcall(Trash.runDisposal, list)
+                            didWork = true
+                        end
+                    elseif not canDispose then
+                        -- tagged and drops not allowed: keep queued, flush
+                        -- the moment the tag clears (checked every 0.1 s)
+                        report(false, "bin locked: combat-tagged - waiting for calm")
+                    end
                 end
-                local left = math.clamp(tonumber(Trash.Config.ScanEvery) or 2, 0.5, 60)
-                while left > 0 and Trash.Config.Enabled do
-                    local step = math.min(left, 0.25)
-                    task.wait(step)
-                    left = left - step
+                -- 2) FALLBACK: full scan every ScanEvery seconds
+                if not didWork
+                    and os.clock() - lastScan >= (tonumber(Trash.Config.ScanEvery) or 2) then
+                    lastScan = os.clock()
+                    pcall(Trash.SweepOnce)
                 end
+                task.wait(0.1)
             end
             Trash._loop = nil
         end)
@@ -610,6 +682,7 @@ end
 getgenv().__LS_AUTOTRASH_LOADED = true
 getgenv().__LS_AUTOTRASH = Trash
 getgenv().__LS_AUTOTRASH_DESTROY = function()
+    if Trash._conn then pcall(function() Trash._conn:Disconnect() end) end
     pcall(function() Trash.SetEnabled(false) end)
     pcall(function() Trash.ForceRestore() end)
 end
@@ -1722,8 +1795,8 @@ secRules:AddToggle("TrashKeepEnchanted", {
 })
 secRules:AddToggle("TrashDropTagged", {
     Text = "While tagged: drop junk on the ground",
-    Default = false,
-    Tooltip = "The server refuses the trash bin during combat, so tagged scans just wait for calm. With this ON, tagged scans throw the junk onto the ground instead to free bag space mid-fight - but your own drops get picked back up if you stand still, they are lootable by anyone walking over them, and they only get truly deleted by the next calm bin sweep. Leave OFF for clean behavior.",
+    Default = true,
+    Tooltip = "The server refuses the trash bin during combat, so tagged junk is thrown on the ground instead (your rule): instant, no window, frees bag space mid-fight - but your own drops get picked back up if you stand still, they are lootable by anyone walking over them, and they get true-deleted by the next calm bin sweep. Turn OFF to make tagged scans just wait for calm instead.",
     Callback = function(v) Trash.Config.DropWhileTagged = v end,
 })
 secRules:AddSlider("TrashBulkGuard", {
@@ -5228,7 +5301,7 @@ for _, pair in {
     { "AuraRange", 8.5 }, { "AuraCadence", 0.96 }, { "SpeedMult", 2 }, { "ProtectFriends", true },
     { "AutoEat", false }, { "EatThreshold", 17 }, { "EatPriority", "best" }, { "NoEatSlow", false },
     { "EatCombat", true }, { "AuraWhileEating", true },
-    { "TrashDropTagged", false }, { "TrashScanEvery", 2 },
+    { "TrashDropTagged", true }, { "TrashScanEvery", 2 },
     { "FarmBots", true }, { "FarmMobs", true }, { "FarmLoot", true },
     { "FarmLootTier", "high" }, { "FarmThreatSkip", true }, { "FarmThreatMax", 40 },
     { "FarmDmgWindow", 30 }, { "FarmRetreatSec", 4 }, { "FarmMultiPlayers", 2 },
