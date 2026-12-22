@@ -147,11 +147,16 @@ local Trash = {
     Config = {
         Enabled = false,     -- master switch (SetEnabled writes this)
         Mode = "bin",        -- "bin" = silent true-delete (default) | "drop" = ground (boomerangs if you stand still)
-        DropWhileInCombat = false, -- drop mode only: allow disposing mid-fight
+        DropWhileInCombat = false, -- legacy flag, honored as a fallback enable
+        CombatFallback = true, -- combat-tagged sweeps fall back to drop mode: the
+                               -- server force-closes every bin session on the tag,
+                               -- so bin can NEVER work mid-fight (verified live)
+        CombatMaxPerSweep = 6,   -- fewer drops per sweep mid-fight
+        CombatHoldUntil = 0,     -- pause the combat fallback when drops are refused too
         Cooldown = 30,       -- seconds between automatic sweeps
         MinHealthPct = 30,   -- skip while below this HP
         MaxPerSweep = 12,    -- disposal cap per sweep (token-bucket courtesy)
-        Gap = 0.3,           -- min seconds between fires (verify window)
+        Gap = 0.6,           -- min seconds between fires (verify window; lag-safe)
         IncludeHotbar = false,
         KeepEnchanted = true,
         MaxRarity = "common",
@@ -160,8 +165,10 @@ local Trash = {
     },
     Stats = {
         swept = 0, trashed = 0, fired = 0, denied = 0, aborts = 0,
+        combatDrops = 0,
         lastSweep = "-", lastError = "",
         items = {}, -- [itemId] = lifetime count trashed
+        recentlyDropped = {}, -- [itemId] = os.clock() of the last drop (boomerang skip)
     },
     OnEvent = nil,
     _loop = nil,
@@ -320,10 +327,20 @@ local function openBinSession()
     if not (MenuCommand and BinOpen and BinQuick and BinClose) then
         return nil, "remotes missing"
     end
-    if State and State.bin and State.bin.open then
-        return nil, "a bin window is already open"
-    end
     if combatTagged() then return nil, "combat-tagged" end
+    -- stale-session recovery: a session the server force-closed can leave
+    -- State.bin.open stuck true client-side, which used to fail EVERY later
+    -- sweep with "a bin window is already open" until reload. Close it.
+    if State and State.bin and State.bin.open then
+        pcall(function() BinClose:FireServer() end)
+        local tStale = os.clock()
+        while State and State.bin and State.bin.open and os.clock() - tStale < 1.5 do
+            task.wait(0.1)
+        end
+        if State and State.bin and State.bin.open then
+            return nil, "bin stuck open — could not clear it"
+        end
+    end
 
     suppressBinOpenUI()
 
@@ -337,8 +354,11 @@ local function openBinSession()
 
     local ok = pcall(function() MenuCommand:InvokeServer("bin") end)
     local t0 = os.clock()
-    while sessionPayload == nil and not closedByServer and os.clock() - t0 < 4 do
+    while sessionPayload == nil and not closedByServer and os.clock() - t0 < 8 do
         if combatTagged() then closedByServer = true end
+        -- lag: our BinOpen probe may miss the event while the session is
+        -- real — the State module's own mirror is the truth
+        if State and State.bin and State.bin.open then sessionPayload = sessionPayload or {} end
         task.wait(0.1)
     end
 
@@ -363,10 +383,12 @@ local function openBinSession()
     }
 end
 
-local function sweepSlotList(list)
+local function sweepSlotList(list, modeOverride)
     -- which fires an item: bin mode = BinQuick (delete, needs session);
     -- drop mode = State.drop (the game's own throw-out, no session).
-    local useBin = Trash.Config.Mode ~= "drop"
+    -- modeOverride lets SweepOnce fall back to drop while combat-tagged.
+    local mode = modeOverride or Trash.Config.Mode
+    local useBin = mode ~= "drop"
     if not useBin and not (State and State.drop) then
         return false, "drop mode unavailable (State missing)"
     end
@@ -378,18 +400,34 @@ local function sweepSlotList(list)
         if not session then return false, err end
     end
 
+    local cap
+    if useBin then
+        cap = tonumber(Trash.Config.MaxPerSweep) or 12
+    else
+        cap = tonumber(Trash.Config.CombatMaxPerSweep) or (tonumber(Trash.Config.MaxPerSweep) or 6)
+    end
+
     local trashed, attempted = 0, 0
     for _, j in ipairs(list) do
-        if attempted >= (tonumber(Trash.Config.MaxPerSweep) or 12) then break end
+        if attempted >= cap then break end
         local combatAbort = useBin
             and (session.closed() or combatTagged())
-            or (not useBin and Trash.Config.DropWhileInCombat ~= true and combatTagged())
         if combatAbort then
             Trash.Stats.aborts = Trash.Stats.aborts + 1
             break
         end
         local entry = State and State.inv and State.inv[j.slot]
         if entry and entry.i == j.id then
+            if not useBin then
+                -- drop boomerang: the server re-picks your own drops up
+                -- within ~6 s while you stand still, so a parked sweep would
+                -- drop the same stack forever. Skip what came back recently;
+                -- it gets true-deleted in a later (calm) bin sweep.
+                local lastDrop = Trash.Stats.recentlyDropped[j.id]
+                if lastDrop and os.clock() - lastDrop < 45 then
+                    continue
+                end
+            end
             attempted = attempted + 1
             if useBin then
                 pcall(function() BinQuick:FireServer(j.slot, true) end)
@@ -397,13 +435,14 @@ local function sweepSlotList(list)
                 -- the game's own drop path: reads the slot itself, computes
                 -- the item signature, predicts locally, fires InvDrop
                 pcall(function() State.drop(j.slot, tonumber(j.n) or 1) end)
+                Trash.Stats.recentlyDropped[j.id] = os.clock()
             end
             Trash.Stats.fired = Trash.Stats.fired + 1
             -- server truth lands via InvSync within the gap; waiting per item
             -- keeps the session honest and catches any silent server deny
             local t1 = os.clock()
             local gone = false
-            while os.clock() - t1 < math.max(tonumber(Trash.Config.Gap) or 0.3, 0.15) do
+            while os.clock() - t1 < math.max(tonumber(Trash.Config.Gap) or 0.6, 0.3) do
                 task.wait(0.05)
                 local e2 = State and State.inv and State.inv[j.slot]
                 if not e2 or e2.i ~= j.id then gone = true break end
@@ -422,27 +461,63 @@ local function sweepSlotList(list)
     end
     Trash.Stats.trashed = Trash.Stats.trashed + trashed
     return trashed > 0, string.format("%d %s (%d attempted)", trashed,
-        Trash.Config.Mode == "drop" and "dropped" or "trashed", attempted)
+        mode == "drop" and "dropped" or "trashed", attempted)
 end
 
 function Trash.SweepOnce()
-    local dropInCombat = Trash.Config.Mode == "drop" and Trash.Config.DropWhileInCombat == true
-    if combatTagged() and not dropInCombat then return false, "combat-tagged" end
+    -- COMBAT RULE: the server force-closes every bin session the moment you
+    -- are combat-tagged, so bin mode can never dispose anything mid-fight.
+    -- The fallback (CombatFallback, default on) switches tagged sweeps to
+    -- drop mode (State.drop — no session, no window) until the tag clears,
+    -- then normal bin sweeps true-delete what the boomerang brought back.
+    local mode = Trash.Config.Mode
+    local tagged = combatTagged()
+    if tagged and mode ~= "drop" then
+        local allow = Trash.Config.CombatFallback ~= false
+            or Trash.Config.DropWhileInCombat == true
+        if not allow or os.clock() < (Trash.Config.CombatHoldUntil or 0) then
+            return false, "combat-tagged (bin locked by the server)"
+        end
+        mode = "drop"
+        Trash.Stats.combatDrops = (Trash.Stats.combatDrops or 0) + 1
+    end
     local hpFloor = tonumber(Trash.Config.MinHealthPct) or 0
     if healthPct() < hpFloor then
         return false, string.format("hp below %d%% — skipped", hpFloor)
     end
     local junk = Trash.Preview()
     if #junk == 0 then return false, "nothing matches the junk rules" end
-    local cap = tonumber(Trash.Config.MaxPerSweep) or 12
+    local cap
+    if mode == "drop" then
+        cap = tonumber(Trash.Config.CombatMaxPerSweep) or (tonumber(Trash.Config.MaxPerSweep) or 6)
+    else
+        cap = tonumber(Trash.Config.MaxPerSweep) or 12
+    end
     if #junk > cap then
         local trimmed = {}
         for i = 1, cap do trimmed[i] = junk[i] end
         junk = trimmed
     end
-    local ok, msg = sweepSlotList(junk)
+    local ok, msg = sweepSlotList(junk, mode)
     Trash.Stats.swept = Trash.Stats.swept + 1
     Trash.Stats.lastSweep = msg
+    -- combat-drop calibration: two consecutive all-denied tagged sweeps
+    -- probably mean the server refuses drops mid-combat too — pause the
+    -- fallback for 60 s instead of spamming refused InvDrops
+    if tagged and mode == "drop" then
+        if ok then
+            Trash._combatDropFails = 0
+        else
+            Trash._combatDropFails = (Trash._combatDropFails or 0) + 1
+            if Trash._combatDropFails >= 2 then
+                Trash._combatDropFails = 0
+                Trash.Config.CombatHoldUntil = os.clock() + 60
+                if Trash.OnEvent then
+                    pcall(Trash.OnEvent, "warn", "server refuses drops while combat-tagged — pausing fallback 60s")
+                end
+            end
+        end
+    end
     if Trash.OnEvent then pcall(Trash.OnEvent, ok and "sweep" or "warn", msg) end
     return ok, msg
 end
@@ -1469,7 +1544,8 @@ local auraStatsP = secAuraStatus:AddParagraph({ Title = "Combat Session", Conten
 -- SURVIVAL tab section (auto eat) — lives in Combat with the auras
 ----------------------------------------------------------------
 local secEat = TabCombat:AddSection("Auto Eat")
-secEat:AddToggle("AutoEat", {
+local autoEatHandle
+autoEatHandle = secEat:AddToggle("AutoEat", {
     Text = "Auto Eat (eats from the off-hand — sword stays equipped)",
     Default = false,
     Tooltip = "When food drops below the threshold, eats from the off-hand slot so your sword never leaves your main hand. If the off-hand holds your shield, one stack of food is swapped in for the bite and the shield goes straight back — expect ~2 s without the shield per bite. NEVER touches golden apples (they are alwaysEdible, so the server would eat them even when you are full). Eats are refused by the server at full hunger and while combat-tagged, so the loop waits for a calm window and pauses the shield-swap the moment you get tagged.",
@@ -1536,7 +1612,8 @@ local bowP = secBow:AddParagraph({ Title = "Bow Aura", Content = "-" })
 -- TRASH tab (auto trash)
 ----------------------------------------------------------------
 local secTrash = TabTrash:AddSection("Auto Trash")
-secTrash:AddToggle("TrashEnable", {
+local trashHandle
+trashHandle = secTrash:AddToggle("TrashEnable", {
     Text = "Auto trash junk",
     Default = false,
     Tooltip = "Silently deletes junk from the bag through the game's own trash-bin session. The bin window never appears, it never runs while combat-tagged or below the HP floor, and hotbar/armor are never touched.",
@@ -1596,11 +1673,11 @@ secRules:AddDropdown("TrashMaxRarity", {
     Tooltip = "Rarity floor applied on top of the id/category rules. Enchanted items and noDrop items are always kept.",
     Callback = function(v) Trash.Config.MaxRarity = v end,
 })
-secRules:AddToggle("TrashDropCombat", {
-    Text = "Drop even while combat-tagged",
-    Default = false,
-    Tooltip = "Drop mode only: dumping junk never opens a window, so it is mechanically safe mid-fight - but you are scattering loot around your body and it bounces right back if you stop moving. Off = waits for the combat tag to clear.",
-    Callback = function(v) Trash.Config.DropWhileInCombat = v end,
+secRules:AddToggle("TrashCombatDrop", {
+    Text = "Combat fallback: drop junk while tagged",
+    Default = true,
+    Tooltip = "The server force-closes every trash-bin session the moment you are combat-tagged, so bin mode can NEVER work mid-fight (that is the game, not a bug). With this on, tagged sweeps automatically throw the junk out of the bag instead (State.drop: no session, no window) and switch back to true-delete bin sweeps once the tag clears. Dropped junk boomerangs back to your bag if you stand still, so anything that comes home gets properly deleted between fights. Off = old behavior: wait for calm windows, bin only.",
+    Callback = function(v) Trash.Config.CombatFallback = v end,
 })
 secRules:AddToggle("TrashKeepEnchanted", {
     Text = "Never trash enchanted items",
@@ -3565,7 +3642,10 @@ local function farmSyncFlags()
     Farm.Config.DmgWindow = tonumber(EZ.Flags.FarmDmgWindow) or Farm.Config.DmgWindow
     Farm.Config.RetreatSec = tonumber(EZ.Flags.FarmRetreatSec) or Farm.Config.RetreatSec
     Farm.Config.MultiPlayers = tonumber(EZ.Flags.FarmMultiPlayers) or Farm.Config.MultiPlayers
-    Farm.Config.EngagePlayers = EZ.Flags.FarmEngagePlayers == true
+    if farmHandle then pcall(function() farmHandle:Set(EZ.Flags.FarmEnable == true, true) end) end
+if trashHandle then pcall(function() trashHandle:Set(EZ.Flags.TrashEnable == true, true) end) end
+if autoEatHandle then pcall(function() autoEatHandle:Set(EZ.Flags.AutoEat == true, true) end) end
+Farm.Config.EngagePlayers = EZ.Flags.FarmEngagePlayers == true
 end
 Farm.Stats = {
     kills = 0, killsRewarded = 0, killsLocked = 0,
@@ -4795,8 +4875,10 @@ task.spawn(function()
                 if Farm.state ~= "off" then
                     Farm.state = "off"
                     stopDrive()
+                    Farm.action = "disabled"
                     if Farm._eatWasAuto ~= nil then
                         EZ.Flags.AutoEat = Farm._eatWasAuto
+                        pcall(function() if autoEatHandle then autoEatHandle:Set(Farm._eatWasAuto, true) end end)
                         Farm._eatWasAuto = nil
                     end
                 end
@@ -4807,6 +4889,7 @@ task.spawn(function()
             if EZ.Flags.AutoEat ~= true and Farm._eatWasAuto == nil then
                 Farm._eatWasAuto = EZ.Flags.AutoEat == true
                 EZ.Flags.AutoEat = true
+                pcall(function() if autoEatHandle then autoEatHandle:Set(true, true) end end)
                 farmLog("info", "auto-eat forced ON while the farm runs (off-hand food)")
             end
             -- perception at ~1 Hz, decisions + drive at 10 Hz
@@ -4835,7 +4918,8 @@ end)
 local TabFarm = Window:AddTab("Farm", "target")
 
 local secFarm = TabFarm:AddSection("Auto Farm")
-secFarm:AddToggle("FarmEnable", {
+local farmHandle
+farmHandle = secFarm:AddToggle("FarmEnable", {
     Text = "AUTO FARM (bots + mobs brain)",
     Default = false,
     Tooltip = "Walks you to bots/mobs, lets the Kill Aura swing, loots high-value drops off the bodies, eats golden apples and retreats when hurt, respects the server's 60 s kill-reward cooldown (never re-kills a bot whose rewards are locked), avoids obsidian/cobweb traps and holes, routes around the safe zone while combat-tagged, and repairs armor/sword at the Blacksmith under a hard cash budget. Real players are NEVER hunted (only auto-defended) unless you turn the engage toggle below. Requires MASTER ENABLE and the Kill Aura toggle on.",
@@ -5063,7 +5147,7 @@ for _, pair in {
     { "ESPDistance", 250 }, { "AuraSkipFriends", true }, { "AuraCrit", true },
     { "AuraRange", 8.5 }, { "AuraCadence", 0.96 }, { "SpeedMult", 2 }, { "ProtectFriends", true },
     { "AutoEat", false }, { "EatThreshold", 17 }, { "EatPriority", "best" }, { "NoEatSlow", false },
-    { "EatCombat", true },
+    { "EatCombat", true }, { "TrashCombatDrop", true },
     { "FarmBots", true }, { "FarmMobs", true }, { "FarmLoot", true },
     { "FarmLootTier", "high" }, { "FarmThreatSkip", true }, { "FarmThreatMax", 40 },
     { "FarmDmgWindow", 30 }, { "FarmRetreatSec", 4 }, { "FarmMultiPlayers", 2 },
@@ -5083,7 +5167,8 @@ Trash.Config.JunkIds = Trash.LabelsToIds(EZ.Flags.TrashJunkIds or { Cobblestone 
 Trash.Config.JunkCategories = EZ.Flags.TrashCats or {}
 Trash.Config.MaxRarity = EZ.Flags.TrashMaxRarity or "common"
 Trash.Config.KeepEnchanted = EZ.Flags.TrashKeepEnchanted ~= false
-Trash.Config.DropWhileInCombat = EZ.Flags.TrashDropCombat == true
+Trash.Config.CombatFallback = (EZ.Flags.TrashCombatDrop ~= false) or (EZ.Flags.TrashDropCombat == true)
+Trash.Config.DropWhileInCombat = EZ.Flags.TrashDropCombat == true -- legacy
 Trash.Config.IncludeHotbar = EZ.Flags.TrashHotbar == true
 Trash.Config.MinHealthPct = EZ.Flags.TrashMinHP or 30
 Trash.Config.JunkIds.shield = nil -- auto-eat parks the off-hand shield in a
@@ -5168,6 +5253,7 @@ local function destroy()
     end)
     if Farm._eatWasAuto ~= nil then
         EZ.Flags.AutoEat = Farm._eatWasAuto
+        pcall(function() if autoEatHandle then autoEatHandle:Set(Farm._eatWasAuto, true) end end)
         Farm._eatWasAuto = nil
     end
     if Farm._killConns then
