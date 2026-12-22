@@ -1056,6 +1056,13 @@ local Eat = {
     stuckSince = nil,
     lastError = "",
     lastOffhand = "-",
+    -- v2 fixes (2026-12-22: user reports bites dying mid-fight)
+    lastRightBusy = 0,  -- last tick right-click was held (settle window for swaps)
+    restarts = 0,       -- cancel-restarts used by the current bite (max 2)
+    wasEating = false,  -- Character.Eating seen true this session (restart arming)
+    startedAt = nil,    -- os.clock() of the current EatStart
+    externalBite = false, -- the farm's gapple bite owns the off-hand right now
+    _origPress = nil,   -- Use.press saved while our click-protection hook is in
 }
 
 local function alive()
@@ -1671,9 +1678,9 @@ secEat:AddSlider("EatThreshold", {
     Tooltip = "Eats the moment food reaches this value or lower — 19 keeps hunger at 19+ forever, 17 sits just under the regen floor (18+ regenerates hearts). The old build ate one point late (< instead of <=); fixed.",
 })
 secEat:AddToggle("AuraWhileEating", {
-    Text = "Keep swinging while eating (self-calibrating)",
+    Text = "Keep swinging while eating",
     Default = true,
-    Tooltip = "The old build paused the Kill Aura for the whole ~2 s bite. The game's own combat module does not block swings while eating (only click input does) and the server's rule was unverified - so the aura now swings straight through bites. If the server rejects mid-eat swings, 3 rejects in one bite stand the aura down until that bite ends, and it retries fresh on the next bite. Off = old always-pause behavior.",
+    Tooltip = "Your rule: pressure always - the Kill Aura never stops for bites. The eat engine now survives mid-bite interference on its own: your right-clicks are swallowed while the bite runs (the old killer: the game started a competing eat on the swapped-in food and your release cancelled it), and if anything still kills the session mid-bite the engine restarts it (up to 2x) so the bite completes. If the server ever starts rejecting swings mid-eat, 3 rejects stand the aura down for that bite only.",
 })
 secEat:AddToggle("EatCombat", {
     Text = "Eat while in combat (self-calibrating)",
@@ -2349,21 +2356,18 @@ task.spawn(function()
             end
             if lp:GetAttribute("GameMode") == "spectator" then return end
             if char:GetAttribute("Blocking") ~= nil then return end -- shield up: swings are refused
-            -- AURA vs EATS: the old build paused every swing for the whole
-            -- ~2 s bite. The game's own Combat module does NOT block swings
-            -- while eating (only the click-input layer does) and the
-            -- server's rule was unverified - so the aura now swings straight
-            -- through bites (AuraWhileEating, default on). Calibration: if
-            -- the server rejects 3 swings in one bite, stand down until
-            -- that bite ends and retry fresh next bite.
-            local eatingNow = (Eat.state == "eating")
+            -- AURA vs EATS: swings during a bite can kill the server's eat
+            -- session (user-reported: "the aura messes with the eating"),
+            -- so the aura stands down for the WHOLE eat cycle (swap -> bite
+            -- -> verify, ~2.5 s) unless AuraWhileEating is explicitly on.
+            local eatingNow = (Eat.state ~= "idle")
                 or (UseMod and UseMod.isEating and UseMod.isEating() == true)
             if eatingNow and not Aura.lastEating then
                 Aura.eatRefused = false -- new bite: retry mid-eat swings
                 Aura.eatRejects = 0
             end
             Aura.lastEating = eatingNow
-            if eatingNow and (EZ.Flags.AuraWhileEating == false or Aura.eatRefused) then
+            if eatingNow and (EZ.Flags.AuraWhileEating ~= true or Aura.eatRefused) then
                 Aura.current = nil
                 return
             end
@@ -2492,9 +2496,11 @@ local function bestFoodSlot()
     return best
 end
 
--- hand the displaced item (usually the shield) its slot back. Only touches
--- slots still holding what we displaced, so a user who rearranged their
--- inventory never gets their items shuffled by us.
+-- hand the displaced item (usually the shield or the bow) its slot back.
+-- The user rule (2026-12-22): the off-hand ALWAYS goes back to whatever we
+-- swapped out. If the original slot no longer holds it (they moved it), the
+-- item is found anywhere in slots 1-36 and swapped back into 41 - the item
+-- sitting in 41 (our food or the user's own) takes that slot instead.
 local function eatRestore()
     if not (Eat.swappedFrom and InvState) then return end
     local inv = InvState.inv
@@ -2509,13 +2515,6 @@ local function eatRestore()
         Eat.swapInId = nil
         return
     end
-    if off ~= nil and Eat.swapInId and off.i ~= Eat.swapInId then
-        -- someone else's item is in the off-hand now — leave their layout alone
-        Eat.swappedFrom = nil
-        Eat.displacedId = nil
-        Eat.swapInId = nil
-        return
-    end
     local src = inv[Eat.swappedFrom]
     if src and Eat.displacedId and src.i == Eat.displacedId then
         local ok
@@ -2524,12 +2523,25 @@ local function eatRestore()
             Eat.swappedFrom = nil
             Eat.displacedId = nil
             Eat.swapInId = nil
+            return
         end
-    else
-        Eat.swappedFrom = nil
-        Eat.displacedId = nil
-        Eat.swapInId = nil
     end
+    -- src no longer holds the displaced item: find it anywhere (the user
+    -- moved it) - prefer any slot that still holds it over giving up
+    if Eat.displacedId then
+        for slot = 1, 36 do
+            if slot ~= OFFHAND then
+                local e = inv[slot]
+                if e and e.i == Eat.displacedId then
+                    pcall(function() InvState.predictMove(slot, OFFHAND, nil) end)
+                    break
+                end
+            end
+        end
+    end
+    Eat.swappedFrom = nil
+    Eat.displacedId = nil
+    Eat.swapInId = nil
 end
 
 local function eatBegin()
@@ -2542,6 +2554,9 @@ local function eatBegin()
     Eat.startCount = it.n or 1
     Eat.startedTagged = combatTagged()
     Eat.verifyExtends = 0
+    Eat.restarts = 0
+    Eat.wasEating = false
+    Eat.startedAt = os.clock()
     EatStartR:FireServer(OFFHAND)
     Eat.state = "eating"
     -- Finish is sent 2.05 s after Start (server floor ~1.4 s): the margin
@@ -2580,6 +2595,45 @@ task.spawn(function()
                     Eat.state = "idle"
                     eatRestore()
                     Eat.backoffUntil = now + 2
+                    return
+                end
+                -- session honesty + cancel resilience (2026-12-22): the
+                -- Character.Eating attribute is the server's session flag.
+                -- (a) If it never appears within 0.5 s of our Start, the
+                -- server refused the session (a second eat while the user's
+                -- own manual bite runs) — hand the case to verify, which
+                -- restores the off-hand once their bite is done.
+                -- (b) If it WAS true and dropped before our Finish, the
+                -- session was killed (the user's right-click release fires
+                -- the game's Use.cancel -> EatCancel). RESTART the bite so
+                -- the eat actually completes — that is the whole job.
+                local charE = lp.Character
+                local eatingAttr = charE and charE:GetAttribute("Eating")
+                if eatingAttr == true then
+                    Eat.wasEating = true
+                elseif Eat.startedAt and now - Eat.startedAt > 0.5 then
+                    if Eat.wasEating then
+                        if (Eat.restarts or 0) < 2 then
+                            local it = offhandItem()
+                            if it then
+                                Eat.restarts = (Eat.restarts or 0) + 1
+                                EatStartR:FireServer(OFFHAND)
+                                Eat.startedAt = now
+                                Eat.finishAt = now + EAT_TIME + 0.45
+                                Eat.wasEating = false
+                                return
+                            end
+                        end
+                        -- restarts exhausted: the food stays in the off-hand
+                        -- (the user may be eating it themselves) - verify path
+                        Eat.state = "verify"
+                        Eat.verifyAt = now + 2.5
+                        return
+                    end
+                    -- never accepted at all: server refusal -> verify (which
+                    -- waits out the user's own bite, then restores)
+                    Eat.state = "verify"
+                    Eat.verifyAt = now + 2.5
                     return
                 end
                 if now >= Eat.finishAt then
@@ -2651,14 +2705,27 @@ task.spawn(function()
             Eat.stuckSince = nil
 
             -- never yank the off-hand while the player is actively using it:
-            -- a bow draw (Character.Drawing, the server-set draw timestamp)
-            -- or a HELD RIGHT CLICK means our swap would displace the drawn
-            -- item mid-use and strand it in the bag. Wait instead.
+            -- a bow draw (Character.Drawing, the server-set draw timestamp),
+            -- the Ranged module's own draw state, or a HELD RIGHT CLICK means
+            -- our swap would displace the drawn item mid-use and strand it in
+            -- the bag. On top of the instantaneous checks there is a 1.5 s
+            -- SETTLE WINDOW: rapid bow taps leave sub-second gaps where both
+            -- instantaneous checks are false - the old build swapped in
+            -- exactly those gaps and the user's next click ate our food.
             do
                 local UIS = game:GetService("UserInputService")
                 local charNow = lp.Character
                 local drawing = charNow and charNow:GetAttribute("Drawing") ~= nil
-                if drawing or UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton2) then
+                local rightHeld = false
+                pcall(function() rightHeld = UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton2) end)
+                if rightHeld then Eat.lastRightBusy = now end
+                local rangedDrawing = false
+                pcall(function()
+                    rangedDrawing = UseMod.Ranged and UseMod.Ranged.isDrawing
+                        and UseMod.Ranged.isDrawing() == true
+                end)
+                if drawing or rightHeld or rangedDrawing
+                    or now - Eat.lastRightBusy < 1.5 then
                     Eat.lastError = "off-hand in use (draw / right-click) - waiting"
                     return
                 end
@@ -2742,6 +2809,24 @@ task.spawn(function()
         task.wait(0.1)
     end
 end)
+
+-- CLICK PROTECTION (2026-12-22): the game's Use module does not know about
+-- our raw EatStart sessions, so the user's right-click PRESS passed the
+-- Controls gate (not isEating()) and started a COMPETING eat on our
+-- swapped-in food, and their RELEASE fired Use.cancel -> EatCancel, killing
+-- our bite mid-way ("letting go breaks the auto eat"). While we own the
+-- off-hand (swap out / session / the farm's gapple bite), presses are
+-- swallowed: Controls skips the use attempt entirely and a release with no
+-- session is a no-op, so the bite always completes. Restored on teardown.
+if UseMod and type(UseMod.press) == "function" then
+    Eat._origPress = UseMod.press
+    UseMod.press = function(...)
+        if Eat.swappedFrom ~= nil or Eat.state == "eating" or Eat.externalBite == true then
+            return true -- our bite owns the off-hand right now
+        end
+        return Eat._origPress(...)
+    end
+end
 
 
 ----------------------------------------------------------------
@@ -4376,10 +4461,14 @@ local function eatGappleNow()
         swappedFrom = slot
         task.wait(0.25)
     end
+    -- the farm bite owns the off-hand now: the eat engine's click-protection
+    -- hook swallows user presses so their release can't cancel this bite
+    Eat.externalBite = true
     local before = (inv[slot] and inv[slot].n) or 0
     pcall(function() EatStartR:FireServer(OFFHAND) end)
     task.wait(EAT_TIME + 0.45)
     pcall(function() EatFinishR:FireServer() end)
+    Eat.externalBite = false
     if swappedFrom then
         pcall(function() State.predictMove(OFFHAND, swappedFrom, nil) end)
     end
@@ -5394,7 +5483,13 @@ local function destroy()
     end
     Conns = {}
     setAntiAFK(false)
-    -- unhook the attack protection
+    -- restore the eat click-protection hook (Use.press) before teardown
+    pcall(function()
+        if Eat._origPress and UseMod then
+            UseMod.press = Eat._origPress
+            Eat._origPress = nil
+        end
+    end)    -- unhook the attack protection
     pcall(function()
         if PROTECT.attackFire and oth and oth.unhook then
             oth.unhook(PROTECT.attackFire)
