@@ -2834,19 +2834,36 @@ task.spawn(function()
     end
 end)
 
--- CLICK PROTECTION (2026-12-22): the game's Use module does not know about
--- our raw EatStart sessions, so the user's right-click PRESS passed the
--- Controls gate (not isEating()) and started a COMPETING eat on our
--- swapped-in food, and their RELEASE fired Use.cancel -> EatCancel, killing
--- our bite mid-way ("letting go breaks the auto eat"). While we own the
--- off-hand (swap out / session / the farm's gapple bite), presses are
--- swallowed: Controls skips the use attempt entirely and a release with no
--- session is a no-op, so the bite always completes. Restored on teardown.
+-- USER PRIORITY (2026-12-22, post-incident: "auto eat got me killed - it
+-- wouldn't let me place blocks / shoot my bow / anything right-click").
+-- The old hook SWALLOWED presses during a bite; now ANY right-click press
+-- while the engine owns the off-hand ABORTS the bite and goes through:
+-- the session is cancelled, the displaced item (the bow) is restored, the
+-- engine backs off 10 s ("don't restart till the next eat cycle"), and the
+-- press itself resolves normally against the restored off-hand - so
+-- placing blocks, bow shots and every other use work instantly.
+local function abortBiteForUser()
+    local char = lp.Character
+    if char and char:GetAttribute("Eating") then
+        pcall(function() EatCancelR:FireServer() end)
+    end
+    Eat.state = "idle"
+    Eat.finishAt = 0
+    Eat.verifyAt = 0
+    Eat.restarts = 0
+    Eat.wasEating = false
+    Eat.startedAt = nil
+    Eat.externalBite = false
+    Eat.userAbortedAt = os.clock()
+    eatRestore() -- the displaced item (their bow) goes back into slot 41
+    Eat.backoffUntil = os.clock() + 10
+    if log then pcall(function() log:Warn("Auto Eat: your right-click aborted the bite - off-hand restored") end) end
+end
 if UseMod and type(UseMod.press) == "function" then
     Eat._origPress = UseMod.press
     UseMod.press = function(...)
         if Eat.swappedFrom ~= nil or Eat.state == "eating" or Eat.externalBite == true then
-            return true -- our bite owns the off-hand right now
+            pcall(abortBiteForUser)
         end
         return Eat._origPress(...)
     end
