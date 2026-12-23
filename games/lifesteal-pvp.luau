@@ -2148,6 +2148,24 @@ end
 -- reward cooldown. Bots/mobs never appear in threat; players never in killedAt.
 local Farm = { threat = {}, killedAt = {} }
 
+-- the game's own rule (decompiled Combat targeter): a player inside the
+-- safe zone who is COMBAT-TAGGED is ATTACKABLE - the zone protects the
+-- peaceful, not fighters hiding in it (Combat module: v87 = not tag).
+-- Mirror exactly: victim Character attr first, then Player attr.
+local function inSafeZoneProtected(char, player)
+    if not (Grid and Grid.inSafeZone) then return false end
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    if not (hrp and Grid.inSafeZone(hrp.Position)) then return false end
+    local now = workspace:GetServerTimeNow()
+    local t1 = tonumber(char:GetAttribute("CombatUntil") or nil)
+    if t1 and t1 > now then return false end -- tagged in-zone: fair game
+    if player then
+        local t2 = tonumber(player:GetAttribute("CombatUntil") or nil)
+        if t2 and t2 > now then return false end
+    end
+    return true -- untagged inside the zone: protected
+end
+
 local function auraPick(range)
     if not (Rules and Grid) then return nil, { name = "rules/grid missing" } end
     local cam = workspace.CurrentCamera
@@ -2210,8 +2228,9 @@ local function auraPick(range)
                     debugNote(char, "dummy toggle off")
                     return
                 end
-                -- nobody inside the safe zone unless it is our own dummy
-                if Grid.inSafeZone(hrp.Position) and not dummy then
+                -- untagged players inside the safe zone are protected; a
+                -- TAGGED in-zone player is attackable (the game's own rule)
+                if inSafeZoneProtected(char, player) then
                     debugNote(char, "in safe zone")
                     return
                 end
@@ -2918,7 +2937,7 @@ local function bowTarget(range)
                     return
                 end
                 if char:GetAttribute("VL_TrainingOwner") == lp.UserId and not EZ.Flags.AuraAutoDummy then return end
-                if Grid.inSafeZone(hrp.Position) then return end
+                if inSafeZoneProtected(char, player) then return end
                 local d = (hrp.Position - myHrp.Position).Magnitude
                 if d < 8 or d > range then return end -- melee aura owns point blank
                 if not bestD or d < bestD then
