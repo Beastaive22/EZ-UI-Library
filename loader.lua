@@ -181,8 +181,8 @@ local GAMES = {
 	},
 	{
 		slug = "lifesteal-pvp", name = "LifeSteal PVP", note = "mine aura (instant safe-mine)",
-		universes = { 10779163602 },              -- LifeSteal PVP
-		places = { 71223500468569 },              -- main
+		universes = { 10792941680, 10779163602 },  -- [BACK] relaunch + original
+		places = { 131361026511376, 71223500468569 }, -- relaunch + original
 	},
 }
 

@@ -1,4 +1,7 @@
-if game.GameId ~= 10779163602 then return end
+-- GameId (universe) 10779163602 = the original "[⚔️] LifeSteal PVP!";
+-- 10792941680 = the 2026-12-22 relaunch "[⚔️BACK] Lifesteal PVP" (same VL
+-- framework, remotes and client modules - verified live). Accept both.
+if game.GameId ~= 10792941680 and game.GameId ~= 10779163602 then return end
 
 --[[
     LifeSteal PVP — Mine Aura · Kill Aura · Auto Eat · Auto Trash · Auto Upgrades
