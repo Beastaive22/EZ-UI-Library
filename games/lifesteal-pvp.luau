@@ -2251,12 +2251,13 @@ local function auraPick(range)
                     debugNote(char, string.format("out of reach ray=%s", rayD and string.format("%.1f", rayD) or "nil"))
                     return
                 end
-                -- solid ground between us and the box kills the swing
-                local hit = auraRayExclude(origin, dir, rayD + 1)
-                if hit and (hit.Position - origin).Magnitude < rayD - 0.5 then
-                    debugNote(char, "LOS blocked by " .. hit.Instance.Name)
-                    return
-                end
+                -- NO world-geometry LOS check (2026-12-22): the game's own
+                -- attack validation (Combat.predictable) is ONLY camera-ray ->
+                -- victim hitbox -> reach; CheckLineOfSight belongs to BLOCK
+                -- BREAKING, not combat. The old auraRayExclude rejection made
+                -- the aura stand down in the mine / tight block clusters where
+                -- manual swings still land (user report). The server is the
+                -- referee: a swing it refuses shows up in Aura.rejects.
                 -- class priority: players/bots before mobs — a mob only wins
                 -- the pick if it is genuinely closer than the humanoid by the
                 -- bias distance (default 3 studs)
