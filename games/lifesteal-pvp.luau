@@ -2237,7 +2237,11 @@ local function auraPick(range)
                 -- Farm brain rule: never swing at a player whose live threat
                 -- score says they out-kit us — every hit on us while we keep
                 -- fighting them is pure heart loss. Bots never get scores.
-                if player and (EZ.Flags.FarmThreatSkip ~= false) then
+                -- FARM-ONLY (2026-12-22): this skip ran even with the farm
+                -- OFF, so the aura refused to fight back at the person who
+                -- was killing the user ("doesnt attack certain people").
+                -- Pressure always: outside the farm, everyone is fair game.
+                if player and EZ.Flags.FarmEnable == true and (EZ.Flags.FarmThreatSkip ~= false) then
                     local th = Farm.threat[player.Name]
                     if th and (th.score or 0) >= (tonumber(EZ.Flags.FarmThreatMax) or 40) then
                         debugNote(char, "threat too high — skipped")
