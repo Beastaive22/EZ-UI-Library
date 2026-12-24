@@ -1878,6 +1878,21 @@ secEat:AddToggle("NoEatSlow", {
         if log then log:Info("No eat slow " .. (v and "ON" or "OFF")) end
     end,
 })
+secEat:AddToggle("AutoRepairAll", {
+    Text = "Auto Repair All the moment combat ends",
+    Default = true,
+    Tooltip = "Fires the pause menu's free 'Repair All' the instant your combat tag expires (within ~0.5 s), so every fight ends with full durability on your sword, armor and bow. VERIFIED FREE with your rank (money unchanged, full set repaired). The server refuses repairs while tagged, so 'repair during combat' is impossible - the tag expiring IS the earliest the game allows. Also fires once on load if you are untagged.",
+})
+secEat:AddToggle("ArmorSwap", {
+    Text = "Auto Armor Swap (never die to broken armor)",
+    Default = true,
+    Tooltip = "YOUR FIX for dying while kept in combat: the server refuses repairs mid-fight but ACCEPTS armor swaps (verified live). The moment a worn piece drops below the threshold, it swaps for the best same-kind spare in your bag - instant, free, works mid-fight. Carry spare armor pieces and your armor can never break during a fight. The combat-end repair restores the spares for free afterwards.",
+})
+secEat:AddSlider("ArmorSwapPct", {
+    Text = "Swap armor at",
+    Min = 5, Max = 50, Default = 20, Increment = 5, Suffix = "%",
+    Tooltip = "Worn pieces below this durability % get swapped for a better bag spare. 20% = a couple of hits of safety margin.",
+})
 local eatP = secEat:AddParagraph({ Title = "Auto Eat", Content = "-" })
 
 ----------------------------------------------------------------
@@ -3058,6 +3073,117 @@ if UseMod and type(UseMod.press) == "function" then
         return Eat._origPress(...)
     end
 end
+
+----------------------------------------------------------------
+-- AUTO REPAIR ALL: fires the pause menu's free "Repair All" the moment
+-- combat ends. Verified live 2026-12-23: MenuCommand("repairall") is
+-- REFUSED while combat-tagged (ok=false, same gate as the trash bin) and
+-- succeeds the moment the tag clears - repairing the full netherite set,
+-- the sword and the bow for FREE (money unchanged, verified). So "repair
+-- while in combat" is impossible (server-gated); the fastest legal repair
+-- is the instant the tag expires - this watcher fires within ~0.5 s of
+-- that (falling edge of the CombatUntil attribute, deduped 5 s, and once
+-- on enable if untagged).
+----------------------------------------------------------------
+task.spawn(function()
+    local lastFire = 0
+    local wasTagged = nil
+    local function fireRepairAll(reason)
+        task.spawn(function()
+            local ok, err = pcall(function()
+                local mc = Net.get("MenuCommand")
+                local okR, result = mc:InvokeServer("repairall")
+                if log then
+                    if okR ~= false then
+                        log:Info("Auto Repair: all items repaired (" .. reason .. ")")
+                    else
+                        log:Warn("Auto Repair: refused - " .. tostring(type(result) == "table" and result.msg or result))
+                    end
+                end
+            end)
+            if not ok and log then pcall(function() log:Warn("Auto Repair error: " .. tostring(err)) end) end
+        end)
+    end
+    while RUNNING do
+        local okLoop, errLoop = pcall(function()
+            if not active("AutoRepairAll") then
+                wasTagged = nil
+                return
+            end
+            local tagged = combatTagged()
+            if wasTagged == nil then
+                wasTagged = tagged
+                if not tagged then
+                    lastFire = os.clock()
+                    fireRepairAll("enabled while untagged")
+                end
+                return
+            end
+            if wasTagged and not tagged and os.clock() - lastFire > 5 then
+                lastFire = os.clock()
+                fireRepairAll("combat ended")
+            end
+            wasTagged = tagged
+        end)
+        if not okLoop and log then pcall(function() log:Warn("Auto Repair loop error: " .. tostring(errLoop)) end) end
+        task.wait(0.5)
+    end
+end)
+
+----------------------------------------------------------------
+-- AUTO ARMOR SWAP: the server REFUSES repairs while combat-tagged
+-- (verified: repairall ok=false tagged) but ACCEPTS armor swaps mid-fight
+-- (verified live: bag -> armor slot InvMove accepted while tagged, both
+-- directions). When a worn piece drops below the threshold and a better
+-- same-kind piece sits in the bag, swap them - the armor never actually
+-- breaks mid-fight, and the combat-end repair-all restores the bag spares
+-- for free. This is the fix for "dying to broken armor while kept in
+-- combat".
+----------------------------------------------------------------
+task.spawn(function()
+    while RUNNING do
+        local okL, errL = pcall(function()
+            if not active("ArmorSwap") then return end
+            if Eat.swappedFrom ~= nil or Eat.state ~= "idle" then return end -- never fight the eat swap
+            local threshold = (tonumber(EZ.Flags.ArmorSwapPct) or 20) / 100
+            for slot = 37, 40 do
+                local worn = State.inv[slot]
+                if worn and worn.d then
+                    local def = Items.Defs[worn.i]
+                    local maxD = def and def.durability
+                    if maxD and maxD > 0 and (worn.d / maxD) < threshold then
+                        -- best same-kind spare in the bag
+                        local bestSlot, bestPct
+                        for s = 10, 36 do
+                            local e = State.inv[s]
+                            if e and e.d then
+                                local d2 = Items.Defs[e.i]
+                                if d2 and d2.armor and Rules.ARMOR_SLOT[d2.armor.slot] == slot then
+                                    local pct = e.d / (d2.durability or 1)
+                                    if not bestPct or pct > bestPct then
+                                        bestSlot, bestPct = s, pct
+                                    end
+                                end
+                            end
+                        end
+                        if bestSlot and bestPct > (worn.d / maxD) then
+                            local moved = State.predictMove(bestSlot, slot, nil)
+                            if moved then
+                                if log then
+                                    pcall(function() log:Info(string.format("Armor Swap: %s was at %.0f%% - spare equipped (%.0f%%)",
+                                        def.name or worn.i, worn.d / maxD * 100, bestPct * 100)) end)
+                                end
+                                task.wait(0.8)
+                            end
+                        end
+                    end
+                end
+            end
+        end)
+        if not okL and log then pcall(function() log:Warn("Armor Swap error: " .. tostring(errL)) end) end
+        task.wait(0.5)
+    end
+end)
 
 
 ----------------------------------------------------------------
@@ -5625,7 +5751,7 @@ for _, pair in {
     { "AutoEat", false }, { "EatThreshold", 17 }, { "EatPriority", "best" }, { "NoEatSlow", false },
     { "EatCombat", true }, { "AuraWhileEating", true },
     { "TrashDropTagged", true }, { "TrashScanEvery", 2 },
-    { "DrillEnable", false },
+    { "DrillEnable", false }, { "AutoRepairAll", true }, { "ArmorSwap", true }, { "ArmorSwapPct", 20 },
     { "FarmBots", true }, { "FarmMobs", true }, { "FarmLoot", true },
     { "FarmLootTier", "high" }, { "FarmThreatSkip", true }, { "FarmThreatMax", 40 },
     { "FarmDmgWindow", 30 }, { "FarmRetreatSec", 4 }, { "FarmMultiPlayers", 2 },
