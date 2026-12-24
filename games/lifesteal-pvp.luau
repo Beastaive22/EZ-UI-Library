@@ -1445,6 +1445,143 @@ secMine:AddToggle("AutoRegen", {
     end,
 })
 
+----------------------------------------------------------------
+-- DRILL (nuker / fast-mine): break one block by hand and the whole
+-- neighborhood comes out with it - works on ANY placed block, including
+-- the PVP zone. Trigger: BlockBreakStart.FireServer is hooked (the same
+-- detection-resistant oth.hook as the attack protection) to capture the
+-- exact cell the user starts breaking; the drill fires Start+Finish for
+-- the surrounding cells instantly (the server never re-checks hold time
+-- at Finish - verified live) and skips our own/mine-aura fires via the
+-- Pending seq bookkeeping. Denies (reach / token bucket) pause it.
+----------------------------------------------------------------
+local Drill = {
+    Config = { Size = "3x3x3" }, -- "3x3x3" cube | "3x3" face plane
+    Stats = { drilled = 0, denied = 0, last = "-" },
+    _userCell = nil,
+    _firing = false,
+    _denyUntil = 0,
+}
+local DrillBlocks
+pcall(function() DrillBlocks = require(VL.Config.Blocks) end)
+if BreakStart and oth and oth.hook then
+    pcall(function()
+        local startFire = BreakStart.FireServer
+        oth.hook(startFire, function(self, x, y, z, face, seq)
+            if self == BreakStart and not Drill._firing and Pending[seq] == nil then
+                Drill._userCell = { x = tonumber(x), y = tonumber(y), z = tonumber(z), t = os.clock() }
+            end
+            return oth.get_root_callback()(self, x, y, z, face, seq)
+        end)
+    end)
+end
+if BlockDeny then
+    track(BlockDeny.OnClientEvent:Connect(function(x, y, z, reason, seq)
+        if Pending[seq] then
+            Drill._denyUntil = os.clock() + 0.3
+            Drill.Stats.denied = Drill.Stats.denied + 1
+        end
+    end))
+end
+local function drillAround(cx, cy, cz, part)
+    -- neighborhood cells: cube = all 26, plane = the 3x3 face facing us
+    local cells = {}
+    if Drill.Config.Size == "3x3" then
+        local perpX, perpZ = 1, 0
+        local myHrp = lp.Character and lp.Character:FindFirstChild("HumanoidRootPart")
+        if myHrp then
+            local d = part.Position - myHrp.Position
+            if math.abs(d.X) > math.abs(d.Z) then perpX, perpZ = 0, 1 end
+        end
+        for ox = -1, 1 do
+            for oy = -1, 1 do
+                cells[#cells + 1] = { x = cx + perpX * ox, y = cy + oy, z = cz + perpZ * ox }
+            end
+        end
+    else
+        for dx = -1, 1 do
+            for dy = -1, 1 do
+                for dz = -1, 1 do
+                    if dx ~= 0 or dy ~= 0 or dz ~= 0 then
+                        cells[#cells + 1] = { x = cx + dx, y = cy + dy, z = cz + dz }
+                    end
+                end
+            end
+        end
+    end
+    -- keep cells that still hold a breakable part within the reach slider
+    local myPos = lp.Character and lp.Character:FindFirstChild("HumanoidRootPart") and lp.Character.HumanoidRootPart.Position
+    local maxDist = radiusBlocks * BLOCK
+    local list = {}
+    for _, c in ipairs(cells) do
+        local target = { part = nil, x = c.x, y = c.y, z = c.z, key = cellKey(c.x, c.y, c.z) }
+        for _, p in ipairs(Placed:GetChildren()) do
+            if p:IsA("BasePart") and p.Parent then
+                local px, py, pz = toCell(p.Position)
+                if px == c.x and py == c.y and pz == c.z then
+                    local def = DrillBlocks and DrillBlocks.Types and DrillBlocks.Types[p.Name]
+                    if def and def.hardness and not def.unbreakable and def.fixedTicks == nil then
+                        target.part = p
+                        if myPos then target.d = (p.Position - myPos).Magnitude end
+                    end
+                    break
+                end
+            end
+        end
+        if target.part and (target.d == nil or target.d <= maxDist) then
+            list[#list + 1] = target
+        end
+    end
+    if #list == 0 then return end
+    Drill._firing = true
+    task.spawn(function()
+        local fired = 0
+        for _, target in ipairs(list) do
+            while os.clock() < Drill._denyUntil do
+                task.wait(0.05)
+            end
+            if not active("DrillEnable") then break end
+            fireBreak(target)
+            Drill.Stats.drilled = Drill.Stats.drilled + 1
+            fired = fired + 1
+            task.wait(0.04)
+        end
+        Drill.Stats.last = string.format("%d cells", fired)
+        Drill._firing = false
+    end)
+end
+if Placed then
+    track(Placed.ChildRemoved:Connect(function(part)
+        if not active("DrillEnable") or Drill._firing then return end
+        local uc = Drill._userCell
+        if not uc or os.clock() - uc.t > 6 then return end
+        local cx, cy, cz = toCell(part.Position)
+        if cx ~= uc.x or cy ~= uc.y or cz ~= uc.z then return end
+        Drill._userCell = nil
+        task.spawn(function()
+            drillAround(cx, cy, cz, part)
+        end)
+    end))
+end
+
+secMine:AddToggle("DrillEnable", {
+    Text = "Drill (your breaks take the whole 3x3 with them)",
+    Default = false,
+    Tooltip = "Nuker / fast-mine: break one block by hand and every block around it breaks instantly with it - Start+Finish pairs the server accepts without re-checking the hold time. Works on ANY placed block including the PVP zone (your builds, walls, the mine). Size below picks the cube (26 blocks) or the face plane (8). Denies (reach / server pacing) pause the drill automatically. The server is the referee: refused cells would show as denies.",
+    Callback = function(v)
+        if log then log:Info("Drill " .. (v and "ON" or "OFF")) end
+    end,
+})
+secMine:AddDropdown("DrillSize", {
+    Text = "Drill size",
+    Values = { "3x3x3", "3x3" },
+    Default = "3x3x3",
+    Tooltip = "3x3x3 = the full cube around your block (26 cells, nuker style). 3x3 = just the face plane facing you (8 cells, tunnel style).",
+    Callback = function(v)
+        Drill.Config.Size = v
+    end,
+})
+
 local secTune = TabMain:AddSection("Tuning")
 secTune:AddSlider("ReachBlocks", {
     Text = "Break radius",
@@ -5452,6 +5589,7 @@ for _, pair in {
     { "AutoEat", false }, { "EatThreshold", 17 }, { "EatPriority", "best" }, { "NoEatSlow", false },
     { "EatCombat", true }, { "AuraWhileEating", true },
     { "TrashDropTagged", true }, { "TrashScanEvery", 2 },
+    { "DrillEnable", false }, { "DrillSize", "3x3x3" },
     { "FarmBots", true }, { "FarmMobs", true }, { "FarmLoot", true },
     { "FarmLootTier", "high" }, { "FarmThreatSkip", true }, { "FarmThreatMax", 40 },
     { "FarmDmgWindow", 30 }, { "FarmRetreatSec", 4 }, { "FarmMultiPlayers", 2 },
