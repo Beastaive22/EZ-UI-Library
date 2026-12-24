@@ -2100,6 +2100,49 @@ secSpeed:AddSlider("SpeedMult", {
 local speedP = secSpeed:AddParagraph({ Title = "Speed Patch", Content = "-" })
 
 ----------------------------------------------------------------
+-- BORDER BYPASS: the safe-zone wall is enforced CLIENT-SIDE - the
+-- movement sim calls SpawnBorder.active(tag) + SpawnBorder.adjust(pos)
+-- to push a tagged player out of the zone boxes. The physics is
+-- client-simulated and the server has accepted client positions all
+-- session (speed x2, crit spoofing, instant breaks - no rubber-banding),
+-- so neutralizing `active` lets a tagged player walk straight in.
+-- What the user gains: a sanctuary - their TAGGED pursuers are blocked
+-- by the same client-side border and cannot follow inside; only
+-- untagged players already inside could touch them, and tagged in-zone
+-- players are attackable per the game's own rule (same as before).
+-- RISK (honest): the server COULD log or reject a tagged player inside
+-- the zone - nothing in the client hints at such a check, and nothing
+-- all session has been rejected server-side, but a silent anticheat
+-- surface is possible. Default OFF. Restore on toggle-off + teardown.
+----------------------------------------------------------------
+local SpawnBorderMod
+pcall(function() SpawnBorderMod = require(VL.Shared.SpawnBorder) end)
+local borderOrigActive
+local function applyBorderBypass(on)
+    if not SpawnBorderMod then return end
+    if on then
+        if not borderOrigActive then
+            borderOrigActive = SpawnBorderMod.active
+            SpawnBorderMod.active = function() return false end
+        end
+    else
+        if borderOrigActive then
+            SpawnBorderMod.active = borderOrigActive
+            borderOrigActive = nil
+        end
+    end
+end
+secSpeed:AddToggle("BorderBypass", {
+    Text = "Border bypass (walk into the safe zone while tagged)",
+    Default = false,
+    Tooltip = "The safe-zone wall is enforced by YOUR OWN client (the movement sim pushes tagged players out); the server has accepted client positions all session. This turns the push off so you can walk in while tagged - a sanctuary: your tagged pursuers are blocked by their own clients and cannot follow. RISK: a server check for 'tagged player inside the zone' would rubber-band you back (harmless); a silent logging surface cannot be ruled out. Off restores the border instantly.",
+    Callback = function(v)
+        applyBorderBypass(v)
+        if log then log:Info("Border bypass " .. (v and "ON - the zone border no longer pushes you" or "OFF - border restored")) end
+    end,
+})
+
+----------------------------------------------------------------
 -- PERF tab (client FPS + stability)
 ----------------------------------------------------------------
 local Lighting = game:GetService("Lighting")
@@ -5752,6 +5795,7 @@ for _, pair in {
     { "EatCombat", true }, { "AuraWhileEating", true },
     { "TrashDropTagged", true }, { "TrashScanEvery", 2 },
     { "DrillEnable", false }, { "AutoRepairAll", true }, { "ArmorSwap", true }, { "ArmorSwapPct", 20 },
+    { "BorderBypass", false },
     { "FarmBots", true }, { "FarmMobs", true }, { "FarmLoot", true },
     { "FarmLootTier", "high" }, { "FarmThreatSkip", true }, { "FarmThreatMax", 40 },
     { "FarmDmgWindow", 30 }, { "FarmRetreatSec", 4 }, { "FarmMultiPlayers", 2 },
@@ -5844,6 +5888,8 @@ local function destroy()
     end
     Conns = {}
     setAntiAFK(false)
+    -- restore the safe-zone border push (BorderBypass teardown)
+    pcall(function() applyBorderBypass(false) end)
     -- restore the eat click-protection hook (Use.press) before teardown
     pcall(function()
         if Eat._origPress and UseMod then
