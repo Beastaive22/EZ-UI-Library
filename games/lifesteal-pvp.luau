@@ -2162,45 +2162,44 @@ task.spawn(function()
         local hum = char and char:FindFirstChildOfClass("Humanoid")
         if not hrp or not hum or hum.Health <= 0 or not Grid then return end
         local pos = hrp.Position
-        if Grid.inSafeZone(pos) then
-            -- inside: record the trajectory (pos + momentum) so an eject can
-            -- be reconstructed along the user's own path
-            ForceIn.lastPos = pos
-            ForceIn.lastVel = hrp.AssemblyLinearVelocity
-            ForceIn.lastAt = os.clock()
-            return
-        end
-        -- outside: eject or deliberate walk-out?
         local lastPos, lastVel, lastAt = ForceIn.lastPos, ForceIn.lastVel, ForceIn.lastAt
-        if not lastPos then return end
-        local delta = (pos - lastPos).Magnitude
-        if delta <= 6 then
-            -- gradual movement across the border = the user WALKING out:
-            -- disarm (their choice beats the pin)
-            ForceIn.lastPos = nil
-            return
+        if lastPos then
+            local dt = os.clock() - (lastAt or os.clock())
+            local delta = (pos - lastPos).Magnitude
+            -- physics-based eject detection: a jump bigger than what their
+            -- own momentum could produce in dt (x2 margin + 1 stud base) is
+            -- a server eject. The old fixed delta-6 threshold misread SMALL
+            -- border ejections as walk-outs (delta <= 6 when standing near
+            -- the wall) - that was the in-place stutter on entry.
+            local maxOwn = lastVel.Magnitude * dt * 2 + 1
+            if delta > maxOwn then
+                -- EJECT: reconstruct the trajectory - place them where their
+                -- own momentum would have carried them, momentum restored,
+                -- SAME frame: the eject is overwritten before it renders.
+                -- Walking deeper is normal movement (recorded), so they
+                -- penetrate the border with no in-place stutter.
+                local proj = lastPos + lastVel * dt
+                local half = spawnHalfStuds - 3
+                proj = Vector3.new(
+                    math.clamp(proj.X, -half, half),
+                    proj.Y,
+                    math.clamp(proj.Z, -half, half))
+                hrp.CFrame = CFrame.new(proj)
+                hrp.AssemblyLinearVelocity = lastVel
+                ForceIn.lastPos = proj
+                ForceIn.lastAt = os.clock()
+                ForceIn.corrections = ForceIn.corrections + 1
+                if log and os.clock() - (ForceIn._lastLoggedAt or 0) > 3 then
+                    ForceIn._lastLoggedAt = os.clock()
+                    pcall(function() log:Info("Force-in-zone: eject absorbed (" .. ForceIn.corrections .. " total)") end)
+                end
+                return
+            end
         end
-        -- SERVER EJECT: reconstruct the trajectory - place the player where
-        -- their own momentum would have carried them, momentum restored, so
-        -- the eject is overwritten in the same frame: nothing visible, no
-        -- stutter, never dropped into blocks (the path is their own).
-        local dt = os.clock() - (lastAt or os.clock())
-        local proj = lastPos + lastVel * dt
-        local half = spawnHalfStuds - 3
-        proj = Vector3.new(
-            math.clamp(proj.X, -half, half),
-            proj.Y,
-            math.clamp(proj.Z, -half, half))
-        hrp.CFrame = CFrame.new(proj)
-        hrp.AssemblyLinearVelocity = lastVel
-        -- chain: the trajectory continues from the reconstructed spot
-        ForceIn.lastPos = proj
+        -- normal movement (walking, stopping, leaving): just record it
+        ForceIn.lastPos = pos
+        ForceIn.lastVel = hrp.AssemblyLinearVelocity
         ForceIn.lastAt = os.clock()
-        ForceIn.corrections = ForceIn.corrections + 1
-        if log and os.clock() - (ForceIn._lastLoggedAt or 0) > 3 then
-            ForceIn._lastLoggedAt = os.clock()
-            pcall(function() log:Info("Force-in-zone: eject absorbed (" .. ForceIn.corrections .. " total)") end)
-        end
     end)
     track(conn)
 end)
@@ -3197,8 +3196,25 @@ task.spawn(function()
     local function fireRepairAll(reason)
         task.spawn(function()
             local ok, err = pcall(function()
+                local char = lp.Character
+                local hrp = char and char:FindFirstChild("HumanoidRootPart")
+                local preCFrame = hrp and hrp.CFrame
                 local mc = Net.get("MenuCommand")
                 local okR, result = mc:InvokeServer("repairall")
+                -- VERIFIED SIDE EFFECT: the server WARPS the player to the
+                -- repair station (underground anvils) with the repair. Put
+                -- them right back where they were fighting - the durability
+                -- gains are server-side and survive the un-warp.
+                if okR ~= false and preCFrame then
+                    for _ = 1, 10 do
+                        task.wait(0.1)
+                        local hrp2 = lp.Character and lp.Character:FindFirstChild("HumanoidRootPart")
+                        if hrp2 and (hrp2.Position - preCFrame.Position).Magnitude > 8 then
+                            hrp2.CFrame = preCFrame
+                            break
+                        end
+                    end
+                end
                 if log then
                     if okR ~= false then
                         log:Info("Auto Repair: all items repaired (" .. reason .. ")")
