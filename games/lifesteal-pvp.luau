@@ -4488,6 +4488,7 @@ Farm.Config = {
     LootRadius = 60,
     LootTier = "high",      -- "high" = T1 ids/rarity | "medium" = T1+T2
     GappleHP = 45,          -- hp% below which a golden apple gets eaten
+    TPUndergroundHP = 25,   -- hp% below which the farm warps into the mine pocket the border cannot reach (last-resort escape)
     RepairPct = 25,         -- armor/weapon durability% that triggers a trip
     RepairBudget = 60,      -- hard session cap (user rule)
     AFKIdleSec = 20,
@@ -5521,6 +5522,27 @@ local function farmDecide(dt)
         return
     end
 
+    -- UNDERGROUND HOLD (preempts all driving: the pocket walls punish it).
+    -- After the last-resort warp, stand still until the hold expires - the
+    -- aura and the eats keep working (a bite needs no movement), and the
+    -- tag expires while we are somewhere the border cannot eject from.
+    if os.clock() < (Farm.undergroundUntil or 0) and hrp.Position.Y < -10 then
+        Farm.state = "retreat"
+        Farm.action = "holding underground - waiting out the tag"
+        if Movement then Movement.touchMove = Vector2.zero end
+        local hpNow = hum.Health / math.max(1, hum.MaxHealth) * 100
+        if hpNow < Farm.Config.GappleHP and not absorptionActive() and Farm.gappleInCombat ~= false then
+            local okE = eatGappleNow()
+            if okE then
+                Farm.Stats.eats = Farm.Stats.eats + 1
+                Farm.healingUntil = os.clock() + 2.4
+                Farm.state = "heal"
+                farmLog("info", "gapple eaten underground")
+            end
+        end
+        return
+    end
+
     -- retreat state
     if os.clock() < Farm.retreatUntil then
         Farm.state = "retreat"
@@ -5571,6 +5593,21 @@ local function farmDecide(dt)
             Farm.action = "low hp, no gapples — backing off"
             return
         end
+    end
+
+    -- LAST-RESORT UNDERGROUND ESCAPE: the gapple didn't save us and HP is
+    -- critical - warp into the mine pocket the border boxes cannot reach
+    -- (verified eject-free live) and hold there until the tag expires.
+    if hpPct <= (tonumber(Farm.Config.TPUndergroundHP) or 25)
+        and os.clock() - (ForceIn._lastAutoTP or 0) > 45
+        and hrp.Position.Y > -10 then
+        ForceIn._lastAutoTP = os.clock()
+        tpUnderground()
+        Farm.undergroundUntil = os.clock() + 45
+        Farm.state = "retreat"
+        Farm.action = "critical HP - underground sanctuary"
+        farmLog("warn", "critical HP - underground sanctuary, waiting out the tag")
+        return
     end
 
     -- repair trip (never mid-fight; aborts only on REAL-player threat —
