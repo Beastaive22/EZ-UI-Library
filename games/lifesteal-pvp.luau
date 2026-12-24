@@ -2100,6 +2100,87 @@ secSpeed:AddSlider("SpeedMult", {
 local speedP = secSpeed:AddParagraph({ Title = "Speed Patch", Content = "-" })
 
 ----------------------------------------------------------------
+-- FORCE-IN-ZONE: fight the server's border-eject teleport. The safe zone
+-- has two layers: the client clamp (SpawnBorder.active) AND a server
+-- correction that teleports tagged players back out (verified live:
+-- ejected every time, once dropped underground - no kicks/bans). This
+-- feature: neutralizes the client clamp so the user can enter, anchors
+-- their last in-zone position, and snaps them back to it at frame speed
+-- whenever the server ejects (a >6 stud jump out of the zone while the
+-- anchor is fresh = an eject). The user jitters at the border if the
+-- server re-corrects continuously - that is the known tradeoff, user
+-- chose to test it. Restore on toggle-off + teardown.
+----------------------------------------------------------------
+local SpawnBorderMod
+pcall(function() SpawnBorderMod = require(VL.Shared.SpawnBorder) end)
+local forceInOrigActive = nil
+local function applyForceIn(on)
+    if not SpawnBorderMod then return end
+    if on then
+        if not forceInOrigActive then
+            forceInOrigActive = SpawnBorderMod.active
+            SpawnBorderMod.active = function() return false end
+        end
+    else
+        if forceInOrigActive then
+            SpawnBorderMod.active = forceInOrigActive
+            forceInOrigActive = nil
+        end
+    end
+end
+local ForceIn = { anchor = nil, anchorAt = 0, corrections = 0, _lastLoggedAt = 0 }
+local forceInHandle
+forceInHandle = secSpeed:AddToggle("ForceInZone", {
+    Text = "Force-in-zone (fight the eject teleport)",
+    Default = false,
+    Tooltip = "WALK INTO THE SAFE ZONE WHILE TAGGED and this fights the server's eject: your last in-zone position is anchored, and every eject teleport snaps you back to it at frame speed. Expect jitter at the border while the server re-corrects - that is the tradeoff. Also fixes the underground-drop glitch (you never stay where the server drops you). Turn off to leave normally.",
+    Callback = function(v)
+        applyForceIn(v)
+        if not v then ForceIn.anchor = nil end
+        if log then log:Info("Force-in-zone " .. (v and "ON - walk into the zone" or "OFF")) end
+    end,
+})
+task.spawn(function()
+    while RUNNING do
+        local okF, errF = pcall(function()
+            if not active("ForceInZone") then
+                ForceIn.anchor = nil
+                return
+            end
+            local char = lp.Character
+            local hrp = char and char:FindFirstChild("HumanoidRootPart")
+            if not hrp or not Grid then return end
+            local pos = hrp.Position
+            local inZone = Grid.inSafeZone(pos)
+            if inZone then
+                ForceIn.anchor = pos
+                ForceIn.anchorAt = os.clock()
+            end
+            local prev = ForceIn._prev
+            local prevIn = ForceIn._prevIn
+            ForceIn._prev = pos
+            ForceIn._prevIn = inZone
+            if prevIn and not inZone and prev and ForceIn.anchor
+                and os.clock() - ForceIn.anchorAt < 10
+                and (pos - prev).Magnitude > 6 then
+                -- the server ejected us: snap back to the anchor
+                hrp.CFrame = CFrame.new(ForceIn.anchor + Vector3.new(0, 2, 0))
+                ForceIn.corrections = ForceIn.corrections + 1
+                if log and os.clock() - ForceIn._lastLoggedAt > 3 then
+                    ForceIn._lastLoggedAt = os.clock()
+                    pcall(function() log:Info("Force-in-zone: holding inside (" .. ForceIn.corrections .. " ejections countered)") end)
+                end
+            elseif not inZone and prev and prevIn == false and (pos - prev).Magnitude <= 6 then
+                -- walked out normally: the intent changed
+                ForceIn.anchor = nil
+            end
+        end)
+        if not okF and log then pcall(function() log:Warn("Force-in-zone error: " .. tostring(errF)) end) end
+        task.wait(0.03)
+    end
+end)
+
+----------------------------------------------------------------
 -- PERF tab (client FPS + stability)
 ----------------------------------------------------------------
 local Lighting = game:GetService("Lighting")
@@ -5752,6 +5833,7 @@ for _, pair in {
     { "EatCombat", true }, { "AuraWhileEating", true },
     { "TrashDropTagged", true }, { "TrashScanEvery", 2 },
     { "DrillEnable", false }, { "AutoRepairAll", true }, { "ArmorSwap", true }, { "ArmorSwapPct", 20 },
+    { "ForceInZone", false },
     { "FarmBots", true }, { "FarmMobs", true }, { "FarmLoot", true },
     { "FarmLootTier", "high" }, { "FarmThreatSkip", true }, { "FarmThreatMax", 40 },
     { "FarmDmgWindow", 30 }, { "FarmRetreatSec", 4 }, { "FarmMultiPlayers", 2 },
@@ -5952,5 +6034,5 @@ getgenv().__LS_MINEAURA_STATE = {
     Upgrades = Upgrades,
     Bow = Bow,
     Farm = Farm,
-    handles = { master = masterHandle, fast = fastHandle, aura = auraHandle, whitelist = whitelistHandle, trash = trashHandle, drill = drillHandle },
+    handles = { master = masterHandle, fast = fastHandle, aura = auraHandle, whitelist = whitelistHandle, trash = trashHandle, drill = drillHandle, forcein = forceInHandle },
 }
