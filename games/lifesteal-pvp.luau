@@ -1674,18 +1674,6 @@ secCtl:AddButton({
     Callback = function() EZ:SetPanic(true) end,
 })
 secCtl:AddButton({
-    Text = "ESCAPE (server hop - forces out of combat)",
-    Callback = function()
-        -- the combat tag lives SERVER-side (20 s, refreshed by fighting) and
-        -- no remote clears it - the only forced-out-of-combat is a fresh
-        -- server. On the new server you join untagged and Auto Repair All
-        -- fires immediately (full durability in seconds).
-        pcall(function()
-            game:GetService("TeleportService"):Teleport(game.PlaceId, lp)
-        end)
-    end,
-})
-secCtl:AddButton({
     Text = "Unload",
     Callback = function() EZ:Destroy() end,
 })
