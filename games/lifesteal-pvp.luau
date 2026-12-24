@@ -2113,6 +2113,8 @@ local speedP = secSpeed:AddParagraph({ Title = "Speed Patch", Content = "-" })
 ----------------------------------------------------------------
 local SpawnBorderMod
 pcall(function() SpawnBorderMod = require(VL.Shared.SpawnBorder) end)
+-- the safe-zone spawn square half-extent in studs (minus a 3-stud margin)
+local spawnHalfStuds = ((GameConfig and GameConfig.World and GameConfig.World.SpawnHalfSize) or 21) * BLOCK
 local forceInOrigActive = nil
 local function applyForceIn(on)
     if not SpawnBorderMod then return end
@@ -2128,47 +2130,76 @@ local function applyForceIn(on)
         end
     end
 end
-local ForceIn = { anchor = nil, anchorAt = 0, corrections = 0, _lastLoggedAt = 0 }
+local ForceIn = { lastPos = nil, lastVel = Vector3.zero, lastAt = 0, corrections = 0, _lastLoggedAt = 0 }
 local forceInHandle
 forceInHandle = secSpeed:AddToggle("ForceInZone", {
     Text = "Force-in-zone (pin where you stand)",
     Default = false,
-    Tooltip = "Toggle ON, then walk into the safe zone (works while tagged - the client clamp is off). The first moment you are inside, your exact standing spot is captured and you are PINNED to it every frame: the server's eject teleports land between frames and are overwritten, so nothing is visible - no stutter, no weird tps, never dropped into blocks (the anchor is a spot you stood in). You cannot move while pinned: toggle OFF to walk free. Resets off on rejoin - re-tick when needed.",
+    Tooltip = "Toggle ON, then walk into the safe zone (works while tagged - the client clamp is off). Your trajectory (position + momentum) is recorded while inside, and every server eject is RECONSTRUCTED: you are placed where your own movement would have carried you, momentum restored, in the same frame - so ejects are invisible: no stutter, no weird tps, never dropped into blocks (the path is your own). You roam freely inside. Walking out deliberately disarms it; toggle off anytime.",
     Callback = function(v)
         applyForceIn(v)
-        ForceIn.anchor = nil -- re-armed: the next tick inside captures the spot
-        if log then log:Info("Force-in-zone " .. (v and "ON - walk in, you get pinned where you stand" or "OFF - free to move")) end
+        ForceIn.lastPos = nil -- re-armed: the next tick inside records the trajectory
+        if log then log:Info("Force-in-zone " .. (v and "ON - walk in, ejects get absorbed" or "OFF - free to move")) end
     end,
 })
 task.spawn(function()
-    -- PER-FRAME enforcement (RunService.Heartbeat): while the toggle is on
-    -- and an anchor exists (they have been inside the zone), EVERY frame
-    -- where they are outside snaps them back - the server cannot slip a
-    -- correction through. The anchor has NO expiry: the only ways out are
-    -- toggling off or dying (CharacterAdded clears it).
+    -- PER-FRAME trajectory reconstruction (RunService.Heartbeat): while
+    -- inside, position + momentum are recorded; on a server eject (a big
+    -- jump out) the player is placed where their own momentum would have
+    -- carried them, in the same frame - the eject is overwritten before it
+    -- renders. Walking out gradually disarms (small delta = their choice).
     local RunService = game:GetService("RunService")
     lp.CharacterAdded:Connect(function()
-        ForceIn.anchor = nil -- a fresh spawn must not be pinned back in
+        ForceIn.lastPos = nil -- a fresh spawn must not be reconstructed
     end)
     local conn = RunService.Heartbeat:Connect(function()
-        if not RUNNING or not active("ForceInZone") then return end
+        if not RUNNING or not active("ForceInZone") then
+            ForceIn.lastPos = nil
+            return
+        end
         local char = lp.Character
         local hrp = char and char:FindFirstChild("HumanoidRootPart")
         local hum = char and char:FindFirstChildOfClass("Humanoid")
         if not hrp or not hum or hum.Health <= 0 or not Grid then return end
         local pos = hrp.Position
-        -- arm: the first tick inside the zone captures the standing spot
-        if Grid.inSafeZone(pos) and not ForceIn.anchor then
-            ForceIn.anchor = pos
-            if log then pcall(function() log:Info("Force-in-zone: pinned to your position - ejects are now invisible") end) end
+        if Grid.inSafeZone(pos) then
+            -- inside: record the trajectory (pos + momentum) so an eject can
+            -- be reconstructed along the user's own path
+            ForceIn.lastPos = pos
+            ForceIn.lastVel = hrp.AssemblyLinearVelocity
+            ForceIn.lastAt = os.clock()
+            return
         end
-        if ForceIn.anchor then
-            -- HARD PIN: re-assert the anchor every frame. The server's eject
-            -- writes land between frames and are overwritten next frame, so
-            -- nothing is visible: no stutter, no weird tps, never dropped
-            -- into blocks (the anchor is a spot the user stood in).
-            hrp.CFrame = CFrame.new(ForceIn.anchor)
-            hrp.AssemblyLinearVelocity = Vector3.zero
+        -- outside: eject or deliberate walk-out?
+        local lastPos, lastVel, lastAt = ForceIn.lastPos, ForceIn.lastVel, ForceIn.lastAt
+        if not lastPos then return end
+        local delta = (pos - lastPos).Magnitude
+        if delta <= 6 then
+            -- gradual movement across the border = the user WALKING out:
+            -- disarm (their choice beats the pin)
+            ForceIn.lastPos = nil
+            return
+        end
+        -- SERVER EJECT: reconstruct the trajectory - place the player where
+        -- their own momentum would have carried them, momentum restored, so
+        -- the eject is overwritten in the same frame: nothing visible, no
+        -- stutter, never dropped into blocks (the path is their own).
+        local dt = os.clock() - (lastAt or os.clock())
+        local proj = lastPos + lastVel * dt
+        local half = spawnHalfStuds - 3
+        proj = Vector3.new(
+            math.clamp(proj.X, -half, half),
+            proj.Y,
+            math.clamp(proj.Z, -half, half))
+        hrp.CFrame = CFrame.new(proj)
+        hrp.AssemblyLinearVelocity = lastVel
+        -- chain: the trajectory continues from the reconstructed spot
+        ForceIn.lastPos = proj
+        ForceIn.lastAt = os.clock()
+        ForceIn.corrections = ForceIn.corrections + 1
+        if log and os.clock() - (ForceIn._lastLoggedAt or 0) > 3 then
+            ForceIn._lastLoggedAt = os.clock()
+            pcall(function() log:Info("Force-in-zone: eject absorbed (" .. ForceIn.corrections .. " total)") end)
         end
     end)
     track(conn)
