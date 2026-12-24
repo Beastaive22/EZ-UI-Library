@@ -2131,13 +2131,13 @@ end
 local ForceIn = { anchor = nil, anchorAt = 0, corrections = 0, _lastLoggedAt = 0 }
 local forceInHandle
 forceInHandle = secSpeed:AddToggle("ForceInZone", {
-    Text = "Force-in-zone (fight the eject teleport)",
+    Text = "Force-in-zone (pin where you stand)",
     Default = false,
-    Tooltip = "WALK INTO THE SAFE ZONE WHILE TAGGED and this counters the server's eject teleports: any teleport-sized snap out of the zone snaps you right back (the tp-back never fails against ejections), but WALKING OUT deliberately always works (gradual movement releases the pin - your choice beats the pin). Also fixes the underground-drop glitch. Resets off on rejoin - re-tick it when you need it.",
+    Tooltip = "Toggle ON, then walk into the safe zone (works while tagged - the client clamp is off). The first moment you are inside, your exact standing spot is captured and you are PINNED to it every frame: the server's eject teleports land between frames and are overwritten, so nothing is visible - no stutter, no weird tps, never dropped into blocks (the anchor is a spot you stood in). You cannot move while pinned: toggle OFF to walk free. Resets off on rejoin - re-tick when needed.",
     Callback = function(v)
         applyForceIn(v)
-        if not v then ForceIn.anchor = nil end
-        if log then log:Info("Force-in-zone " .. (v and "ON - walk into the zone" or "OFF")) end
+        ForceIn.anchor = nil -- re-armed: the next tick inside captures the spot
+        if log then log:Info("Force-in-zone " .. (v and "ON - walk in, you get pinned where you stand" or "OFF - free to move")) end
     end,
 })
 task.spawn(function()
@@ -2154,28 +2154,21 @@ task.spawn(function()
         if not RUNNING or not active("ForceInZone") then return end
         local char = lp.Character
         local hrp = char and char:FindFirstChild("HumanoidRootPart")
-        if not hrp or not Grid then return end
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        if not hrp or not hum or hum.Health <= 0 or not Grid then return end
         local pos = hrp.Position
-        local prev, prevIn = ForceIn._prev, ForceIn._prevIn
-        ForceIn._prev, ForceIn._prevIn = pos, Grid.inSafeZone(pos)
-        if Grid.inSafeZone(pos) then
+        -- arm: the first tick inside the zone captures the standing spot
+        if Grid.inSafeZone(pos) and not ForceIn.anchor then
             ForceIn.anchor = pos
-        elseif ForceIn.anchor then
-            local delta = prev and (pos - prev).Magnitude or 0
-            if delta > 6 then
-                -- SERVER EJECT: a teleport-sized jump out of the zone - snap
-                -- back immediately (this is the tp-back; it never fails here)
-                hrp.CFrame = CFrame.new(ForceIn.anchor + Vector3.new(0, 2, 0))
-                ForceIn.corrections = ForceIn.corrections + 1
-                if log and os.clock() - (ForceIn._lastLoggedAt or 0) > 3 then
-                    ForceIn._lastLoggedAt = os.clock()
-                    pcall(function() log:Info("Force-in-zone: eject countered (" .. ForceIn.corrections .. ")") end)
-                end
-            else
-                -- gradual movement across the border = the user WALKING out:
-                -- release (their own choice beats the pin)
-                ForceIn.anchor = nil
-            end
+            if log then pcall(function() log:Info("Force-in-zone: pinned to your position - ejects are now invisible") end) end
+        end
+        if ForceIn.anchor then
+            -- HARD PIN: re-assert the anchor every frame. The server's eject
+            -- writes land between frames and are overwritten next frame, so
+            -- nothing is visible: no stutter, no weird tps, never dropped
+            -- into blocks (the anchor is a spot the user stood in).
+            hrp.CFrame = CFrame.new(ForceIn.anchor)
+            hrp.AssemblyLinearVelocity = Vector3.zero
         end
     end)
     track(conn)
@@ -5881,7 +5874,7 @@ end
 
 -- Force-in-zone: the EZ toggle does NOT fire its callback for defaults,
 -- so the persisted flag alone never applied the clamp replacement.
--- Apply it explicitly from the flag after autoload (persistent ON).
+-- Apply it explicitly from the flag after autoload.
 pcall(function() applyForceIn(EZ.Flags.ForceInZone == true) end)
 pcall(function() applyForceIn(EZ.Flags.ForceInZone == true) end)
 
@@ -5933,6 +5926,8 @@ local function destroy()
     end
     Conns = {}
     setAntiAFK(false)
+    -- restore the safe-zone border clamp (ForceInZone teardown)
+    pcall(function() applyForceIn(false) end)
     -- restore the eat click-protection hook (Use.press) before teardown
     pcall(function()
         if Eat._origPress and UseMod then
