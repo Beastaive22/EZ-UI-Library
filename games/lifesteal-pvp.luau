@@ -2133,7 +2133,7 @@ local forceInHandle
 forceInHandle = secSpeed:AddToggle("ForceInZone", {
     Text = "Force-in-zone (fight the eject teleport)",
     Default = false,
-    Tooltip = "WALK INTO THE SAFE ZONE WHILE TAGGED and this fights the server's eject: your last in-zone position is anchored, and every eject teleport snaps you back to it at frame speed. Expect jitter at the border while the server re-corrects - that is the tradeoff. Also fixes the underground-drop glitch (you never stay where the server drops you). Turn off to leave normally.",
+    Tooltip = "WALK INTO THE SAFE ZONE WHILE TAGGED and this pins you inside: once you've entered, EVERY frame where the server ejects you snaps you right back - the tp-back never fails while it's on (per-frame enforcement). Toggle OFF is the only way to leave. Also fixes the underground-drop glitch (you never stay where the server drops you). Resets off on rejoin - re-tick it when you need it.",
     Callback = function(v)
         applyForceIn(v)
         if not v then ForceIn.anchor = nil end
@@ -2141,43 +2141,33 @@ forceInHandle = secSpeed:AddToggle("ForceInZone", {
     end,
 })
 task.spawn(function()
-    while RUNNING do
-        local okF, errF = pcall(function()
-            if not active("ForceInZone") then
-                ForceIn.anchor = nil
-                return
+    -- PER-FRAME enforcement (RunService.Heartbeat): while the toggle is on
+    -- and an anchor exists (they have been inside the zone), EVERY frame
+    -- where they are outside snaps them back - the server cannot slip a
+    -- correction through. The anchor has NO expiry: the only ways out are
+    -- toggling off or dying (CharacterAdded clears it).
+    local RunService = game:GetService("RunService")
+    lp.CharacterAdded:Connect(function()
+        ForceIn.anchor = nil -- a fresh spawn must not be pinned back in
+    end)
+    local conn = RunService.Heartbeat:Connect(function()
+        if not RUNNING or not active("ForceInZone") then return end
+        local char = lp.Character
+        local hrp = char and char:FindFirstChild("HumanoidRootPart")
+        if not hrp or not Grid then return end
+        local pos = hrp.Position
+        if Grid.inSafeZone(pos) then
+            ForceIn.anchor = pos
+        elseif ForceIn.anchor then
+            hrp.CFrame = CFrame.new(ForceIn.anchor + Vector3.new(0, 2, 0))
+            ForceIn.corrections = ForceIn.corrections + 1
+            if log and os.clock() - (ForceIn._lastLoggedAt or 0) > 3 then
+                ForceIn._lastLoggedAt = os.clock()
+                pcall(function() log:Info("Force-in-zone: pinned inside (" .. ForceIn.corrections .. " ejections countered)") end)
             end
-            local char = lp.Character
-            local hrp = char and char:FindFirstChild("HumanoidRootPart")
-            if not hrp or not Grid then return end
-            local pos = hrp.Position
-            local inZone = Grid.inSafeZone(pos)
-            if inZone then
-                ForceIn.anchor = pos
-                ForceIn.anchorAt = os.clock()
-            end
-            local prev = ForceIn._prev
-            local prevIn = ForceIn._prevIn
-            ForceIn._prev = pos
-            ForceIn._prevIn = inZone
-            if prevIn and not inZone and prev and ForceIn.anchor
-                and os.clock() - ForceIn.anchorAt < 10
-                and (pos - prev).Magnitude > 6 then
-                -- the server ejected us: snap back to the anchor
-                hrp.CFrame = CFrame.new(ForceIn.anchor + Vector3.new(0, 2, 0))
-                ForceIn.corrections = ForceIn.corrections + 1
-                if log and os.clock() - ForceIn._lastLoggedAt > 3 then
-                    ForceIn._lastLoggedAt = os.clock()
-                    pcall(function() log:Info("Force-in-zone: holding inside (" .. ForceIn.corrections .. " ejections countered)") end)
-                end
-            elseif not inZone and prev and prevIn == false and (pos - prev).Magnitude <= 6 then
-                -- walked out normally: the intent changed
-                ForceIn.anchor = nil
-            end
-        end)
-        if not okF and log then pcall(function() log:Warn("Force-in-zone error: " .. tostring(errF)) end) end
-        task.wait(0.03)
-    end
+        end
+    end)
+    track(conn)
 end)
 
 ----------------------------------------------------------------
@@ -5833,7 +5823,6 @@ for _, pair in {
     { "EatCombat", true }, { "AuraWhileEating", true },
     { "TrashDropTagged", true }, { "TrashScanEvery", 2 },
     { "DrillEnable", false }, { "AutoRepairAll", true }, { "ArmorSwap", true }, { "ArmorSwapPct", 20 },
-    { "ForceInZone", false },
     { "FarmBots", true }, { "FarmMobs", true }, { "FarmLoot", true },
     { "FarmLootTier", "high" }, { "FarmThreatSkip", true }, { "FarmThreatMax", 40 },
     { "FarmDmgWindow", 30 }, { "FarmRetreatSec", 4 }, { "FarmMultiPlayers", 2 },
@@ -5878,6 +5867,12 @@ if EZ.Flags.TrashEnable == true then
     EZ.Flags.TrashEnable = false
     if trashHandle then pcall(function() trashHandle:Set(false) end) end
 end
+
+-- Force-in-zone: the EZ toggle does NOT fire its callback for defaults,
+-- so the persisted flag alone never applied the clamp replacement.
+-- Apply it explicitly from the flag after autoload (persistent ON).
+pcall(function() applyForceIn(EZ.Flags.ForceInZone == true) end)
+pcall(function() applyForceIn(EZ.Flags.ForceInZone == true) end)
 
 
 -- Auto Upgrades: the +1 buttons replaced the target sliders, so auto mode
