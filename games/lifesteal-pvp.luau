@@ -1381,6 +1381,7 @@ NotifHistory:Bind(EZ, Window)
 
 local TabMain = Window:AddTab("Mine", "pickaxe")
 local TabCombat = Window:AddTab("Combat", "sword")
+local TabFarm = Window:AddTab("Farm", "target")
 local TabMove = Window:AddTab("Move", "wind")
 local TabESP = Window:AddTab("ESP", "eye")
 local TabStatus = Window:AddTab("Status", "chart-line")
@@ -1593,6 +1594,7 @@ if BreakStart and hookmetamethod and newcclosure and getnamecallmethod then
                     Drill._userAt = os.clock()
                     Drill._log = Drill._log or {}
                     Drill._log[#Drill._log + 1] = string.format("NC seq=%s face=%s cell=%d,%d,%d", tostring(seq), tostring(face), cell.x, cell.y, cell.z)
+                    if #Drill._log > 8 then table.remove(Drill._log, 1) end -- ring cap
                     tryDrill(cell)
                 end
             end
@@ -1878,22 +1880,24 @@ secEat:AddToggle("NoEatSlow", {
         if log then log:Info("No eat slow " .. (v and "ON" or "OFF")) end
     end,
 })
-secEat:AddToggle("AutoRepairAll", {
+local eatP = secEat:AddParagraph({ Title = "Auto Eat", Content = "-" })
+
+local secSurvival = TabCombat:AddSection("Survival")
+secSurvival:AddToggle("AutoRepairAll", {
     Text = "Auto Repair All the moment combat ends",
     Default = true,
     Tooltip = "Fires the pause menu's free 'Repair All' the instant your combat tag expires (within ~0.5 s), so every fight ends with full durability on your sword, armor and bow. VERIFIED FREE with your rank (money unchanged, full set repaired). The server refuses repairs while tagged, so 'repair during combat' is impossible - the tag expiring IS the earliest the game allows. Also fires once on load if you are untagged.",
 })
-secEat:AddToggle("ArmorSwap", {
+secSurvival:AddToggle("ArmorSwap", {
     Text = "Auto Armor Swap (never die to broken armor)",
     Default = true,
     Tooltip = "YOUR FIX for dying while kept in combat: the server refuses repairs mid-fight but ACCEPTS armor swaps (verified live). The moment a worn piece drops below the threshold, it swaps for the best same-kind spare in your bag - instant, free, works mid-fight. Carry spare armor pieces and your armor can never break during a fight. The combat-end repair restores the spares for free afterwards.",
 })
-secEat:AddSlider("ArmorSwapPct", {
+secSurvival:AddSlider("ArmorSwapPct", {
     Text = "Swap armor at",
     Min = 5, Max = 50, Default = 20, Increment = 5, Suffix = "%",
     Tooltip = "Worn pieces below this durability % get swapped for a better bag spare. 20% = a couple of hits of safety margin.",
 })
-local eatP = secEat:AddParagraph({ Title = "Auto Eat", Content = "-" })
 
 ----------------------------------------------------------------
 -- BOW AURA controls
@@ -2132,7 +2136,8 @@ local function applyForceIn(on)
 end
 local ForceIn = { lastPos = nil, lastVel = Vector3.zero, lastAt = 0, corrections = 0, _lastLoggedAt = 0 }
 local forceInHandle
-forceInHandle = secSpeed:AddToggle("ForceInZone", {
+local secZone = TabMove:AddSection("Safe Zone")
+forceInHandle = secZone:AddToggle("ForceInZone", {
     Text = "Force-in-zone (pin where you stand)",
     Default = false,
     Tooltip = "Toggle ON, then walk into the safe zone (works while tagged - the client clamp is off). Your trajectory (position + momentum) is recorded while inside, and every server eject is RECONSTRUCTED: you are placed where your own movement would have carried you, momentum restored, in the same frame - so ejects are invisible: no stutter, no weird tps, never dropped into blocks (the path is your own). You roam freely inside. Walking out deliberately disarms it; toggle off anytime.",
@@ -2177,11 +2182,11 @@ local function tpUnderground()
     char:PivotTo(CFrame.new(best.x, best.y, best.z))
     if log then log:Info(string.format("TP Underground: %s, %.0f studs (outside the border boxes - the server cannot eject here)", bestName, bestD)) end
 end
-secSpeed:AddButton({
+secZone:AddButton({
     Text = "TP Underground (mine pocket - uncovered by the border)",
     Callback = function() tpUnderground() end,
 })
-secSpeed:AddKeybind("KeyTPUnder", {
+secZone:AddKeybind("KeyTPUnder", {
     Text = "TP Underground",
     Default = Enum.KeyCode.F6,
     Mode = "Press",
@@ -2195,9 +2200,9 @@ task.spawn(function()
     -- carried them, in the same frame - the eject is overwritten before it
     -- renders. Walking out gradually disarms (small delta = their choice).
     local RunService = game:GetService("RunService")
-    lp.CharacterAdded:Connect(function()
+    track(lp.CharacterAdded:Connect(function()
         ForceIn.lastPos = nil -- a fresh spawn must not be reconstructed
-    end)
+    end))
     local conn = RunService.Heartbeat:Connect(function()
         if not RUNNING or not active("ForceInZone") then
             ForceIn.lastPos = nil
@@ -5739,9 +5744,9 @@ task.spawn(function()
 end)
 
 ----------------------------------------------------------------
--- FARM tab
+-- FARM tab (the tab itself is created with the others at the top - this
+-- block only fills its sections, so the tab order matches the UI)
 ----------------------------------------------------------------
-local TabFarm = Window:AddTab("Farm", "target")
 
 local secFarm = TabFarm:AddSection("Auto Farm")
 local farmHandle
