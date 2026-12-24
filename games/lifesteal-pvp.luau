@@ -1411,6 +1411,7 @@ secCtl:AddKeybind("KeyMaster", {
 
 local secMine = TabMain:AddSection("Mine Aura")
 local fastHandle
+local drillHandle
 fastHandle = secMine:AddToggle("MineAura", {
     Text = "Mine Aura (auto-mines every mine block in range)",
     Default = false,
@@ -1564,7 +1565,7 @@ if Placed then
     end))
 end
 
-secMine:AddToggle("DrillEnable", {
+drillHandle = secMine:AddToggle("DrillEnable", {
     Text = "Drill (your breaks take the whole 3x3 with them)",
     Default = false,
     Tooltip = "Nuker / fast-mine: break one block by hand and every block around it breaks instantly with it - Start+Finish pairs the server accepts without re-checking the hold time. Works on ANY placed block including the PVP zone (your builds, walls, the mine). Size below picks the cube (26 blocks) or the face plane (8). Denies (reach / server pacing) pause the drill automatically. The server is the referee: refused cells would show as denies.",
@@ -5785,8 +5786,9 @@ getgenv().__LS_MINEAURA_STATE = {
     PROTECT = PROTECT,
     Eat = Eat,
     Trash = Trash,
+    Drill = Drill,
     Upgrades = Upgrades,
     Bow = Bow,
     Farm = Farm,
-    handles = { master = masterHandle, fast = fastHandle, aura = auraHandle, whitelist = whitelistHandle, trash = trashHandle },
+    handles = { master = masterHandle, fast = fastHandle, aura = auraHandle, whitelist = whitelistHandle, trash = trashHandle, drill = drillHandle },
 }
