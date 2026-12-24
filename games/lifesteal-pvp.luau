@@ -2142,6 +2142,56 @@ forceInHandle = secSpeed:AddToggle("ForceInZone", {
         if log then log:Info("Force-in-zone " .. (v and "ON - walk in, ejects get absorbed" or "OFF - free to move")) end
     end,
 })
+secSpeed:AddButton({
+    Text = "TP Underground (mine pocket - uncovered by the border)",
+    Callback = function()
+        local char = lp.Character
+        local hrp = char and char:FindFirstChild("HumanoidRootPart")
+        if not hrp then return end
+        getgenv().__LS_TPBACK = hrp.CFrame -- the surface return point
+        -- pick the nearest mine pocket NOT covered by the border boxes
+        local SpawnBorderMod = require(VL.Shared.SpawnBorder)
+        local MineZones = workspace:FindFirstChild("SafeMine") and workspace.SafeMine:FindFirstChild("MineZones")
+        local best, bestD, bestName
+        for _, z in ipairs(MineZones and MineZones:GetChildren() or {}) do
+            local cx, cz, ty = z:GetAttribute("CenterX") or 0, z:GetAttribute("CenterZ") or 0, z:GetAttribute("TopY") or 0
+            local kind = z:GetAttribute("Kind")
+            if kind == "public" or hasRankAccess() then
+                local covered = false
+                for _, piece in ipairs(SpawnBorderMod.pieces or {}) do
+                    if piece.maxX > cx and piece.minX < cx and piece.maxZ > cz and piece.minZ < cz
+                        and piece.maxY > ty - 5 and piece.minY < ty - 5 then
+                        covered = true
+                        break
+                    end
+                end
+                if not covered then
+                    local d = (Vector3.new(cx, ty, cz) - hrp.Position).Magnitude
+                    if not bestD or d < bestD then
+                        best, bestD, bestName = { x = cx, y = ty - 4, z = cz }, d, z.Name
+                    end
+                end
+            end
+        end
+        if not best then
+            if log then log:Warn("TP Underground: no uncovered pocket available") end
+            return
+        end
+        char:PivotTo(CFrame.new(best.x, best.y, best.z))
+        if log then log:Info(string.format("TP Underground: %s, %.0f studs (outside the border boxes - the server cannot eject here)", bestName, bestD)) end
+    end,
+})
+secSpeed:AddButton({
+    Text = "TP Surface (return from underground)",
+    Callback = function()
+        local back = getgenv().__LS_TPBACK
+        local char = lp.Character
+        if back and char then
+            char:PivotTo(back)
+            if log then log:Info("TP Surface: returned") end
+        end
+    end,
+})
 task.spawn(function()
     -- PER-FRAME trajectory reconstruction (RunService.Heartbeat): while
     -- inside, position + momentum are recorded; on a server eject (a big
