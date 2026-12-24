@@ -2133,7 +2133,7 @@ local forceInHandle
 forceInHandle = secSpeed:AddToggle("ForceInZone", {
     Text = "Force-in-zone (fight the eject teleport)",
     Default = false,
-    Tooltip = "WALK INTO THE SAFE ZONE WHILE TAGGED and this pins you inside: once you've entered, EVERY frame where the server ejects you snaps you right back - the tp-back never fails while it's on (per-frame enforcement). Toggle OFF is the only way to leave. Also fixes the underground-drop glitch (you never stay where the server drops you). Resets off on rejoin - re-tick it when you need it.",
+    Tooltip = "WALK INTO THE SAFE ZONE WHILE TAGGED and this counters the server's eject teleports: any teleport-sized snap out of the zone snaps you right back (the tp-back never fails against ejections), but WALKING OUT deliberately always works (gradual movement releases the pin - your choice beats the pin). Also fixes the underground-drop glitch. Resets off on rejoin - re-tick it when you need it.",
     Callback = function(v)
         applyForceIn(v)
         if not v then ForceIn.anchor = nil end
@@ -2156,14 +2156,25 @@ task.spawn(function()
         local hrp = char and char:FindFirstChild("HumanoidRootPart")
         if not hrp or not Grid then return end
         local pos = hrp.Position
+        local prev, prevIn = ForceIn._prev, ForceIn._prevIn
+        ForceIn._prev, ForceIn._prevIn = pos, Grid.inSafeZone(pos)
         if Grid.inSafeZone(pos) then
             ForceIn.anchor = pos
         elseif ForceIn.anchor then
-            hrp.CFrame = CFrame.new(ForceIn.anchor + Vector3.new(0, 2, 0))
-            ForceIn.corrections = ForceIn.corrections + 1
-            if log and os.clock() - (ForceIn._lastLoggedAt or 0) > 3 then
-                ForceIn._lastLoggedAt = os.clock()
-                pcall(function() log:Info("Force-in-zone: pinned inside (" .. ForceIn.corrections .. " ejections countered)") end)
+            local delta = prev and (pos - prev).Magnitude or 0
+            if delta > 6 then
+                -- SERVER EJECT: a teleport-sized jump out of the zone - snap
+                -- back immediately (this is the tp-back; it never fails here)
+                hrp.CFrame = CFrame.new(ForceIn.anchor + Vector3.new(0, 2, 0))
+                ForceIn.corrections = ForceIn.corrections + 1
+                if log and os.clock() - (ForceIn._lastLoggedAt or 0) > 3 then
+                    ForceIn._lastLoggedAt = os.clock()
+                    pcall(function() log:Info("Force-in-zone: eject countered (" .. ForceIn.corrections .. ")") end)
+                end
+            else
+                -- gradual movement across the border = the user WALKING out:
+                -- release (their own choice beats the pin)
+                ForceIn.anchor = nil
             end
         end
     end)
