@@ -1587,6 +1587,12 @@ if BreakStart and hookmetamethod and newcclosure and getnamecallmethod then
                         y = math.floor(tonumber(y) or 0),
                         z = math.floor(tonumber(z) or 0),
                     }
+                    Drill._lastSeq = tonumber(seq)
+                    Drill._lastFace = tonumber(face)
+                    Drill._userCell = cell
+                    Drill._userAt = os.clock()
+                    Drill._log = Drill._log or {}
+                    Drill._log[#Drill._log + 1] = string.format("NC seq=%s face=%s cell=%d,%d,%d", tostring(seq), tostring(face), cell.x, cell.y, cell.z)
                     tryDrill(cell)
                 end
             end
