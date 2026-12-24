@@ -2184,6 +2184,39 @@ task.spawn(function()
         local hum = char and char:FindFirstChildOfClass("Humanoid")
         if not hrp or not hum or hum.Health <= 0 or not Grid then return end
         local pos = hrp.Position
+        local inZone = Grid.inSafeZone(pos)
+        local prevIn = ForceIn._prevIn
+        ForceIn._prevIn = inZone
+        -- CROSSING IN while tagged: FLICKER underground for two frames and
+        -- return to the crossing spot. The server's replication then shows
+        -- in -> underground -> in: its eject check keeps sampling the
+        -- underground state instead of "inside the zone", so the eject may
+        -- never trigger (the server's position pointer is somewhere else
+        -- than the player - the user's own idea).
+        if inZone and not prevIn and tagged then
+            local nowC = os.clock()
+            if nowC - (ForceIn._lastFlicker or 0) > 0.5 then
+                ForceIn._lastFlicker = nowC
+                ForceIn.anchorSpot = pos
+                ForceIn.lastPos = pos
+                ForceIn.lastVel = hrp.AssemblyLinearVelocity
+                ForceIn.lastAt = nowC
+                ForceIn._flickerUntil = nowC + 0.08
+                task.spawn(function()
+                    local c2 = lp.Character
+                    local h2 = c2 and c2:FindFirstChild("HumanoidRootPart")
+                    if not h2 then return end
+                    h2.CFrame = CFrame.new(ForceIn.anchorSpot + Vector3.new(0, -40, 0))
+                    task.wait(0.05)
+                    local c3 = lp.Character
+                    local h3 = c3 and c3:FindFirstChild("HumanoidRootPart")
+                    if h3 and ForceIn.anchorSpot then
+                        h3.CFrame = CFrame.new(ForceIn.anchorSpot)
+                    end
+                end)
+                return
+            end
+        end
         local lastPos, lastVel, lastAt = ForceIn.lastPos, ForceIn.lastVel, ForceIn.lastAt
         if lastPos then
             local dt = os.clock() - (lastAt or os.clock())
@@ -2193,8 +2226,9 @@ task.spawn(function()
             -- a server eject. The old fixed delta-6 threshold misread SMALL
             -- border ejections as walk-outs (delta <= 6 when standing near
             -- the wall) - that was the in-place stutter on entry.
+            -- (skipped during the flicker: the underground hop is ours)
             local maxOwn = lastVel.Magnitude * dt * 2 + 1
-            if delta > maxOwn then
+            if delta > maxOwn and os.clock() > (ForceIn._flickerUntil or 0) then
                 -- EJECT: reconstruct the trajectory - place them where their
                 -- own momentum would have carried them, momentum restored,
                 -- SAME frame: the eject is overwritten before it renders.
