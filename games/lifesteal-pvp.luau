@@ -2155,6 +2155,7 @@ local function tpUnderground()
     local SpawnBorderMod = require(VL.Shared.SpawnBorder)
     local MineZones = workspace:FindFirstChild("SafeMine") and workspace.SafeMine:FindFirstChild("MineZones")
     local best, bestD, bestName
+    local skippedRank = {}
     for _, z in ipairs(MineZones and MineZones:GetChildren() or {}) do
         local cx, cz, ty = z:GetAttribute("CenterX") or 0, z:GetAttribute("CenterZ") or 0, z:GetAttribute("TopY") or 0
         local kind = z:GetAttribute("Kind")
@@ -2173,14 +2174,24 @@ local function tpUnderground()
                     best, bestD, bestName = { x = cx, y = ty - 4, z = cz }, d, z.Name
                 end
             end
+        elseif kind == "rank" then
+            -- hard rank gate: a player without a rank is NEVER teleported
+            -- into a rank pocket (this script is public - other users run it)
+            skippedRank[#skippedRank + 1] = z.Name
         end
     end
     if not best then
-        if log then log:Warn("TP Underground: no uncovered pocket available") end
+        if log then
+            log:Warn("TP Underground: no uncovered pocket available" .. (#skippedRank > 0
+                and (" - rank pockets locked without a rank: " .. table.concat(skippedRank, ", ")) or ""))
+        end
         return
     end
     char:PivotTo(CFrame.new(best.x, best.y, best.z))
-    if log then log:Info(string.format("TP Underground: %s, %.0f studs (outside the border boxes - the server cannot eject here)", bestName, bestD)) end
+    if log then
+        log:Info(string.format("TP Underground: %s, %.0f studs (outside the border boxes - the server cannot eject here)%s",
+            bestName, bestD, #skippedRank > 0 and (" | rank pockets skipped (no rank): " .. table.concat(skippedRank, ", ")) or ""))
+    end
 end
 secZone:AddButton({
     Text = "TP Underground (mine pocket - uncovered by the border)",
