@@ -2204,6 +2204,11 @@ secZone:AddKeybind("KeyTPUnder", {
     Tooltip = "Fires TP Underground instantly - teleport into the nearest mine pocket the border boxes cannot reach (verified: the server's eject never fires there). Works while combat-tagged.",
     Callback = function() tpUnderground() end,
 })
+secZone:AddSlider("AutoTPHP", {
+    Text = "Auto TP Underground at HP",
+    Min = 0, Max = 100, Default = 30, Increment = 5, Suffix = "%",
+    Tooltip = "0 = off. When your health drops to this %, you are auto-teleported into the mine pocket the border boxes cannot reach - works mid-fight while tagged (verified: no server eject there). 45 s cooldown between auto-TPs; skipped if you are already underground. Pair with Auto Armor Swap: survive on swaps, and this pulls you out before the armor actually breaks.",
+})
 task.spawn(function()
     -- PER-FRAME trajectory reconstruction (RunService.Heartbeat): while
     -- inside, position + momentum are recorded; on a server eject (a big
@@ -2320,6 +2325,32 @@ task.spawn(function()
         ForceIn.lastAt = os.clock()
     end)
     track(conn)
+end)
+
+-- AUTO TP: health-triggered underground escape (user request 2026-12-24)
+-- When HP drops below the slider %, fire tpUnderground() - the mine pocket
+-- the border boxes cannot reach, verified eject-free. Cooldown 45 s so a
+-- long fight does not churn; skipped while already underground (Y < -10).
+task.spawn(function()
+    while RUNNING do
+        local okL, errL = pcall(function()
+            local pct = tonumber(EZ.Flags.AutoTPHP) or 0
+            if pct <= 0 or EZ.Flags.MasterEnable ~= true then return end
+            local char = lp.Character
+            local hrp = char and char:FindFirstChild("HumanoidRootPart")
+            local hum = char and char:FindFirstChildOfClass("Humanoid")
+            if not hrp or not hum or hum.Health <= 0 then return end
+            if hrp.Position.Y < -10 then return end -- already underground
+            local hpPct = hum.Health / math.max(1, hum.MaxHealth) * 100
+            if hpPct <= pct and os.clock() - (ForceIn._lastAutoTP or 0) > 45 then
+                ForceIn._lastAutoTP = os.clock()
+                tpUnderground()
+                if log then pcall(function() log:Info(string.format("Auto TP: HP %.0f%% <= %d%% - underground", hpPct, pct)) end) end
+            end
+        end)
+        if not okL and log then pcall(function() log:Warn("Auto TP error: " .. tostring(errL)) end) end
+        task.wait(0.5)
+    end
 end)
 
 ----------------------------------------------------------------
@@ -5992,6 +6023,7 @@ for _, pair in {
     { "EatCombat", true }, { "AuraWhileEating", true },
     { "TrashDropTagged", true }, { "TrashScanEvery", 2 },
     { "DrillEnable", false }, { "AutoRepairAll", true }, { "ArmorSwap", true }, { "ArmorSwapPct", 20 },
+    { "AutoTPHP", 30 },
     { "FarmBots", true }, { "FarmMobs", true }, { "FarmLoot", true },
     { "FarmLootTier", "high" }, { "FarmThreatSkip", true }, { "FarmThreatMax", 40 },
     { "FarmDmgWindow", 30 }, { "FarmRetreatSec", 4 }, { "FarmMultiPlayers", 2 },
