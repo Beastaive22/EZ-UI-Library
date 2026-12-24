@@ -2157,6 +2157,28 @@ task.spawn(function()
             ForceIn.lastPos = nil
             return
         end
+        -- COMBAT RULE: an UNTAGGED player inside the zone is completely
+        -- normal (the zone is theirs) - a player pinned/teleported around
+        -- in there while untagged looks like cheating to everyone watching.
+        -- Release 1 s after the combat tag clears; until then keep
+        -- absorbing any straggler eject.
+        local nowS = workspace:GetServerTimeNow()
+        local tagged = (lp:GetAttribute("CombatUntil") or 0) > nowS
+            or ((lp.Character and lp.Character:GetAttribute("CombatUntil") or 0) > nowS)
+        if not tagged then
+            ForceIn.untaggedAt = ForceIn.untaggedAt or os.clock()
+            if os.clock() - ForceIn.untaggedAt > 1 then
+                applyForceIn(false)
+                ForceIn.lastPos = nil
+                ForceIn.untaggedAt = nil
+                EZ.Flags.ForceInZone = false
+                if forceInHandle then pcall(function() forceInHandle:Set(false) end) end
+                if log then pcall(function() log:Info("Force-in-zone: released - combat over, you are free (and allowed in here now)") end) end
+                return
+            end
+        else
+            ForceIn.untaggedAt = nil
+        end
         local char = lp.Character
         local hrp = char and char:FindFirstChild("HumanoidRootPart")
         local hum = char and char:FindFirstChildOfClass("Humanoid")
