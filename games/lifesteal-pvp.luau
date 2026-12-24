@@ -1462,64 +1462,137 @@ secMine:AddToggle("AutoRegen", {
 -- the Pending seq bookkeeping, so there is no chain reaction. Denies
 -- (reach / token bucket) pause the drill.
 ----------------------------------------------------------------
+-- THE DRILL (nuker / fast-mine, rebuilt for the [BACK] chunked world):
+-- mineable blocks are VARIABLE-SIZE parts (3x3x3 cells up to 9x12x24 slabs)
+-- under VL_World.WypelnienieTerenu / StrefaPvP / Placed / Deep, and keep-style
+-- terrain parts are NEVER removed on break - so the trigger is the user's
+-- own BlockBreakStart: the moment they start mining a cell, the drill fires
+-- Start+Finish for every breakable part overlapping the 3x3x3 cell cube
+-- around it (minus the claimed cell - their own swing finishes that one).
+-- Each part is claimed by its NEAREST-SURFACE cell (a slab's center cell can
+-- sit out of reach and get silently denied - verified live). Fires are
+-- paced 0.04 s; denies (reach / token bucket) pause the drill 0.3 s. Our
+-- own + the mine aura's fires are excluded via the Pending seq bookkeeping.
 local Drill = {
-    Config = { Size = "3x3x3" }, -- kept for compat; both sizes drill touching parts now
-    Stats = { drilled = 0, denied = 0, last = "-" },
-    _userPart = nil,
-    _userCell = nil,
-    _userAt = 0,
+    Stats = { drilled = 0, denied = 0, last = "-", lastError = "" },
+    _queuedCell = nil,
     _firing = false,
     _denyUntil = 0,
+    _namecallInstalled = false,
 }
 local DrillBlocks
 pcall(function() DrillBlocks = require(VL.Config.Blocks) end)
 
 local function drillTypeOk(part)
-    if not DrillBlocks then return true end -- unknown-type parts still break
+    if not DrillBlocks then return true end
     local def = DrillBlocks.Types[part.Name] or DrillBlocks.Types[part.Name:lower()]
     if not def then return true end
     if def.unbreakable or def.fixedTicks ~= nil then return false end
     return def.hardness ~= nil
 end
 
--- every VL_World block part: the old flat Placed folder plus the relaunch's
--- chunked terrain (WypelnienieTerenu / StrefaPvP / Deep)
 local function drillBlocks()
     local VLW = workspace:FindFirstChild("VL_World")
     if not VLW then return {} end
     return VLW:GetDescendants()
 end
 
-local function drillResolvePart(cell)
-    local wx = ORIGIN_X + (cell.x + 0.5) * BLOCK
-    local wy = (cell.y + 0.5) * BLOCK
-    local wz = ORIGIN_Z + (cell.z + 0.5) * BLOCK
-    local pos = Vector3.new(wx, wy, wz)
+local function drillCell(cell)
+    -- the claimed cell expanded by one cell in every direction, as an AABB
+    local lo = Vector3.new(ORIGIN_X + (cell.x - 0.5) * BLOCK, (cell.y - 0.5) * BLOCK, ORIGIN_Z + (cell.z - 0.5) * BLOCK)
+    local hi = Vector3.new(ORIGIN_X + (cell.x + 1.5) * BLOCK, (cell.y + 1.5) * BLOCK, ORIGIN_Z + (cell.z + 1.5) * BLOCK)
+    local char = lp.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    local list = {}
     for _, p in ipairs(drillBlocks()) do
-        if p:IsA("BasePart") and p.Parent then
-            local rel = pos - p.Position
-            if math.abs(rel.X) <= p.Size.X / 2 + 1.5
-                and math.abs(rel.Y) <= p.Size.Y / 2 + 1.5
-                and math.abs(rel.Z) <= p.Size.Z / 2 + 1.5 then
-                if drillTypeOk(p) then return p end
+        if p:IsA("BasePart") and p.Parent and drillTypeOk(p) then
+            local overlap =
+                p.Position.X + p.Size.X / 2 >= lo.X and p.Position.X - p.Size.X / 2 <= hi.X
+                and p.Position.Y + p.Size.Y / 2 >= lo.Y and p.Position.Y - p.Size.Y / 2 <= hi.Y
+                and p.Position.Z + p.Size.Z / 2 >= lo.Z and p.Position.Z - p.Size.Z / 2 <= hi.Z
+            if overlap then
+                local claim = p.Position
+                if hrp then
+                    claim = Vector3.new(
+                        math.clamp(hrp.Position.X, p.Position.X - p.Size.X / 2, p.Position.X + p.Size.X / 2),
+                        math.clamp(hrp.Position.Y, p.Position.Y - p.Size.Y / 2, p.Position.Y + p.Size.Y / 2),
+                        math.clamp(hrp.Position.Z, p.Position.Z - p.Size.Z / 2, p.Position.Z + p.Size.Z / 2))
+                end
+                local cx, cy, cz = toCell(claim)
+                local wx = ORIGIN_X + (cx + 0.5) * BLOCK
+                local wy = (cy + 0.5) * BLOCK
+                local wz = ORIGIN_Z + (cz + 0.5) * BLOCK
+                local distBlocks = (Vector3.new(wx, wy, wz) - hrp.Position).Magnitude / BLOCK
+                if distBlocks <= radiusBlocks + 1.5 then
+                    list[#list + 1] = { p = p, x = cx, y = cy, z = cz, d = distBlocks }
+                end
             end
         end
     end
-    return nil
+    if #list == 0 then return 0 end
+    table.sort(list, function(a, b) return a.d < b.d end)
+    while #list > 30 do table.remove(list) end
+    local fired = 0
+    for _, t in ipairs(list) do
+        while os.clock() < Drill._denyUntil do
+            task.wait(0.05)
+        end
+        if not active("DrillEnable") then break end
+        if t.x == cell.x and t.y == cell.y and t.z == cell.z then
+            -- their own swing finishes the claimed cell
+        else
+            fireBreak({ part = t.p, x = t.x, y = t.y, z = t.z, key = cellKey(t.x, t.y, t.z) })
+            Drill.Stats.drilled = Drill.Stats.drilled + 1
+            fired = fired + 1
+            task.wait(0.04)
+        end
+    end
+    Drill.Stats.last = string.format("%d parts", fired)
+    return fired
 end
 
-if BreakStart and oth and oth.hook then
+local function tryDrill(cell)
+    if not active("DrillEnable") then return end
+    if Drill._firing then
+        Drill._queuedCell = cell -- their next block drills after this burst
+        return
+    end
+    Drill._firing = true
+    task.spawn(function()
+        local n = drillCell(cell)
+        if n > 0 and log then pcall(function() log:Info("Drill: " .. n .. " blocks") end) end
+        local qc = Drill._queuedCell
+        Drill._queuedCell = nil
+        if qc then
+            n = n + drillCell(qc)
+        end
+        Drill._firing = false
+    end)
+end
+
+-- capture: EVERY BlockBreakStart FireServer through the __namecall hook
+-- (intercepts the game's own Build-module calls; the oth.hook closure path
+-- verified NOT to intercept them - a manual-style break captured nothing
+-- while the part was destroyed)
+if BreakStart and hookmetamethod and newcclosure and getnamecallmethod then
     pcall(function()
-        local startFire = BreakStart.FireServer
-        oth.hook(startFire, function(self, x, y, z, face, seq)
-            if self == BreakStart and not Drill._firing and Pending[seq] == nil then
-                local cell = { x = tonumber(x), y = tonumber(y), z = tonumber(z) }
-                Drill._userCell = cell
-                Drill._userAt = os.clock()
-                Drill._userPart = drillResolvePart(cell)
+        local oldNamecall
+        oldNamecall = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
+            local method = getnamecallmethod()
+            if method == "FireServer" and self == BreakStart and not Drill._firing then
+                local x, y, z, face, seq = ...
+                if type(x) == "number" and (seq == nil or Pending[seq] == nil) then
+                    local cell = {
+                        x = math.floor(tonumber(x) or 0),
+                        y = math.floor(tonumber(y) or 0),
+                        z = math.floor(tonumber(z) or 0),
+                    }
+                    tryDrill(cell)
+                end
             end
-            return oth.get_root_callback()(self, x, y, z, face, seq)
-        end)
+            return oldNamecall(self, ...)
+        end))
+        Drill._namecallInstalled = true
     end)
 end
 if BlockDeny then
@@ -1530,72 +1603,6 @@ if BlockDeny then
         end
     end))
 end
-local function drillAroundPart(part)
-    local pos, size = part.Position, part.Size
-    local maxDim = math.max(size.X, size.Y, size.Z)
-    -- touching parts only: box adjacency with a small epsilon
-    local candidates = {}
-    for _, p in ipairs(drillBlocks()) do
-        if p ~= part and p:IsA("BasePart") and p.Parent and drillTypeOk(p) then
-            local rel = p.Position - pos
-            if math.abs(rel.X) <= (p.Size.X + size.X) / 2 + 0.5
-                and math.abs(rel.Y) <= (p.Size.Y + size.Y) / 2 + 0.5
-                and math.abs(rel.Z) <= (p.Size.Z + size.Z) / 2 + 0.5 then
-                candidates[#candidates + 1] = p
-            end
-        end
-    end
-    table.sort(candidates, function(a, b)
-        return (a.Position - pos).Magnitude < (b.Position - pos).Magnitude
-    end)
-    while #candidates > 30 do table.remove(candidates) end
-    -- reach filter: distance from the character to the NEAREST point of the
-    -- neighbor's box (slab centers can sit far out while their face is close)
-    local char = lp.Character
-    local hrp = char and char:FindFirstChild("HumanoidRootPart")
-    local list = {}
-    for _, p in ipairs(candidates) do
-        local keep = true
-        if hrp then
-            local closest = Vector3.new(
-                math.clamp(hrp.Position.X, p.Position.X - p.Size.X / 2, p.Position.X + p.Size.X / 2),
-                math.clamp(hrp.Position.Y, p.Position.Y - p.Size.Y / 2, p.Position.Y + p.Size.Y / 2),
-                math.clamp(hrp.Position.Z, p.Position.Z - p.Size.Z / 2, p.Position.Z + p.Size.Z / 2))
-            keep = (closest - hrp.Position).Magnitude <= radiusBlocks * BLOCK + 6
-        end
-        if keep then list[#list + 1] = p end
-    end
-    if #list == 0 then return end
-    Drill._firing = true
-    task.spawn(function()
-        local fired = 0
-        for _, p in ipairs(list) do
-            while os.clock() < Drill._denyUntil do
-                task.wait(0.05)
-            end
-            if not active("DrillEnable") then break end
-            local cx, cy, cz = toCell(p.Position)
-            fireBreak({ part = p, x = cx, y = cy, z = cz, key = cellKey(cx, cy, cz) })
-            Drill.Stats.drilled = Drill.Stats.drilled + 1
-            fired = fired + 1
-            task.wait(0.04)
-        end
-        Drill.Stats.last = string.format("%d parts", fired)
-        Drill._firing = false
-    end)
-end
-local VLWorldFolder = workspace:FindFirstChild("VL_World")
-if VLWorldFolder then
-    track(VLWorldFolder.DescendantRemoving:Connect(function(inst)
-        if not active("DrillEnable") or Drill._firing then return end
-        if not inst:IsA("BasePart") or inst ~= Drill._userPart then return end
-        Drill._userPart = nil
-        task.spawn(function()
-            drillAroundPart(inst)
-        end)
-    end))
-end
-
 drillHandle = secMine:AddToggle("DrillEnable", {
     Text = "Drill (your breaks take the whole 3x3 with them)",
     Default = false,
