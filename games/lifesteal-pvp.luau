@@ -4,7 +4,7 @@
 if game.GameId ~= 10792941680 and game.GameId ~= 10779163602 then return end
 
 --[[
-    LifeSteal PVP — Mine Aura · Kill Aura · Auto Eat · Auto Trash · Auto Upgrades
+    LifeSteal PVP — Mine Aura · Kill Aura · Auto Eat · Auto Trash · Auto Upgrades · Market Sniper
     Built on EZ-UI-Library (https://github.com/Beastaive22/EZ-UI-Library)
     Executor: Potassium / sUNC
 
@@ -1387,7 +1387,719 @@ local TabESP = Window:AddTab("ESP", "eye")
 local TabStatus = Window:AddTab("Status", "chart-line")
 local TabTrash = Window:AddTab("Trash", "trash-2")
 local TabUpg = Window:AddTab("Upgrades", "trending-up")
+local TabMarket = Window:AddTab("Market", "store")
 local TabPerf = Window:AddTab("Perf", "gauge")
+
+----------------------------------------------------------------
+-- MARKET tab (Market Sniper) - 2026-12-24
+-- Engine + UI live inside one function (Luau 200 top-local cap).
+-- Mechanics doc: engine header in
+-- "Downloads/Roblox Script Projects/LifeSteal PVP/market-sniper.luau"
+-- + the game note. Remote calls: page (read-only) verified live
+-- headless; buy = the game's own confirm-dialog call. Safety rails:
+-- session spend cap, money guard, own-listing skip, call timeouts,
+-- force-off at load (never auto-starts from a saved config).
+----------------------------------------------------------------
+local function marketMain()
+--[[
+    Market Sniper engine - LifeSteal PVP (2026-12-24)
+    UI-free engine for the hub's Market tab (same pattern as auto-trash.luau).
+    All mechanics live-verified 2026-12-24 (game note "Market Sniper recon"):
+
+      * VLRemotes.Market (RemoteFunction) is stateless - "page" answered
+        with the market window CLOSED (verified live).
+      * Market:InvokeServer("page", sort, q, page, cursor) ->
+        {ok, list, pages, total, vid, page, q, sort}.
+        Row = { lid, item = {i, n, d, e}, p = price, sn = seller,
+                left = seconds left, mine = own listing }.
+      * q matches the item DISPLAY NAME, case-insensitive substring:
+        "Netherite Sword" hits (513 rows), the id "netherite_sword" does
+        not (0 rows). "ench" even matches "Bottle o' Enchanting".
+      * sort "cheap" puts the cheapest listing first, so a snipe candidate
+        is always at the front of page 1.
+      * Market:InvokeServer("buy", lid, price) -> {ok, msg?} - this is
+        exactly what the game's own confirm dialog sends (MarketUI line
+        ~1764); the listing's CURRENT price rides along as a race guard.
+      * THE BUY IS NPC-GATED (probed live 2026-12-24): the server refuses
+        buys away from the Market NPC (HeartbreakSpawn.NPCs.Market at
+        -51, 27.16, 0, inside the spawn safe zone) with "Go back to the
+        Market NPC." Page calls work anywhere; firing the NPC's
+        ProximityPrompt from range does NOT unlock buying - the gate is
+        true distance at buy time. The engine either buys within range
+        or (opt-in Config.AutoTP) hops to the NPC, buys and hops back.
+        Tagged players get ejected from the safe zone, so AutoTP skips
+        tagged ticks (the hop itself is otherwise position-correction
+        territory, not ban territory - see TP Underground).
+      * "Your inventory is full!" - a full bag (41/41) blocks every buy;
+        the engine backs off 30 s and says so instead of hammering.
+      * Server rate limits (VL.Config.Market.Rate token buckets):
+        page ~3/s refill (burst 8), buy ~1/s (burst 3). The engine spaces
+        page calls 0.4 s apart and buys 1.05 s apart - never faster than
+        a player clicking through the UI.
+      * Market scale during recon: 302 pages x 36 rows (~10.8k listings);
+        netherite swords 1032+ (user ballpark 1k-2k), netherite axes 699.
+
+    Safety rails (spends REAL money - the bin wipes taught us why these
+    are load-bearing):
+      * Session spend cap (Config.Cap, $) counts CONFIRMED buys and
+        force-stops the engine when hit; 0 = off (not recommended).
+      * The Money attribute is checked before every buy.
+      * Own listings (row.mine) are never bought.
+      * Every remote call runs detached with a client-side timeout - a
+        hung server reply cannot freeze the loop (the MenuCommand
+        InvokeServer("bin") hang trap). A buy that times out is
+        reconciled against the Money attribute so spent tracking stays
+        honest in both directions.
+      * Rules persist to Potassium workspace file
+        LifeStealMarketSniper/rules.txt (one "price=query" per line), so
+        a rule left behind keeps sniping after a rejoin - remove rules
+        you no longer want.
+
+    Public API (getgenv().__LS_MARKET):
+      Market.Config        {ScanEvery=10, Cap=1000, SkipEnchanted=false}
+      Market.Rules         array of {max=number, q=string, key=string}
+      Market.AddRule(q, price)  -> ok, msg  (+ read-only match probe)
+      Market.RemoveRule(key)    -> ok, msg   (key from RuleValues())
+      Market.RuleValues()       -> {[key]="display"} for a dropdown
+      Market.RulesText()        -> multiline rules readout
+      Market.ScanOnce()         -> one full scan cycle now
+      Market.Stats              {scans, bought, spent, refused, last, lastScan}
+      Market.Enabled()          -> run gate (hub overrides with MasterEnable)
+      Market.forceOff()         -> stop + untick (hub wires _handle)
+      Market.OnEvent            optional (kind, text) logger
+        kinds: "info", "warn", "buy" (a confirmed snipe)
+]]
+
+if getgenv().__LS_MARKET_LOADED then
+    pcall(function() getgenv().__LS_MARKET_DESTROY() end)
+end
+
+local Players = game:GetService("Players")
+local lp = Players.LocalPlayer
+
+local Market = {
+    enabled = false,
+    Config = { ScanEvery = 10, Cap = 1000, SkipEnchanted = false, AutoTP = false },
+    Rules = {},
+    Stats = { scans = 0, bought = 0, spent = 0, refused = 0, missed = 0, last = "-", lastScan = "-" },
+    OnEvent = nil,
+    STOP = false,
+    _lastBuy = 0,
+    _lastRefusedLog = 0,
+    _lastMissedLog = 0,
+    _invFullUntil = 0,
+    _noRulesWarned = nil,
+}
+Market.Enabled = function() return Market.enabled == true end
+
+local function say(kind, text)
+    if Market.OnEvent then pcall(Market.OnEvent, kind, text) end
+end
+
+-- remotes + item names (self-contained so the file also loads standalone)
+local VLRemotes = game:GetService("ReplicatedStorage"):FindFirstChild("VLRemotes")
+local MarketR = VLRemotes and VLRemotes:FindFirstChild("Market")
+local ItemsDefs
+pcall(function()
+    ItemsDefs = require(game:GetService("ReplicatedStorage"):WaitForChild("VL"):WaitForChild("Config"):WaitForChild("Items")).Defs
+end)
+
+----------------------------------------------------------------
+-- Rules persistence (writefile, Potassium workspace-relative)
+----------------------------------------------------------------
+local RULES_DIR = "LifeStealMarketSniper"
+local RULES_FILE = RULES_DIR .. "/rules.txt"
+
+local function ruleKey(q, max)
+    return q .. "$" .. tostring(max)
+end
+
+local function saveRules()
+    pcall(function()
+        if not isfolder(RULES_DIR) then makefolder(RULES_DIR) end
+        local lines = {}
+        for _, r in ipairs(Market.Rules) do
+            table.insert(lines, tostring(r.max) .. "=" .. r.q)
+        end
+        writefile(RULES_FILE, table.concat(lines, "\n"))
+    end)
+end
+
+local function loadRules()
+    Market.Rules = {}
+    pcall(function()
+        if isfile(RULES_FILE) then
+            for line in string.gmatch(readfile(RULES_FILE) or "", "[^\r\n]+") do
+                local price, q = line:match("^%s*(%d+)%s*=(.+)$")
+                if price and q and q:match("%S") then
+                    q = q:match("^%s*(.-)%s*$")
+                    table.insert(Market.Rules, { max = tonumber(price), q = q:sub(1, 24), key = ruleKey(q:sub(1, 24), tonumber(price)) })
+                end
+            end
+        end
+    end)
+end
+
+----------------------------------------------------------------
+-- Remote plumbing (detached invokes with timeouts)
+----------------------------------------------------------------
+local function invokeWithTimeout(fn, timeoutS)
+    local done, result = false, nil
+    task.spawn(function()
+        local ok, res = pcall(fn)
+        result = ok and res or nil
+        done = true
+    end)
+    local t0 = os.clock()
+    while not done and os.clock() - t0 < (timeoutS or 8) do
+        task.wait(0.1)
+    end
+    return done, result
+end
+
+local function moneyNow()
+    return tonumber(lp:GetAttribute("Money")) or 0
+end
+
+-- Auto Trash interplay (learned the hard way, live 2026-12-24): the trash
+-- engine's event path bins a junk-listed item ~0.4 s after it lands in the
+-- bag - a sniped item matching the junk list is money down the drain. The
+-- engine therefore warns when a rule targets a junk-listed item and again
+-- when such a buy lands.
+local nameToId
+local function idForName(name)
+    if not ItemsDefs then return nil end
+    if not nameToId then
+        nameToId = {}
+        for id, def in pairs(ItemsDefs) do
+            if type(def) == "table" and type(def.name) == "string" then
+                nameToId[def.name] = id
+            end
+        end
+    end
+    return nameToId[name]
+end
+
+local function trashJunkIds()
+    local T = getgenv().__LS_AUTOTRASH
+    return T and T.Config and T.Config.JunkIds or nil
+end
+
+local function warnJunkIfListed(id, context)
+    if not id then return end
+    local junk = trashJunkIds()
+    if junk and junk[id] then
+        local T = getgenv().__LS_AUTOTRASH
+        local hotbarSafe = T and T.Config and T.Config.IncludeHotbar ~= true
+        say("warn", context .. " - but your Auto Trash junk list contains '" .. id
+            .. (hotbarSafe and "' and will bin it seconds after it lands. Move sniped copies to your hotbar (trash never touches slots 1-9), or remove '" .. id .. "' from the Auto Trash junk list."
+                or "' and will bin it seconds after it lands (your trash sweeps the hotbar too). Remove '" .. id .. "' from the Auto Trash junk list or it's money down the drain."))
+    end
+end
+
+-- Market NPC gate (probed live 2026-12-24): buys are refused away from the
+-- NPC with "Go back to the Market NPC." - page calls work anywhere, prompt
+-- firing does not unlock it; the gate is true distance at buy time.
+local NPC_POS = Vector3.new(-51, 27.16, 0)
+local BUY_RANGE = 25
+
+local function nearNPC()
+    local char = lp.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return false, 0 end
+    local d = (hrp.Position - NPC_POS).Magnitude
+    return d <= BUY_RANGE, d
+end
+
+local function tagged()
+    local t = tonumber(lp:GetAttribute("CombatUntil")) or 0
+    return t > workspace:GetServerTimeNow()
+end
+
+local function eating()
+    local char = lp.Character
+    return (char and char:GetAttribute("Eating")) == true
+end
+
+local function tpNearNPC()
+    local char = lp.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return nil end
+    local saved = hrp.CFrame
+    hrp.CFrame = CFrame.new(-46, 29.2, 0)
+    task.wait(0.35)
+    return saved
+end
+
+local function restoreCFrame(saved)
+    if not saved then return end
+    local hrp = lp.Character and lp.Character:FindFirstChild("HumanoidRootPart")
+    if hrp then hrp.CFrame = saved end
+end
+
+function Market.PageCall(q)
+    if not MarketR then return nil end
+    local done, res = invokeWithTimeout(function()
+        return MarketR:InvokeServer("page", "cheap", q, 1, nil)
+    end, 8)
+    if not done then
+        say("warn", "market page call timed out - skipping this tick")
+        return nil
+    end
+    return res
+end
+
+local function itemOf(row)
+    local it = row and row.item
+    if type(it) ~= "table" then return "?", 1, false end
+    local def = ItemsDefs and ItemsDefs[it.i]
+    local nm = (def and def.name) or tostring(it.i)
+    return nm, tonumber(it.n) or 1, (type(it.e) == "table" and next(it.e) ~= nil) or false
+end
+
+-- cheapest page for one rule -> first buyable row (list is cheapest-first)
+local function candidateFor(rule, seenLids)
+    local res = Market.PageCall(rule.q)
+    if type(res) ~= "table" or not res.ok then
+        if type(res) == "table" and res.slow then
+            task.wait(math.clamp((tonumber(res.retryIn) or 0.4) * 1.5, 0.4, 2))
+        end
+        return nil
+    end
+    for _, row in ipairs(res.list or {}) do
+        local p = tonumber(row.p)
+        if p and row.mine ~= true and not seenLids[row.lid] and p <= rule.max then
+            local nm, n, ench = itemOf(row)
+            if not (Market.Config.SkipEnchanted and ench) and moneyNow() >= p then
+                return row, p, nm, n
+            end
+        end
+    end
+    return nil
+end
+
+local function countBought(p, nm, n, row, rule, how)
+    Market.Stats.bought = Market.Stats.bought + 1
+    Market.Stats.spent = Market.Stats.spent + p
+    Market.Stats.last = nm .. " x" .. n .. " $" .. tostring(p) .. " (from " .. tostring(row.sn) .. ")" .. how
+    say("buy", Market.Stats.last .. " - rule: '" .. rule.q .. "' <= $" .. tostring(rule.max))
+    local it = row.item
+    if type(it) == "table" then
+        warnJunkIfListed(it.i, "sniped " .. nm .. " $" .. tostring(p))
+    end
+end
+
+local function buyRow(row, p, nm, n, rule)
+    local before = moneyNow()
+    local done, res = invokeWithTimeout(function()
+        return MarketR:InvokeServer("buy", row.lid, p)
+    end, 8)
+    Market._lastBuy = os.clock()
+    if not done then
+        -- the invoke may still have landed server-side; reconcile with money
+        task.wait(1.2)
+        local dropped = before - moneyNow()
+        if dropped >= p * 0.5 then
+            countBought(p, nm, n, row, rule, " [timeout-reconciled]")
+            say("warn", "buy reply timed out but money dropped by ~$" .. tostring(dropped) .. " - counted as bought")
+            return true
+        end
+        Market.Stats.refused = Market.Stats.refused + 1
+        say("warn", "buy timed out with no money movement - treated as refused (" .. nm .. " $" .. tostring(p) .. ")")
+        return false
+    end
+    if type(res) == "table" and res.ok then
+        countBought(p, nm, n, row, rule, "")
+        return true
+    end
+    Market.Stats.refused = Market.Stats.refused + 1
+    local msg = type(res) == "table" and tostring(res.msg or "?") or "?"
+    if msg:lower():find("full") then
+        Market._invFullUntil = os.clock() + 30
+    end
+    if os.clock() - Market._lastRefusedLog > 10 then
+        Market._lastRefusedLog = os.clock()
+        say("warn", "buy refused (" .. msg .. ") - " .. nm .. " $" .. tostring(p) .. " from " .. tostring(row.sn))
+    end
+    return false
+end
+
+----------------------------------------------------------------
+-- Public API
+----------------------------------------------------------------
+function Market.AddRule(q, price)
+    q = tostring(q or ""):match("^%s*(.-)%s*$") or ""
+    price = tonumber(price)
+    if q == "" then
+        return false, "pick an item in the 'Item' dropdown first"
+    end
+    if #q > 24 then q = q:sub(1, 24) end
+    if not price or price < 10 then
+        return false, "max price must be a number >= 10 (the market's minimum price)"
+    end
+    -- one rule per item: re-picking the same item with a new price UPDATES
+    -- it (matches the pick-item -> set-price mental model)
+    for _, r in ipairs(Market.Rules) do
+        if r.q:lower() == q:lower() then
+            local was = r.max
+            r.max = price
+            r.key = ruleKey(r.q, price)
+            saveRules()
+            if was ~= price then
+                say("info", "rule updated - '" .. r.q .. "' now <= $" .. tostring(price) .. " (was $" .. tostring(was) .. ")")
+            end
+            return true, "rule updated - '" .. r.q .. "' <= $" .. tostring(price)
+        end
+    end
+    if #Market.Rules >= 12 then return false, "12 rules max (keeps every scan under ~5 s)" end
+    table.insert(Market.Rules, { max = price, q = q, key = ruleKey(q, price) })
+    saveRules()
+    say("info", "rule armed - buy '" .. q .. "' whenever it is listed under $" .. tostring(price))
+    warnJunkIfListed(idForName(q), "rule armed for '" .. q .. "'")
+    task.spawn(function()
+        local res = Market.PageCall(q)
+        local total = type(res) == "table" and res.ok and tonumber(res.total) or nil
+        if total == 0 then
+            say("warn", "0 listings match '" .. q .. "' right now - nobody is selling it at the moment (the rule stays armed)")
+        elseif total then
+            say("info", "'" .. q .. "': " .. tostring(total) .. " listings on the market right now")
+        end
+    end)
+    return true, "rule armed - '" .. q .. "' <= $" .. tostring(price)
+end
+
+function Market.RemoveRuleByName(q)
+    q = tostring(q or ""):match("^%s*(.-)%s*$") or ""
+    if q == "" then
+        return false, "pick the item in the 'Item' dropdown first"
+    end
+    for i, r in ipairs(Market.Rules) do
+        if r.q:lower() == q:lower() then
+            table.remove(Market.Rules, i)
+            saveRules()
+            return true, "rule removed - '" .. r.q .. "' <= $" .. tostring(r.max)
+        end
+    end
+    return false, "no rule for '" .. q .. "' (nothing to remove)"
+end
+
+function Market.RemoveRule(key)
+    for i, r in ipairs(Market.Rules) do
+        if r.key == key then
+            table.remove(Market.Rules, i)
+            saveRules()
+            return true, "rule removed - '" .. r.q .. "' <= $" .. tostring(r.max)
+        end
+    end
+    return false, "pick a rule in the dropdown first"
+end
+
+function Market.RuleValues()
+    local out = {}
+    for _, r in ipairs(Market.Rules) do
+        out[r.key] = r.q .. "  <= $" .. tostring(r.max)
+    end
+    return out
+end
+
+function Market.RulesText()
+    if #Market.Rules == 0 then return "(none - add one above)" end
+    local lines = {}
+    for i, r in ipairs(Market.Rules) do
+        table.insert(lines, i .. ". " .. r.q .. "  <= $" .. tostring(r.max))
+    end
+    return table.concat(lines, "\n")
+end
+
+function Market.forceOff()
+    if Market.enabled then
+        Market.enabled = false
+        say("info", "sniper force-stopped")
+    end
+    if Market._handle then
+        pcall(function() Market._handle:Set(false) end)
+    end
+end
+
+function Market.ScanOnce()
+    if not MarketR then
+        say("warn", "VLRemotes.Market not found - is this the right game?")
+        return
+    end
+    if #Market.Rules == 0 then
+        say("warn", "no rules - add one in the Market tab first")
+        return
+    end
+    Market.Stats.scans = Market.Stats.scans + 1
+    local seenLids = {}
+    local t0 = os.clock()
+    local bought = 0
+    for _, rule in ipairs(Market.Rules) do
+        if Market.STOP then return end
+        local cap = tonumber(Market.Config.Cap) or 0
+        if cap > 0 and Market.Stats.spent >= cap then
+            say("warn", "SESSION SPEND CAP hit ($" .. tostring(Market.Stats.spent) .. " spent this session) - sniper force-stopped")
+            Market.forceOff()
+            return
+        end
+        if os.clock() < (Market._invFullUntil or 0) then
+            if os.clock() - Market._lastRefusedLog > 10 then
+                Market._lastRefusedLog = os.clock()
+                say("warn", "bag is full - buys paused for " .. string.format("%.0f", Market._invFullUntil - os.clock())
+                    .. " s (free a slot; Auto Trash can clear junk automatically)")
+            end
+            break
+        end
+        local row, p, nm, n = candidateFor(rule, seenLids)
+        if row then
+            seenLids[row.lid] = true
+            local inRange, dist = nearNPC()
+            if not inRange and not (Market.Config.AutoTP and not tagged() and not eating()) then
+                Market.Stats.missed = Market.Stats.missed + 1
+                if os.clock() - Market._lastMissedLog > 15 then
+                    Market._lastMissedLog = os.clock()
+                    say("warn", "deal under rule '" .. rule.q .. "': " .. nm .. " $" .. tostring(p) .. " - but you are "
+                        .. string.format("%.0f", dist) .. " studs from the Market NPC (-51, 0). Walk over, or turn on 'TP to Market NPC'.")
+                end
+            else
+                local saved = nil
+                if not inRange then
+                    saved = tpNearNPC()
+                    if not saved then
+                        say("warn", "AutoTP failed - no character")
+                    end
+                end
+                if inRange or saved then
+                    local since = os.clock() - Market._lastBuy
+                    if since < 1.05 then task.wait(1.05 - since) end
+                    if Market.STOP then
+                        restoreCFrame(saved)
+                        return
+                    end
+                    if buyRow(row, p, nm, n, rule) then bought = bought + 1 end
+                    if saved then
+                        task.wait(0.25)
+                        restoreCFrame(saved)
+                    end
+                    if bought >= 3 then break end
+                end
+            end
+        end
+        task.wait(0.4)
+    end
+    Market.Stats.lastScan = string.format("%.1fs", os.clock() - t0) .. (bought > 0 and (" - " .. bought .. " bought") or "")
+end
+
+----------------------------------------------------------------
+-- Main loop
+----------------------------------------------------------------
+task.spawn(function()
+    while not Market.STOP do
+        if not Market.Enabled() then
+            task.wait(0.5)
+        elseif #Market.Rules == 0 then
+            if not Market._noRulesWarned then
+                Market._noRulesWarned = true
+                say("warn", "sniper is ON but has no rules - add one in the Market tab")
+            end
+            task.wait(2)
+        else
+            Market._noRulesWarned = nil
+            local okScan, err = pcall(Market.ScanOnce)
+            if not okScan then say("warn", "scan error: " .. tostring(err)) end
+            local interval = math.max(3, tonumber(Market.Config.ScanEvery) or 10)
+            local deadline = os.clock() + interval
+            while not Market.STOP and Market.Enabled() and os.clock() < deadline do
+                task.wait(0.25)
+            end
+        end
+    end
+end)
+
+if getgenv().__LS_MARKET_LOADED ~= true then
+    getgenv().__LS_MARKET_LOADED = true
+end
+getgenv().__LS_MARKET = Market
+getgenv().__LS_MARKET_DESTROY = function()
+    Market.STOP = true
+    Market.enabled = false
+end
+
+loadRules()
+
+----------------------------------------------------------------
+-- Market tab UI (spliced inside marketMain(), after the engine body)
+-- Flow (user spec): pick the item -> type the price -> it buys that item
+-- whenever it lists under that price. Everything technical lives in the
+-- Advanced section below with safe defaults.
+----------------------------------------------------------------
+Market.Enabled = function() return active("SniperEnable") end
+Market.OnEvent = function(kind, text)
+    text = tostring(text)
+    if kind == "warn" then
+        log:Warn("Market: " .. text)
+    elseif kind == "buy" then
+        log:Success("Market: SNIPED " .. text)
+    else
+        log:Info("Market: " .. text)
+    end
+end
+
+local secSnipe = TabMarket:AddSection("Market Sniper")
+local sniperHandle
+sniperHandle = secSnipe:AddToggle("SniperEnable", {
+    Text = "MARKET SNIPER",
+    Default = false,
+    Tooltip = "Watches the market for every rule you add below and instantly buys any listing under that item's price. Add a rule: pick the item, type the price, click 'Add snipe rule'. Buys only work near the Market NPC (west spawn) unless 'TP to Market NPC' is on (Advanced). Spends REAL money - rules are saved to a file and stay armed after rejoin, so remove what you no longer want.",
+    Callback = function(v)
+        Market.enabled = v and true or false
+        if log then log:Info("Market Sniper " .. (v and "ON" or "OFF")) end
+    end,
+})
+Market._handle = sniperHandle
+
+-- every item in the game, searchable; items the market refuses to list
+-- (BlockedItems / noMarket) are dimmed - they can never appear as a deal
+local itemValues, itemDisabled = {}, {}
+do
+    local MarketCfg
+    pcall(function() MarketCfg = require(VL.Config.Market) end)
+    for id, def in pairs(ItemsDefs) do
+        if type(def) == "table" and type(def.name) == "string" and def.name ~= "" then
+            itemValues[#itemValues + 1] = def.name
+            if def.noMarket == true or (MarketCfg and MarketCfg.BlockedItems and MarketCfg.BlockedItems[id] == true) then
+                itemDisabled[def.name] = true
+            end
+        end
+    end
+    table.sort(itemValues)
+    if #itemValues == 0 then
+        say("warn", "item list failed to load - the sniper can't add rules this session")
+    end
+end
+
+local priceHandle
+local rulesP
+
+secSnipe:AddDropdown("SniperItemSel", {
+    Text = "Item",
+    Searchable = true,
+    Values = itemValues,
+    Disabled = itemDisabled,
+    AllowEmptySelection = true,
+    Tooltip = "Pick the item you want to snipe (type to search). The price box appears once you pick one.",
+    Callback = function(sel)
+        if priceHandle then
+            pcall(function() priceHandle:SetVisible(sel ~= nil and sel ~= "") end)
+        end
+    end,
+})
+
+priceHandle = secSnipe:AddInput("SniperMaxPrice", {
+    Text = "Buy if under ($)",
+    Placeholder = "e.g. 500",
+    Default = "",
+})
+pcall(function() priceHandle:SetVisible((EZ.Flags.SniperItemSel or "") ~= "") end)
+
+secSnipe:AddButton({
+    Text = "Add snipe rule",
+    Tooltip = "Arms: buy the selected item whenever it is listed under your price. Picking the same item again with a new price UPDATES the rule. The log tells you how many of that item are on the market right now.",
+    Callback = function()
+        local item = tostring(EZ.Flags.SniperItemSel or "")
+        local price = tonumber(EZ.Flags.SniperMaxPrice)
+        task.spawn(function()
+            local ok, msg = Market.AddRule(item, price)
+            pcall(function() rulesP:Set(Market.RulesText()) end)
+            if not ok and log then log:Warn("Market: " .. msg) end
+        end)
+    end,
+})
+
+secSnipe:AddButton({
+    Text = "Remove this item's rule",
+    Tooltip = "Pick the item in the dropdown above, then click this to stop sniping it. Rules stay armed after rejoin (they are saved to a file), so remove the ones you no longer want.",
+    Callback = function()
+        local item = tostring(EZ.Flags.SniperItemSel or "")
+        task.spawn(function()
+            local ok, msg = Market.RemoveRuleByName(item)
+            pcall(function() rulesP:Set(Market.RulesText()) end)
+            if not ok and log then log:Warn("Market: " .. msg) end
+        end)
+    end,
+})
+
+rulesP = secSnipe:AddParagraph({ Title = "Your snipe rules", Content = Market.RulesText() })
+
+local marketP = secSnipe:AddParagraph({ Title = "Session", Content = "-" })
+
+----------------------------------------------------------------
+-- Advanced (defaults are fine) - the knobs, out of the main flow
+----------------------------------------------------------------
+local secAdv = TabMarket:AddSection("Advanced (defaults are fine)")
+
+secAdv:AddToggle("SniperSkipEnchanted", {
+    Text = "Skip enchanted listings",
+    Default = false,
+    Tooltip = "ON = only buy listings without enchants. OFF (default) = buy anything under the price, enchanted or not (enchanted gear resells for more).",
+})
+
+secAdv:AddToggle("SniperTP", {
+    Text = "TP to Market NPC to buy deals",
+    Default = false,
+    Tooltip = "Buys only work near the Market NPC (west side of spawn, by the CashShop). OFF = deals found while you are away are logged as 'missed' and you walk over yourself. ON = the script hops to the NPC, buys, and hops straight back to your exact spot (skipped while combat-tagged - the safe-zone eject would eat the hop - and while eating).",
+})
+
+secAdv:AddSlider("SniperScanEvery", {
+    Text = "Scan interval",
+    Min = 3, Max = 60, Increment = 1, Suffix = "s",
+    Default = 10,
+    Tooltip = "Seconds between scans of your rules. Lower = faster reactions but more server search traffic (the game allows ~3 searches/s).",
+})
+
+secAdv:AddSlider("SniperCap", {
+    Text = "Session spend cap",
+    Min = 0, Max = 10000, Increment = 50, Prefix = "$",
+    Default = 1000,
+    Tooltip = "Total the sniper may spend this session before it force-stops itself. 0 = no cap (not recommended - every buy is irreversible).",
+})
+
+secAdv:AddButton({
+    Text = "Scan once now",
+    Tooltip = "Runs one scan immediately (exactly one automatic tick) - handy to test a rule without waiting.",
+    Callback = function()
+        task.spawn(function()
+            local ok, err = pcall(Market.ScanOnce)
+            if not ok and log then log:Warn("Market: scan error: " .. tostring(err)) end
+        end)
+    end,
+})
+
+-- engine reads Config; this loop keeps Config in step with the persisted
+-- flags (covers autoload too) and refreshes the live session readout.
+task.spawn(function()
+    while RUNNING do
+        Market.Config.ScanEvery = tonumber(EZ.Flags.SniperScanEvery) or Market.Config.ScanEvery
+        Market.Config.Cap = tonumber(EZ.Flags.SniperCap) or Market.Config.Cap
+        Market.Config.SkipEnchanted = EZ.Flags.SniperSkipEnchanted == true
+        Market.Config.AutoTP = EZ.Flags.SniperTP == true
+        local cap = tonumber(Market.Config.Cap) or 0
+        local money = tonumber(lp:GetAttribute("Money")) or 0
+        local capTxt = cap > 0 and ("$" .. tostring(cap) .. " (left $" .. tostring(math.max(0, cap - Market.Stats.spent)) .. ")") or "off"
+        pcall(function()
+            marketP:Set(string.format(
+                "money $%s | spent $%s (%d bought, %d refused, %d missed) | cap %s | scans %d\nlast: %s\nlast scan: %s",
+                tostring(money), tostring(Market.Stats.spent), Market.Stats.bought, Market.Stats.refused, Market.Stats.missed,
+                capTxt, Market.Stats.scans, Market.Stats.last, Market.Stats.lastScan))
+        end)
+        task.wait(1)
+    end
+end)
+
+return Market
+end
+marketMain()
+
 
 ----------------------------------------------------------------
 -- MAIN tab
@@ -1761,6 +2473,72 @@ secAura:AddToggle("AuraAutoDummy", {
     Default = true,
     Tooltip = "Training dummies you placed (VL_TrainingOwner = you) are always valid targets, even inside the safe zone — the game's own rule. Lets you test the aura without leaving spawn.",
 })
+secAura:AddToggle("AuraTargetTag", {
+    Text = "Target name under crosshair",
+    Default = true,
+    Tooltip = "Shows the name of whoever the Kill Aura is currently swinging at, right under the in-game crosshair. Nothing shows while the aura has no target in reach.",
+})
+
+-- Target name tag (2026-12-24, user request): a tiny centered label that
+-- mirrors Aura.current - the aura's own pick state. Only real targets are
+-- shown (they carry a numeric distance; status strings like "safe zone -
+-- swing refused there" have d = nil and stay off the crosshair). ASCII
+-- only (executor fonts drop emoji). Wrapped in a function: the chunk is
+-- at the 200-local cap.
+local function auraTagMain()
+    local gui = Instance.new("ScreenGui")
+    gui.Name = "LS_AuraTag"
+    gui.ResetOnSpawn = false
+    gui.IgnoreGuiInset = true
+    gui.DisplayOrder = 1000
+    gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    local parent = lp:FindFirstChildOfClass("PlayerGui")
+    if not parent then
+        pcall(function() parent = gethui() end)
+    end
+    -- a crashed previous load never runs its teardown - clear its leftover
+    -- tag gui here (the ESP tab's own orphan sweep must NOT touch this one:
+    -- it runs later in the same load and would kill the fresh tag)
+    for _, root in ipairs({ lp:FindFirstChildOfClass("PlayerGui"), gethui() }) do
+        if root then
+            for _, g in ipairs(root:GetChildren()) do
+                if g.Name == "LS_AuraTag" then pcall(function() g:Destroy() end) end
+            end
+        end
+    end
+    gui.Parent = parent
+
+    local tag = Instance.new("TextLabel")
+    tag.AnchorPoint = Vector2.new(0.5, 0)
+    tag.Position = UDim2.new(0.5, 0, 0.5, 22)
+    tag.Size = UDim2.new(0, 340, 0, 18)
+    tag.BackgroundTransparency = 1
+    tag.Font = Enum.Font.GothamBold
+    tag.TextSize = 14
+    tag.TextColor3 = Color3.fromRGB(255, 255, 255)
+    tag.TextStrokeTransparency = 0.35
+    tag.TextXAlignment = Enum.TextXAlignment.Center
+    tag.Text = ""
+    tag.Visible = false
+    tag.Parent = gui
+
+    task.spawn(function()
+        while RUNNING do
+            local show = false
+            if EZ.Flags.AuraTargetTag == true and Aura.current and type(Aura.current.d) == "number" then
+                local txt = tostring(Aura.current.name or "")
+                if txt ~= "" then
+                    tag.Text = txt
+                    show = true
+                end
+            end
+            if tag.Visible ~= show then tag.Visible = show end
+            task.wait(0.1)
+        end
+        pcall(function() gui:Destroy() end)
+    end)
+end
+auraTagMain()
 local secWhitelist = TabCombat:AddSection("Whitelist (never attacked)")
 local onlineNames = {}
 do
@@ -6067,11 +6845,22 @@ for _, pair in {
     { "FarmRadius", 220 }, { "FarmMobRange", 50 }, { "FarmLootRadius", 60 }, { "FarmGappleHP", 45 },
     { "FarmRepairPct", 25 }, { "FarmRepairBudget", 60 }, { "FarmAFKIdle", true },
     { "FarmEngagePlayers", false }, { "FarmLog", false }, { "AuraMobBias", 3 },
+    { "SniperSkipEnchanted", false }, { "SniperScanEvery", 10 }, { "SniperCap", 1000 }, { "SniperTP", false },
+    { "AuraTargetTag", true },
 } do
     if EZ.Flags[pair[1]] == nil then
         EZ.Flags[pair[1]] = pair[2]
     end
 end
+
+-- Market Sniper never auto-starts from a saved config: it spends real
+-- money, and a buy loop nobody is watching is how accounts go broke.
+-- Flip the toggle manually each session (delete this block to restore
+-- autoload).
+pcall(function()
+    local M = getgenv().__LS_MARKET
+    if M and M.forceOff then M.forceOff() end
+end)
 
 -- Auto Trash: re-sync the engine from the normalized flags. v2 semantics:
 -- the ticked junk list is the only decision (no mode / rarity / enchanted /
@@ -6214,6 +7003,10 @@ local function destroy()
     pcall(function()
         if getgenv().__LS_UPGRADES_DESTROY then getgenv().__LS_UPGRADES_DESTROY() end
     end)
+    -- stop the market sniper
+    pcall(function()
+        if getgenv().__LS_MARKET_DESTROY then getgenv().__LS_MARKET_DESTROY() end
+    end)
     -- restore the perf toggles
     pcall(function() Lighting.GlobalShadows = shadowsORIG end)
     pcall(function() setPostEffects(false) end)
@@ -6269,5 +7062,6 @@ getgenv().__LS_MINEAURA_STATE = {
     Upgrades = Upgrades,
     Bow = Bow,
     Farm = Farm,
+    Market = getgenv().__LS_MARKET,
     handles = { master = masterHandle, fast = fastHandle, aura = auraHandle, whitelist = whitelistHandle, trash = trashHandle, drill = drillHandle, forcein = forceInHandle },
 }
