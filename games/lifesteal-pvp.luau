@@ -1626,6 +1626,7 @@ local function tpNearNPC()
     local hrp = char and char:FindFirstChild("HumanoidRootPart")
     if not hrp then return nil end
     local saved = hrp.CFrame
+    getgenv().__LS_LAST_LOCAL_TP = os.clock()
     hrp.CFrame = CFrame.new(-46, 29.2, 0)
     task.wait(0.35)
     return saved
@@ -2881,51 +2882,9 @@ secSpeed:AddSlider("SpeedMult", {
 })
 local speedP = secSpeed:AddParagraph({ Title = "Speed Patch", Content = "-" })
 
-----------------------------------------------------------------
--- FORCE-IN-ZONE: fight the server's border-eject teleport. The safe zone
--- has two layers: the client clamp (SpawnBorder.active) AND a server
--- correction that teleports tagged players back out (verified live:
--- ejected every time, once dropped underground - no kicks/bans). This
--- feature: neutralizes the client clamp so the user can enter, anchors
--- their last in-zone position, and snaps them back to it at frame speed
--- whenever the server ejects (a >6 stud jump out of the zone while the
--- anchor is fresh = an eject). The user jitters at the border if the
--- server re-corrects continuously - that is the known tradeoff, user
--- chose to test it. Restore on toggle-off + teardown.
-----------------------------------------------------------------
-local SpawnBorderMod
-pcall(function() SpawnBorderMod = require(VL.Shared.SpawnBorder) end)
--- the safe-zone spawn square half-extent in studs (minus a 3-stud margin)
-local spawnHalfStuds = ((GameConfig and GameConfig.World and GameConfig.World.SpawnHalfSize) or 21) * BLOCK
-local forceInOrigActive = nil
-local function applyForceIn(on)
-    if not SpawnBorderMod then return end
-    if on then
-        if not forceInOrigActive then
-            forceInOrigActive = SpawnBorderMod.active
-            SpawnBorderMod.active = function() return false end
-        end
-    else
-        if forceInOrigActive then
-            SpawnBorderMod.active = forceInOrigActive
-            forceInOrigActive = nil
-        end
-    end
-end
-local ForceIn = { lastPos = nil, lastVel = Vector3.zero, lastAt = 0, corrections = 0, _lastLoggedAt = 0 }
-local forceInHandle
 local secZone = TabMove:AddSection("Safe Zone")
-forceInHandle = secZone:AddToggle("ForceInZone", {
-    Text = "Force-in-zone (pin where you stand)",
-    Default = false,
-    Tooltip = "Toggle ON, then walk into the safe zone (works while tagged - the client clamp is off). Your trajectory (position + momentum) is recorded while inside, and every server eject is RECONSTRUCTED: you are placed where your own movement would have carried you, momentum restored, in the same frame - so ejects are invisible: no stutter, no weird tps, never dropped into blocks (the path is your own). You roam freely inside. Walking out deliberately disarms it; toggle off anytime.",
-    Callback = function(v)
-        applyForceIn(v)
-        ForceIn.lastPos = nil -- re-armed: the next tick inside records the trajectory
-        if log then log:Info("Force-in-zone " .. (v and "ON - walk in, ejects get absorbed" or "OFF - free to move")) end
-    end,
-})
-local function tpUnderground()
+local function tpUnderground(why)
+    local tag = why and (" [" .. why .. "]") or " [manual]"
     local char = lp.Character
     local hrp = char and char:FindFirstChild("HumanoidRootPart")
     if not hrp then return end
@@ -2960,150 +2919,35 @@ local function tpUnderground()
     end
     if not best then
         if log then
-            log:Warn("TP Underground: no uncovered pocket available" .. (#skippedRank > 0
+            log:Warn("TP Underground" .. tag .. ": no uncovered pocket available" .. (#skippedRank > 0
                 and (" - rank pockets locked without a rank: " .. table.concat(skippedRank, ", ")) or ""))
         end
         return
     end
     char:PivotTo(CFrame.new(best.x, best.y, best.z))
+    -- marker for the sus-TP watcher below: this jump was OURS
+    getgenv().__LS_LAST_LOCAL_TP = os.clock()
     if log then
-        log:Info(string.format("TP Underground: %s, %.0f studs (outside the border boxes - the server cannot eject here)%s",
-            bestName, bestD, #skippedRank > 0 and (" | rank pockets skipped (no rank): " .. table.concat(skippedRank, ", ")) or ""))
+        log:Info(string.format("TP Underground%s: %s, %.0f studs (outside the border boxes - the server cannot eject here)%s",
+            tag, bestName, bestD, #skippedRank > 0 and (" | rank pockets skipped (no rank): " .. table.concat(skippedRank, ", ")) or ""))
     end
 end
 secZone:AddButton({
     Text = "TP Underground (mine pocket - uncovered by the border)",
-    Callback = function() tpUnderground() end,
+    Callback = function() tpUnderground("manual button") end,
 })
 secZone:AddKeybind("KeyTPUnder", {
     Text = "TP Underground",
     Default = Enum.KeyCode.F6,
     Mode = "Press",
     Tooltip = "Fires TP Underground instantly - teleport into the nearest mine pocket the border boxes cannot reach (verified: the server's eject never fires there). Works while combat-tagged.",
-    Callback = function() tpUnderground() end,
+    Callback = function() tpUnderground("manual keybind") end,
 })
 secZone:AddSlider("AutoTPHP", {
     Text = "Auto TP Underground at HP",
     Min = 0, Max = 100, Default = 30, Increment = 5, Suffix = "%",
     Tooltip = "0 = off. When your health drops to this %, you are auto-teleported into the mine pocket the border boxes cannot reach - works mid-fight while tagged (verified: no server eject there). 45 s cooldown between auto-TPs; skipped if you are already underground. Pair with Auto Armor Swap: survive on swaps, and this pulls you out before the armor actually breaks.",
 })
-task.spawn(function()
-    -- PER-FRAME trajectory reconstruction (RunService.Heartbeat): while
-    -- inside, position + momentum are recorded; on a server eject (a big
-    -- jump out) the player is placed where their own momentum would have
-    -- carried them, in the same frame - the eject is overwritten before it
-    -- renders. Walking out gradually disarms (small delta = their choice).
-    local RunService = game:GetService("RunService")
-    track(lp.CharacterAdded:Connect(function()
-        ForceIn.lastPos = nil -- a fresh spawn must not be reconstructed
-    end))
-    local conn = RunService.Heartbeat:Connect(function()
-        if not RUNNING or not active("ForceInZone") then
-            ForceIn.lastPos = nil
-            return
-        end
-        -- COMBAT RULE: an UNTAGGED player inside the zone is completely
-        -- normal (the zone is theirs) - a player pinned/teleported around
-        -- in there while untagged looks like cheating to everyone watching.
-        -- Release 1 s after the combat tag clears; until then keep
-        -- absorbing any straggler eject.
-        local nowS = workspace:GetServerTimeNow()
-        local tagged = (lp:GetAttribute("CombatUntil") or 0) > nowS
-            or ((lp.Character and lp.Character:GetAttribute("CombatUntil") or 0) > nowS)
-        if not tagged then
-            ForceIn.untaggedAt = ForceIn.untaggedAt or os.clock()
-            if os.clock() - ForceIn.untaggedAt > 1 then
-                applyForceIn(false)
-                ForceIn.lastPos = nil
-                ForceIn.untaggedAt = nil
-                EZ.Flags.ForceInZone = false
-                if forceInHandle then pcall(function() forceInHandle:Set(false) end) end
-                if log then pcall(function() log:Info("Force-in-zone: released - combat over, you are free (and allowed in here now)") end) end
-                return
-            end
-        else
-            ForceIn.untaggedAt = nil
-        end
-        local char = lp.Character
-        local hrp = char and char:FindFirstChild("HumanoidRootPart")
-        local hum = char and char:FindFirstChildOfClass("Humanoid")
-        if not hrp or not hum or hum.Health <= 0 or not Grid then return end
-        local pos = hrp.Position
-        local inZone = Grid.inSafeZone(pos)
-        local prevIn = ForceIn._prevIn
-        ForceIn._prevIn = inZone
-        -- CROSSING IN while tagged: FLICKER underground for two frames and
-        -- return to the crossing spot. The server's replication then shows
-        -- in -> underground -> in: its eject check keeps sampling the
-        -- underground state instead of "inside the zone", so the eject may
-        -- never trigger (the server's position pointer is somewhere else
-        -- than the player - the user's own idea).
-        if inZone and not prevIn and tagged then
-            local nowC = os.clock()
-            if nowC - (ForceIn._lastFlicker or 0) > 0.5 then
-                ForceIn._lastFlicker = nowC
-                ForceIn.anchorSpot = pos
-                ForceIn.lastPos = pos
-                ForceIn.lastVel = hrp.AssemblyLinearVelocity
-                ForceIn.lastAt = nowC
-                ForceIn._flickerUntil = nowC + 0.08
-                task.spawn(function()
-                    local c2 = lp.Character
-                    local h2 = c2 and c2:FindFirstChild("HumanoidRootPart")
-                    if not h2 then return end
-                    h2.CFrame = CFrame.new(ForceIn.anchorSpot + Vector3.new(0, -40, 0))
-                    task.wait(0.05)
-                    local c3 = lp.Character
-                    local h3 = c3 and c3:FindFirstChild("HumanoidRootPart")
-                    if h3 and ForceIn.anchorSpot then
-                        h3.CFrame = CFrame.new(ForceIn.anchorSpot)
-                    end
-                end)
-                return
-            end
-        end
-        local lastPos, lastVel, lastAt = ForceIn.lastPos, ForceIn.lastVel, ForceIn.lastAt
-        if lastPos then
-            local dt = os.clock() - (lastAt or os.clock())
-            local delta = (pos - lastPos).Magnitude
-            -- physics-based eject detection: a jump bigger than what their
-            -- own momentum could produce in dt (x2 margin + 1 stud base) is
-            -- a server eject. The old fixed delta-6 threshold misread SMALL
-            -- border ejections as walk-outs (delta <= 6 when standing near
-            -- the wall) - that was the in-place stutter on entry.
-            -- (skipped during the flicker: the underground hop is ours)
-            local maxOwn = lastVel.Magnitude * dt * 2 + 1
-            if delta > maxOwn and os.clock() > (ForceIn._flickerUntil or 0) then
-                -- EJECT: reconstruct the trajectory - place them where their
-                -- own momentum would have carried them, momentum restored,
-                -- SAME frame: the eject is overwritten before it renders.
-                -- Walking deeper is normal movement (recorded), so they
-                -- penetrate the border with no in-place stutter.
-                local proj = lastPos + lastVel * dt
-                local half = spawnHalfStuds - 3
-                proj = Vector3.new(
-                    math.clamp(proj.X, -half, half),
-                    proj.Y,
-                    math.clamp(proj.Z, -half, half))
-                hrp.CFrame = CFrame.new(proj)
-                hrp.AssemblyLinearVelocity = lastVel
-                ForceIn.lastPos = proj
-                ForceIn.lastAt = os.clock()
-                ForceIn.corrections = ForceIn.corrections + 1
-                if log and os.clock() - (ForceIn._lastLoggedAt or 0) > 3 then
-                    ForceIn._lastLoggedAt = os.clock()
-                    pcall(function() log:Info("Force-in-zone: eject absorbed (" .. ForceIn.corrections .. " total)") end)
-                end
-                return
-            end
-        end
-        -- normal movement (walking, stopping, leaving): just record it
-        ForceIn.lastPos = pos
-        ForceIn.lastVel = hrp.AssemblyLinearVelocity
-        ForceIn.lastAt = os.clock()
-    end)
-    track(conn)
-end)
 
 -- AUTO TP: health-triggered underground escape (user request 2026-12-24)
 -- When HP drops below the slider %, fire tpUnderground() - the mine pocket
@@ -3120,14 +2964,52 @@ task.spawn(function()
             if not hrp or not hum or hum.Health <= 0 then return end
             if hrp.Position.Y < -10 then return end -- already underground
             local hpPct = hum.Health / math.max(1, hum.MaxHealth) * 100
-            if hpPct <= pct and os.clock() - (ForceIn._lastAutoTP or 0) > 45 then
-                ForceIn._lastAutoTP = os.clock()
-                tpUnderground()
+            if hpPct <= pct and os.clock() - (getgenv().__LS_AUTOTP_LAST or 0) > 45 then
+                getgenv().__LS_AUTOTP_LAST = os.clock()
+                tpUnderground(string.format("auto-HP: HP %.0f%% <= %d%%", hpPct, pct))
                 if log then pcall(function() log:Info(string.format("Auto TP: HP %.0f%% <= %d%% - underground", hpPct, pct)) end) end
             end
         end)
         if not okL and log then pcall(function() log:Warn("Auto TP error: " .. tostring(errL)) end) end
         task.wait(0.5)
+    end
+end)
+
+-- SUS-TP WATCH (2026-12-24, "keeps tping me" report): attribute every big
+-- position jump. A jump with no local TP in the last 1.5 s came from the
+-- SERVER (the game's own safe-zone eject / correction - verified live
+-- 2026-12-23: it teleports tagged players out and the target is not always
+-- sensible) - logged so "who teleported me" is always answerable from the
+-- Activity log. The ring keeps the last jumps for console inspection.
+task.spawn(function()
+    getgenv().__LS_TPWATCH = { count = 0, serverCount = 0, ring = {}, lastPos = nil, _lastLog = 0 }
+    while RUNNING do
+        pcall(function()
+            local w = getgenv().__LS_TPWATCH
+            if not w then return end
+            local char = lp.Character
+            local hrp = char and char:FindFirstChild("HumanoidRootPart")
+            if not hrp then w.lastPos = nil return end
+            local pos = hrp.Position
+            local last = w.lastPos
+            w.lastPos = pos
+            if not last then return end
+            local d = (pos - last).Magnitude
+            if d < 15 then return end
+            local ours = os.clock() - (getgenv().__LS_LAST_LOCAL_TP or 0) < 1.5
+            w.count = w.count + 1
+            table.insert(w.ring, 1, string.format("%s %.0f studs %s -> %s%s",
+                os.date("%H:%M:%S"), d, tostring(last), tostring(pos), ours and " [script TP]" or " [NO script TP]"))
+            if #w.ring > 10 then table.remove(w.ring) end
+            if not ours and d > 35 and os.clock() - w._lastLog > 10 then
+                w._lastLog = os.clock()
+                w.serverCount = w.serverCount + 1
+                if log then
+                    log:Warn(string.format("Jump of %.0f studs with NO script TP - that is the SERVER's own teleport (safe-zone eject / correction), not the auto-TP", d))
+                end
+            end
+        end)
+        task.wait(0.25)
     end
 end)
 
@@ -6377,10 +6259,10 @@ local function farmDecide(dt)
     -- critical - warp into the mine pocket the border boxes cannot reach
     -- (verified eject-free live) and hold there until the tag expires.
     if hpPct <= (tonumber(Farm.Config.TPUndergroundHP) or 25)
-        and os.clock() - (ForceIn._lastAutoTP or 0) > 45
+        and os.clock() - (getgenv().__LS_AUTOTP_LAST or 0) > 45
         and hrp.Position.Y > -10 then
-        ForceIn._lastAutoTP = os.clock()
-        tpUnderground()
+        getgenv().__LS_AUTOTP_LAST = os.clock()
+        tpUnderground("farm critical-HP")
         Farm.undergroundUntil = os.clock() + 45
         Farm.state = "retreat"
         Farm.action = "critical HP - underground sanctuary"
@@ -6898,8 +6780,6 @@ end
 -- Force-in-zone: the EZ toggle does NOT fire its callback for defaults,
 -- so the persisted flag alone never applied the clamp replacement.
 -- Apply it explicitly from the flag after autoload.
-pcall(function() applyForceIn(EZ.Flags.ForceInZone == true) end)
-pcall(function() applyForceIn(EZ.Flags.ForceInZone == true) end)
 
 
 -- Auto Upgrades: the +1 buttons replaced the target sliders, so auto mode
@@ -6949,8 +6829,6 @@ local function destroy()
     end
     Conns = {}
     setAntiAFK(false)
-    -- restore the safe-zone border clamp (ForceInZone teardown)
-    pcall(function() applyForceIn(false) end)
     -- restore the eat click-protection hook (Use.press) before teardown
     pcall(function()
         if Eat._origPress and UseMod then
@@ -7063,5 +6941,5 @@ getgenv().__LS_MINEAURA_STATE = {
     Bow = Bow,
     Farm = Farm,
     Market = getgenv().__LS_MARKET,
-    handles = { master = masterHandle, fast = fastHandle, aura = auraHandle, whitelist = whitelistHandle, trash = trashHandle, drill = drillHandle, forcein = forceInHandle },
+    handles = { master = masterHandle, fast = fastHandle, aura = auraHandle, whitelist = whitelistHandle, trash = trashHandle, drill = drillHandle, },
 }
