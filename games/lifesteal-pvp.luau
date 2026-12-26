@@ -2640,6 +2640,48 @@ secWhitelist:AddToggle("ProtectFriends", {
     Tooltip = "Hooks the Attack remote itself (Potassium's detection-resistant oth.hook): any attack aimed at a whitelisted player or a Roblox friend — a manual swing, the aura's, any script's — is swallowed before it leaves your client. Not just skipped: unreachable.",
 })
 
+-- LIVE WHITELIST LIST (user request 2026-12-25): the dropdown's values were
+-- a load-time snapshot - players who joined later never appeared, players
+-- who left lingered, and offline whitelisted names sat invisible in the
+-- config. Rebuild the value list on every join/leave: online players PLUS
+-- every whitelisted name (so protected offline names stay visible and
+-- untickable). The aura itself always read the flag live - only the picker
+-- was stale.
+Aura.refreshWhitelist = function()
+    if not whitelistHandle then return end
+    local vals, seen = {}, {}
+    for _, v in ipairs(Players:GetPlayers()) do
+        if v ~= lp and not seen[v.Name] then
+            seen[v.Name] = true
+            table.insert(vals, v.Name)
+        end
+    end
+    local wl = EZ.Flags.AuraWhitelist
+    if type(wl) == "table" then
+        for name in pairs(wl) do
+            if type(name) == "string" and name ~= "" and not seen[name] then
+                seen[name] = true
+                table.insert(vals, name)
+            end
+        end
+    end
+    table.sort(vals)
+    pcall(function() whitelistHandle:Refresh(vals) end)
+    -- Refresh's selection behavior is not documented - re-apply the saved
+    -- map silently so nobody's whitelist clears on a refresh
+    local wl2 = EZ.Flags.AuraWhitelist
+    if type(wl2) == "table" and next(wl2) then
+        pcall(function() whitelistHandle:Set(wl2, true) end)
+    end
+end
+track(Players.PlayerAdded:Connect(function()
+    task.defer(Aura.refreshWhitelist)
+end))
+track(Players.PlayerRemoving:Connect(function()
+    task.defer(Aura.refreshWhitelist)
+end))
+task.defer(Aura.refreshWhitelist) -- merge offline whitelisted names into the initial list
+
 local secAuraTune = TabCombat:AddSection("Tuning")
 secAuraTune:AddSlider("AuraRange", {
     Text = "Target range",
