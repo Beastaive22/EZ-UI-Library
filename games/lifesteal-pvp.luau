@@ -2479,6 +2479,11 @@ secAura:AddToggle("AuraTargetTag", {
     Default = true,
     Tooltip = "Shows the name of whoever the Kill Aura is currently swinging at, right under the in-game crosshair. Nothing shows while the aura has no target in reach.",
 })
+secAura:AddToggle("AuraHoldFoodPause", {
+    Text = "Pause aura while I hold food",
+    Default = true,
+    Tooltip = "Aura swings kill an eat in progress (the server cancels your bite when a swing lands), so while you are HOLDING an edible item in your hand the aura stands down completely - switch back to a weapon and it resumes instantly. The auto-eat engine's own off-hand bites are not affected by this (they keep the weapon in the main hand).",
+})
 
 -- Target name tag (2026-12-24, user request): a tiny centered label that
 -- mirrors Aura.current - the aura's own pick state. Only real targets are
@@ -3465,6 +3470,15 @@ local function auraFire(target)
 end
 
 task.spawn(function()
+    -- HOLD-FOOD PAUSE helper: is the SELECTED (main-hand) slot an edible
+    -- item? Edible = the item def carries a food table (Items.Defs).
+    local function holdingEdible()
+        if not (State and State.inv and State.selected and Items and Items.Defs) then return false end
+        local e = State.inv[State.selected]
+        if not e then return false end
+        local def = Items.Defs[e.i]
+        return def ~= nil and def.food ~= nil
+    end
     while RUNNING do
         Aura.ticks = Aura.ticks + 1
         local ok, err = pcall(function()
@@ -3490,6 +3504,16 @@ task.spawn(function()
             end
             Aura.lastEating = eatingNow
             if eatingNow and (EZ.Flags.AuraWhileEating ~= true or Aura.eatRefused) then
+                Aura.current = nil
+                return
+            end
+            -- HOLD-FOOD PAUSE (user request 2026-12-25): a swing during the
+            -- user's OWN bite kills the server's eat session too, so while
+            -- they HOLD an edible item the aura stands down until they
+            -- switch off it. The auto-eat engine's off-hand bites are not
+            -- affected (food goes to slot 41, the main hand keeps the
+            -- weapon; "pressure always" still governs those).
+            if EZ.Flags.AuraHoldFoodPause ~= false and holdingEdible() then
                 Aura.current = nil
                 return
             end
@@ -4244,6 +4268,13 @@ task.spawn(function()
             if now < (Bow.nextAt or 0) then return end
             if not alive() then return end
             if UseMod and UseMod.isEating and UseMod.isEating() then return end
+            -- HOLD-FOOD PAUSE (same rule as the melee aura): never fire
+            -- BowDraw while the selected slot holds an edible item
+            if EZ.Flags.AuraHoldFoodPause ~= false and InvState and InvState.selected then
+                local held = InvState.inv and InvState.inv[InvState.selected]
+                local def = held and Items and Items.Defs and Items.Defs[held.i]
+                if def and def.food ~= nil then return end
+            end
             if lp:GetAttribute("GameMode") == "spectator" then return end
             local target = bowTarget(tonumber(EZ.Flags.BowRange) or 120)
             Bow.target = target
@@ -6728,7 +6759,7 @@ for _, pair in {
     { "FarmRepairPct", 25 }, { "FarmRepairBudget", 60 }, { "FarmAFKIdle", true },
     { "FarmEngagePlayers", false }, { "FarmLog", false }, { "AuraMobBias", 3 },
     { "SniperSkipEnchanted", false }, { "SniperScanEvery", 10 }, { "SniperCap", 1000 }, { "SniperTP", false },
-    { "AuraTargetTag", true },
+    { "AuraTargetTag", true }, { "AuraHoldFoodPause", true },
 } do
     if EZ.Flags[pair[1]] == nil then
         EZ.Flags[pair[1]] = pair[2]
