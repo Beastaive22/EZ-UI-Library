@@ -1338,6 +1338,15 @@ if HitConfirm then
         local q = tonumber(info.q)
         if not q or q < AURA_SEQ_BASE then return end -- the game's own attacks
         if q - AURA_SEQ_BASE > Aura.seq then return end -- stale/unknown seq
+        -- echo delay = swing -> server reply; the spread of recent delays is
+        -- the network jitter the cadence bump absorbs
+        local t0 = Aura.fireAt and Aura.fireAt[q - AURA_SEQ_BASE]
+        if t0 then
+            Aura.echoDelays = Aura.echoDelays or {}
+            table.insert(Aura.echoDelays, os.clock() - t0)
+            if #Aura.echoDelays > 12 then table.remove(Aura.echoDelays, 1) end
+            Aura.fireAt[q - AURA_SEQ_BASE] = nil
+        end
         if info.rejected then
             Aura.rejects = Aura.rejects + 1
             Aura.lastReject = tostring(info.reason or info.reject or info.r
@@ -2650,6 +2659,7 @@ secAuraTune:AddToggle("AuraLog", {
 local secAuraStatus = TabCombat:AddSection("Status")
 local auraTargetP = secAuraStatus:AddParagraph({ Title = "Current Target", Content = "-" })
 local auraStatsP = secAuraStatus:AddParagraph({ Title = "Combat Session", Content = "-" })
+Aura.cadenceP = secAuraStatus:AddParagraph({ Title = "Aura Cadence", Content = "-" })
 
 ----------------------------------------------------------------
 -- SURVIVAL tab section (auto eat) — lives in Combat with the auras
@@ -3496,6 +3506,14 @@ local function auraFire(target)
     pcall(function()
         if Viewmodel and Viewmodel.swing then Viewmodel.swing() end
     end)
+    -- client-side send stamp (keyed by seq): the HitConfirm echo delay
+    -- measures network jitter for the cadence bump
+    Aura.fireAt = Aura.fireAt or {}
+    local cutoff = os.clock() - 10
+    for q2, t2 in pairs(Aura.fireAt) do
+        if t2 < cutoff then Aura.fireAt[q2] = nil end
+    end
+    Aura.fireAt[Aura.seq] = os.clock()
     Aura.lastFire = os.clock()
     Aura.current = { name = target.char.Name, d = target.d, dummy = target.dummy }
     if EZ.Flags.AuraLog and log then
@@ -3512,6 +3530,18 @@ task.spawn(function()
         if not e then return false end
         local def = Items.Defs[e.i]
         return def ~= nil and def.food ~= nil
+    end
+    -- jitter estimate: (max - min) / 2 of our recent swing->echo delays -
+    -- real measured spread, not a ping guess. Fewer than 4 samples = 0.
+    local function auraJitter()
+        local d = Aura.echoDelays
+        if not d or #d < 4 then return 0 end
+        local lo, hi = math.huge, 0
+        for _, v in ipairs(d) do
+            if v < lo then lo = v end
+            if v > hi then hi = v end
+        end
+        return math.clamp((hi - lo) * 0.5, 0, 0.15)
     end
     while RUNNING do
         Aura.ticks = Aura.ticks + 1
@@ -3567,6 +3597,20 @@ task.spawn(function()
             -- borrows from the 0.06 s ChargeTolerance budget, which
             -- accumulates and starves later swings once exhausted.
             local mult = math.clamp(tonumber(EZ.Flags.AuraCadence) or 0.96, 0.85, 3)
+            -- JITTER-ADAPTIVE CADENCE (2026-12-25): the server charges swings
+            -- from ITS arrival times; network bunching can shrink the arrival
+            -- gap below the client cadence and starve the charge (live: a
+            -- fresh=false swing paid 3.67 of 7.5). Stretch the cadence just
+            -- enough to absorb the MEASURED echo spread - only ever slows the
+            -- aura down. At clean latency the estimate is 0 and this is
+            -- exactly the user's slider value.
+            local jitter = auraJitter()
+            Aura.cadenceInfo = string.format("%.2fx (jitter %.0f ms)", mult, jitter * 1000)
+            if jitter > 0.025 then
+                local need = 1 + (jitter - 0.025) / math.max(auraCooldown(), 0.05)
+                if need > mult then mult = math.min(need, 1.25) end
+                Aura.cadenceInfo = string.format("%.2fx (jitter %.0f ms - auto-bumped)", mult, jitter * 1000)
+            end
             if os.clock() - Aura.lastFire < auraCooldown() * mult then return end
             -- a REJECTED swing retries quickly instead of waiting a full
             -- weapon cooldown (most rejections are the 0.5 s victim
@@ -3617,6 +3661,13 @@ task.spawn(function()
             if log then
                 log:Error("aura loop error: " .. tostring(err))
             end
+        end
+        if Aura.ticks % 20 == 0 and Aura.cadenceP then
+            pcall(function()
+                Aura.cadenceP:Set("cadence: " .. (Aura.cadenceInfo or "-")
+                    .. "\nweapon cooldown: " .. string.format("%.2fs", auraCooldown())
+                    .. "\necho samples: " .. tostring(Aura.echoDelays and #Aura.echoDelays or 0))
+            end)
         end
         task.wait(0.05)
     end
