@@ -1347,7 +1347,12 @@ if HitConfirm then
             -- a rejected swing must not burn a full weapon cooldown: retry
             -- shortly (most rejections are the 0.5 s victim invulnerability
             -- window — another attacker hit them, or our previous swing)
-            Aura.retryAt = os.clock() + 0.35
+            -- a rejected swing must not burn a full weapon cooldown: retry
+            -- shortly. The invuln gating itself is handled by victimAt (now
+            -- fed by the Hurt hook below for OTHER players' hits too) and
+            -- by the post-pick wait + rotation, so this only trims the blind
+            -- block after rejections that victimAt cannot see yet.
+            Aura.retryAt = os.clock() + 0.25
             if Eat.state == "eating" then
                 Aura.eatRejects = (Aura.eatRejects or 0) + 1
                 if Aura.eatRejects >= 3 then
@@ -1363,6 +1368,25 @@ if HitConfirm then
             end
         end
     end))
+    -- OTHER ATTACKERS refresh a victim's invulnerability window too - our
+    -- own HitConfirm tracking alone misses that, so in group fights the
+    -- aura burned ~half its swings on victims somebody else had just hit
+    -- (measured live 2026-12-25: 6 hits / 8 rejected). Hurt's first args
+    -- carry the victim character; record it the same way.
+    do
+        local HurtR = Net and Net.get and Net.get("Hurt")
+        if HurtR then
+            track(HurtR.OnClientEvent:Connect(function(...)
+                for i = 1, 3 do
+                    local v = select(i, ...)
+                    if typeof(v) == "Instance" and v:FindFirstChildOfClass("Humanoid") then
+                        Aura.victimAt[v] = os.clock()
+                        break
+                    end
+                end
+            end))
+        end
+    end
 end
 
 ----------------------------------------------------------------
@@ -2531,10 +2555,16 @@ local function auraTagMain()
     task.spawn(function()
         while RUNNING do
             local show = false
-            if EZ.Flags.AuraTargetTag == true and Aura.current and type(Aura.current.d) == "number" then
+            if EZ.Flags.AuraHoldFoodPause ~= false and Aura.foodPaused then
+                -- the hold-food pause is active: say so instead of vanishing
+                tag.Text = "holding food - aura paused"
+                tag.TextColor3 = Color3.fromRGB(170, 170, 170)
+                show = true
+            elseif EZ.Flags.AuraTargetTag == true and Aura.current and type(Aura.current.d) == "number" then
                 local txt = tostring(Aura.current.name or "")
                 if txt ~= "" then
                     tag.Text = txt
+                    tag.TextColor3 = Color3.fromRGB(255, 255, 255)
                     show = true
                 end
             end
@@ -3273,7 +3303,7 @@ local function inSafeZoneProtected(char, player)
     return true -- untagged inside the zone: protected
 end
 
-local function auraPick(range)
+local function auraPick(range, skipChar)
     if not (Rules and Grid) then return nil, { name = "rules/grid missing" } end
     local cam = workspace.CurrentCamera
     if not cam then return nil, { name = "no camera" } end
@@ -3296,6 +3326,10 @@ local function auraPick(range)
                 local hrp = (type(t) == "table" and t.hrp) or char:FindFirstChild("HumanoidRootPart")
                 if not (hum and hum.Health > 0 and hrp) then
                     debugNote(char, hum and ("dead hp=" .. string.format("%.0f", hum.Health)) or "no humanoid")
+                    return
+                end
+                if skipChar and char == skipChar then
+                    debugNote(char, "invuln-wait: rotated off")
                     return
                 end
                 if char:GetAttribute("VL_VanishHidden") == true then
@@ -3515,8 +3549,13 @@ task.spawn(function()
             -- weapon; "pressure always" still governs those).
             if EZ.Flags.AuraHoldFoodPause ~= false and holdingEdible() then
                 Aura.current = nil
+                if not Aura.foodPaused then
+                    Aura.foodPaused = true
+                    if log then pcall(function() log:Info("Aura paused - you are holding food (switch to a weapon to fight)") end) end
+                end
                 return
             end
+            Aura.foodPaused = nil
             if Bow.state == "drawing" then
                 Aura.current = nil
                 return -- the main hand is drawing the bow
@@ -3555,9 +3594,20 @@ task.spawn(function()
                 end
             end
             -- fresh victims shrug a hit off (0.5 s window, like the client's
-            -- own tracker) — wait it out instead of burning the swing
+            -- own tracker) — wait it out instead of burning the swing, and
+            -- ROTATE: another valid target beats idling on this one. In
+            -- group fights ~half the swings were rejected before the Hurt
+            -- hook fed other attackers' hits into victimAt (live 2026-12-25).
             local lastHit = Aura.victimAt[target.char]
             if lastHit and os.clock() - lastHit < (CombatCfg and CombatCfg.HurtInvulnerability or 0.5) + 0.05 then
+                local range = tonumber(EZ.Flags.AuraRange) or 8.5
+                local alt = auraPick(range, target.char)
+                if alt then
+                    local altHit = Aura.victimAt[alt.char]
+                    if not (altHit and os.clock() - altHit < (CombatCfg and CombatCfg.HurtInvulnerability or 0.5) + 0.05) then
+                        auraFire(alt)
+                    end
+                end
                 return
             end
             auraFire(target)
