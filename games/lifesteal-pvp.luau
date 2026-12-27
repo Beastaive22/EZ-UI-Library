@@ -4445,6 +4445,42 @@ end)
 local ItemsCfg
 pcall(function() ItemsCfg = require(VL.Config.Items) end)
 
+-- Gear ESP: the [BACK] relaunch replicates every character's loadout as
+-- server-set attributes — HeldItem / OffItem (item id, "" = empty hand),
+-- HeldGlint / OffGlint (enchanted) and ArmorSig, a comma csv of the four worn
+-- pieces (helmet, chest, legs, boots) where "-" or an empty entry is an empty
+-- slot and a trailing "*" marks an enchanted piece. The game's own
+-- CharMesh.armorOf parses it exactly like gearArmorList below. Icons come
+-- from Items.Defs[id].icon (rbxassetid image; 9 of 83 defs ship without one —
+-- those fall back to a tiny name label). Bots carry the same attributes.
+local gearIconCache = {}
+local function gearIcon(itemId)
+    if type(itemId) ~= "string" or itemId == "" then return nil end
+    local cached = gearIconCache[itemId]
+    if cached == nil then
+        local def = ItemsCfg and ItemsCfg.Defs[itemId]
+        cached = (def and type(def.icon) == "string" and def.icon ~= "") and def.icon or false
+        gearIconCache[itemId] = cached
+    end
+    if cached then return cached end
+    return nil
+end
+
+local function gearArmorList(sig)
+    local list = {}
+    if type(sig) == "string" then
+        for piece in string.gmatch(sig, "([^,]*),") do
+            if piece ~= "-" and piece ~= "" then
+                local glint = string.sub(piece, -1) == "*"
+                if glint then piece = string.sub(piece, 1, -2) end
+                list[#list + 1] = { id = piece, glint = glint }
+                if #list >= 4 then break end
+            end
+        end
+    end
+    return list
+end
+
 local ESP_KINDS = {
     player = { color = Color3.fromRGB(255, 80, 80), hl = Color3.fromRGB(255, 60, 60) },
     safe = { color = Color3.fromRGB(150, 170, 190), hl = Color3.fromRGB(150, 170, 190) },
@@ -4686,11 +4722,69 @@ local function espUiPool(entry, gui)
     return u
 end
 
+-- Gear icon widgets, built lazily (drops/mobs never ask for them): held item
+-- icon + off-hand icon on the LEFT of the box (outside the hp bar), worn
+-- armor icons stacked on the RIGHT edge. Purple ring = enchanted (glint).
+local GLINT_COLOR = Color3.fromRGB(200, 120, 255)
+local function espGearPool(entry)
+    local u = entry.ui
+    if entry.gear or not u then return entry.gear end
+    local function icon(size)
+        local img = Instance.new("ImageLabel")
+        img.Name = "GearIcon"
+        img.BackgroundTransparency = 0.35
+        img.BackgroundColor3 = Color3.fromRGB(10, 10, 14)
+        img.BorderSizePixel = 0
+        img.Size = UDim2.fromOffset(size, size)
+        img.ScaleType = Enum.ScaleType.Fit
+        img.ZIndex = 11
+        img.Visible = false
+        local corner = Instance.new("UICorner")
+        corner.CornerRadius = UDim.new(0, 4)
+        corner.Parent = img
+        local stroke = Instance.new("UIStroke")
+        stroke.Thickness = 2
+        stroke.Color = GLINT_COLOR
+        stroke.Enabled = false
+        stroke.Parent = img
+        img.Parent = u.container
+        return img, stroke
+    end
+    local function fallback()
+        local txt = Instance.new("TextLabel")
+        txt.BackgroundTransparency = 1
+        txt.Font = Enum.Font.Gotham
+        txt.TextSize = 9
+        txt.TextStrokeTransparency = 0.4
+        txt.TextXAlignment = Enum.TextXAlignment.Right
+        txt.TextTruncate = Enum.TextTruncate.AtEnd
+        txt.TextColor3 = Color3.fromRGB(220, 220, 225)
+        txt.ZIndex = 11
+        txt.Visible = false
+        txt.Parent = u.container
+        return txt
+    end
+    local g = {}
+    g.held, g.heldGlint = icon(26)
+    g.off, g.offGlint = icon(20)
+    g.fallbackH = fallback()
+    g.fallbackO = fallback()
+    g.armor = {}
+    for i = 1, 4 do
+        local img, stroke = icon(20)
+        g.armor[i] = { img = img, glint = stroke }
+    end
+    entry.gear = g
+    return g
+end
+
 local function espDrawFrame()
     local cam = workspace.CurrentCamera
     if not cam then return end
     local gui = espGui()
     local camC = cam.CFrame
+    local gh = EZ.Flags.ESPGear ~= false
+    local ga = EZ.Flags.ESPGearArmor ~= false
     for model, entry in pairs(ESPState.entries) do
         local root = entry.root
         if not (root and root.Parent) then
@@ -4780,6 +4874,16 @@ local function espDrawFrame()
         local hpText = entry.hum and string.format("%d/%d",
             math.floor(entry.hum.Health + 0.5), math.floor(entry.hum.MaxHealth + 0.5)) or nil
         local nameText = (entry.kind == "friend" and "[F] " or "") .. tostring(entry.name)
+        -- gear data (players + bots): server-replicated loadout attributes
+        local isGearKind = entry.kind == "player" or entry.kind == "safe" or entry.kind == "friend" or entry.kind == "bot"
+        local heldId, offId, sig, heldGlint, offGlint = "", "", "", false, false
+        if isGearKind and (gh or ga) and entry.model then
+            heldId = entry.model:GetAttribute("HeldItem") or ""
+            offId = entry.model:GetAttribute("OffItem") or ""
+            sig = entry.model:GetAttribute("ArmorSig") or ""
+            heldGlint = entry.model:GetAttribute("HeldGlint") == true
+            offGlint = entry.model:GetAttribute("OffGlint") == true
+        end
         -- write-skip: a pixel-identical box with identical text costs zero
         -- property writes — the expensive part of this loop
         local rx, ry = math.floor(minX + 0.5), math.floor(minY + 0.5)
@@ -4787,7 +4891,9 @@ local function espDrawFrame()
         local lw = entry._lw
         if not lw or lw.x ~= rx or lw.y ~= ry or lw.w ~= rw or lw.h ~= rh
             or lw.col ~= col or lw.frac ~= frac or lw.hpt ~= hpText
-            or lw.info ~= infoText or lw.name ~= nameText then
+            or lw.info ~= infoText or lw.name ~= nameText
+            or lw.held ~= heldId or lw.off ~= offId or lw.sig ~= sig
+            or lw.gh ~= gh or lw.ga ~= ga then
             u.container.Visible = true
             u.box.Position = UDim2.fromOffset(minX, minY)
             u.box.Size = UDim2.fromOffset(w, h)
@@ -4818,8 +4924,81 @@ local function espDrawFrame()
             u.info.Size = UDim2.fromOffset(w + 80, 12)
             u.info.Text = infoText
             u.info.TextColor3 = col
+            -- gear icons: held + off-hand left of the hp bar, armor on the
+            -- right edge; purple ring = enchanted
+            local g
+            if isGearKind and (gh or ga) then
+                g = espGearPool(entry)
+            end
+            if g then
+                local heldIcon = (gh and heldId ~= "") and gearIcon(heldId) or nil
+                local offIcon = (gh and offId ~= "") and gearIcon(offId) or nil
+                local heldUsed = (heldId ~= "" and gh) and true or false
+                local offUsed = (offId ~= "" and gh) and true or false
+                local stackH = (heldUsed and 26 or 0) + (offUsed and 22 or 0)
+                local gy = stackH > 0 and (minY + (h - stackH) / 2) or minY
+                if heldUsed then
+                    if heldIcon then
+                        g.held.Visible = true
+                        g.held.Image = heldIcon
+                        g.held.Position = UDim2.fromOffset(minX - 34, gy)
+                        g.heldGlint.Enabled = heldGlint
+                        g.fallbackH.Visible = false
+                    else
+                        g.held.Visible = false
+                        g.fallbackH.Visible = true
+                        local def = ItemsCfg and ItemsCfg.Defs[heldId]
+                        g.fallbackH.Text = (def and def.name) or heldId
+                        g.fallbackH.Position = UDim2.fromOffset(minX - 62, gy + 8)
+                        g.fallbackH.Size = UDim2.fromOffset(54, 11)
+                    end
+                else
+                    g.held.Visible = false
+                    g.fallbackH.Visible = false
+                end
+                if offUsed then
+                    local offY = heldUsed and (gy + 28) or gy
+                    if offIcon then
+                        g.off.Visible = true
+                        g.off.Image = offIcon
+                        g.off.Position = UDim2.fromOffset(minX - 28, offY)
+                        g.offGlint.Enabled = offGlint
+                        g.fallbackO.Visible = false
+                    else
+                        g.off.Visible = false
+                        g.fallbackO.Visible = true
+                        local def = ItemsCfg and ItemsCfg.Defs[offId]
+                        g.fallbackO.Text = (def and def.name) or offId
+                        g.fallbackO.Position = UDim2.fromOffset(minX - 62, offY + 5)
+                        g.fallbackO.Size = UDim2.fromOffset(54, 11)
+                    end
+                else
+                    g.off.Visible = false
+                    g.fallbackO.Visible = false
+                end
+                if entry._sig ~= sig then
+                    entry._sig = sig
+                    entry._armor = gearArmorList(sig)
+                end
+                local list = ga and entry._armor or nil
+                local n = list and #list or 0
+                local total = n > 0 and (n * 20 + (n - 1) * 2) or 0
+                local ay = total > 0 and (minY + (h - total) / 2) or minY
+                for i = 1, 4 do
+                    local slot = g.armor[i]
+                    local piece = list and list[i]
+                    local asset = piece and gearIcon(piece.id) or nil
+                    slot.img.Visible = asset ~= nil
+                    if asset then
+                        slot.img.Image = asset
+                        slot.img.Position = UDim2.fromOffset(maxX + 3, ay + (i - 1) * 22)
+                        slot.glint.Enabled = piece.glint == true
+                    end
+                end
+            end
             entry._lw = { x = rx, y = ry, w = rw, h = rh, col = col, frac = frac,
-                hpt = hpText, info = infoText, name = nameText }
+                hpt = hpText, info = infoText, name = nameText,
+                held = heldId, off = offId, sig = sig, gh = gh, ga = ga }
         end
     end
 end
@@ -5049,6 +5228,16 @@ secEspDisplay:AddToggle("ESPStats", {
     Text = "Show hearts/kills on players",
     Default = true,
 })
+secEspDisplay:AddToggle("ESPGear", {
+    Text = "Gear icons (held + off-hand)",
+    Default = true,
+    Tooltip = "Held item icon left of the box, off-hand icon under it. Purple ring = enchanted (glint). Reads the server-replicated HeldItem / OffItem attributes — the same data the game's own renderer uses.",
+})
+secEspDisplay:AddToggle("ESPGearArmor", {
+    Text = "Armor icons (right of the box)",
+    Default = true,
+    Tooltip = "Worn armor icons stacked on the right edge, helmet to boots, read from the server's ArmorSig attribute. Purple ring = enchanted piece.",
+})
 secEspDisplay:AddToggle("ESPTracers", {
     Text = "Tracers (screen-bottom to target)",
     Default = false,
@@ -5094,6 +5283,159 @@ do
     -- BEFORE this instance draws anything; we are the only Drawing user)
     pcall(cleardrawcache)
 end
+
+-- STREAMER PRIVACY (2026-12-27): hides the local player's name everywhere the
+-- game renders it and brands the replacement "EZ HUB EXCLUSIVE". The
+-- scoreboard sidebar "Player:" line (plain + RichText variants) is rewritten
+-- and given a left-to-right rainbow UIGradient; the "Clan:" line gets the
+-- same treatment once a real clan exists ("Clan: none" is left alone). Chat
+-- kill messages (killer or victim) keep their colors — only the name
+-- substring is swapped, so the line stays readable. Any other PlayerGui
+-- label carrying the name is masked too. Watched labels re-mask instantly on
+-- rewrite (GetPropertyChangedSignal) and a 1 Hz sweep catches new labels.
+-- Only rendered text is touched — leaderstats, attributes and remotes keep
+-- the real name. Roblox's core PlayerList is disabled by the game itself.
+local Privacy = {
+    on = false,
+    conns = {},
+    watched = {},
+    TEXT = "EZ HUB EXCLUSIVE",
+    RAINBOW = ColorSequence.new({
+        ColorSequenceKeypoint.new(0.00, Color3.fromRGB(255, 40, 40)),
+        ColorSequenceKeypoint.new(0.17, Color3.fromRGB(255, 160, 0)),
+        ColorSequenceKeypoint.new(0.33, Color3.fromRGB(255, 255, 60)),
+        ColorSequenceKeypoint.new(0.50, Color3.fromRGB(0, 255, 90)),
+        ColorSequenceKeypoint.new(0.67, Color3.fromRGB(0, 190, 255)),
+        ColorSequenceKeypoint.new(0.83, Color3.fromRGB(150, 90, 255)),
+        ColorSequenceKeypoint.new(1.00, Color3.fromRGB(255, 60, 255)),
+    }),
+}
+
+function Privacy.stripTags(s)
+    return (string.gsub(s, "<[^>]*>", ""))
+end
+
+-- returns masked text, isSidebarLine (rainbow)
+function Privacy.mask(text)
+    if type(text) ~= "string" then return nil, false end
+    local stripped = Privacy.stripTags(text)
+    local prefix = string.match(stripped, "^(Player:%s*)")
+    if prefix then
+        return prefix .. Privacy.TEXT, true
+    end
+    local clanValue = string.match(stripped, "^Clan:%s*(.+)$")
+    if clanValue and clanValue ~= "none" and clanValue ~= "" then
+        return "Clan: " .. Privacy.TEXT, true
+    end
+    local out = text
+    local names = { lp.Name }
+    if lp.DisplayName and lp.DisplayName ~= lp.Name then names[2] = lp.DisplayName end
+    for _, name in ipairs(names) do
+        local esc = name:gsub("(%W)", "%%%1")
+        out = out:gsub("<font color=\"([^\"]*)\">" .. esc .. "</font>",
+            "<font color=\"%1\">" .. Privacy.TEXT .. "</font>")
+        out = out:gsub(esc, Privacy.TEXT)
+    end
+    if out ~= text then return out, false end
+    return nil, false
+end
+
+function Privacy.watch(lbl)
+    if Privacy.watched[lbl] then return end
+    Privacy.watched[lbl] = true
+    local conn = lbl:GetPropertyChangedSignal("Text"):Connect(function()
+        if not Privacy.on then return end
+        local masked = Privacy.mask(lbl.Text)
+        if masked and masked ~= lbl.Text then
+            lbl.Text = masked
+        end
+    end)
+    table.insert(Privacy.conns, conn)
+    -- don't pin destroyed labels in `watched` (dead-instance refs pile up)
+    lbl.Destroying:Connect(function()
+        Privacy.watched[lbl] = nil
+    end)
+end
+
+function Privacy.sweep()
+    if not Privacy.on then return end
+    local pg = lp:FindFirstChildOfClass("PlayerGui")
+    if not pg then return end
+    for _, d in ipairs(pg:GetDescendants()) do
+        if d:IsA("TextLabel") and not Privacy.watched[d] then
+            local masked, sidebar = Privacy.mask(d.Text)
+            if masked then
+                if sidebar then
+                    d:SetAttribute("_EZOrigText", d.Text)
+                    d:SetAttribute("_EZOrigColor", d.TextColor3.R .. "," .. d.TextColor3.G .. "," .. d.TextColor3.B)
+                    d.TextColor3 = Color3.new(1, 1, 1)
+                    if not d:FindFirstChildOfClass("UIGradient") then
+                        local grad = Instance.new("UIGradient")
+                        grad.Name = "EZRainbow"
+                        grad.Color = Privacy.RAINBOW
+                        grad.Parent = d
+                    end
+                else
+                    d:SetAttribute("_EZOrigText", d.Text)
+                end
+                d.Text = masked
+                Privacy.watch(d)
+            end
+        end
+    end
+end
+
+function Privacy.restore()
+    local pg = lp:FindFirstChildOfClass("PlayerGui")
+    if pg then
+        for _, d in ipairs(pg:GetDescendants()) do
+            if d:IsA("TextLabel") and d:GetAttribute("_EZOrigText") then
+                d.Text = d:GetAttribute("_EZOrigText")
+                local rgb = tostring(d:GetAttribute("_EZOrigColor")):split(",")
+                pcall(function()
+                    d.TextColor3 = Color3.new(tonumber(rgb[1]) or 1, tonumber(rgb[2]) or 1, tonumber(rgb[3]) or 1)
+                end)
+                local grad = d:FindFirstChild("EZRainbow")
+                if grad then grad:Destroy() end
+                d:SetAttribute("_EZOrigText", nil)
+                d:SetAttribute("_EZOrigColor", nil)
+            end
+        end
+    end
+    for _, conn in ipairs(Privacy.conns) do
+        pcall(function() conn:Disconnect() end)
+    end
+    Privacy.conns = {}
+    Privacy.watched = {}
+end
+
+function Privacy.sync()
+    local want = EZ.Flags.PrivacyHideName ~= false
+    if want == Privacy.on then return end
+    Privacy.on = want
+    if want then
+        pcall(Privacy.sweep)
+    else
+        pcall(Privacy.restore)
+    end
+end
+
+local secPrivacy = TabESP:AddSection("Streamer privacy")
+secPrivacy:AddToggle("PrivacyHideName", {
+    Text = "EZ HUB EXCLUSIVE (hide my name)",
+    Default = true,
+    Tooltip = "Streamer privacy: your name is replaced with 'EZ HUB EXCLUSIVE' everywhere the game shows it — scoreboard, chat kill messages (kills AND deaths), any label — with a left-to-right rainbow on the scoreboard name and clan line. Original text is restored when you turn this off.",
+    Callback = function() Privacy.sync() end,
+})
+Privacy.sync()
+
+task.spawn(function()
+    while RUNNING do
+        if Privacy.on then pcall(Privacy.sweep) end
+        task.wait(1)
+    end
+end)
+
 
 task.spawn(function()
     while RUNNING do
@@ -6903,11 +7245,17 @@ for _, pair in {
     { "FarmEngagePlayers", false }, { "FarmLog", false }, { "AuraMobBias", 3 },
     { "SniperSkipEnchanted", false }, { "SniperScanEvery", 10 }, { "SniperCap", 1000 }, { "SniperTP", false },
     { "AuraTargetTag", true }, { "AuraHoldFoodPause", true },
+    { "ESPGear", true }, { "ESPGearArmor", true },
+    { "PrivacyHideName", true },
 } do
     if EZ.Flags[pair[1]] == nil then
         EZ.Flags[pair[1]] = pair[2]
     end
 end
+
+-- Streamer privacy: a saved config may have toggled it after the engine's
+-- first sync — re-apply from the normalized flag.
+pcall(function() Privacy.sync() end)
 
 -- Market Sniper never auto-starts from a saved config: it spends real
 -- money, and a buy loop nobody is watching is how accounts go broke.
