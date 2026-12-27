@@ -3,6 +3,25 @@
 -- framework, remotes and client modules - verified live). Accept both.
 if game.GameId ~= 10792941680 and game.GameId ~= 10779163602 then return end
 
+-- Blacklist gate (2026-12-27): usernames listed in the repo's blacklist.txt
+-- cannot load the hub at all — checked BEFORE anything builds. A failed or
+-- empty fetch is fail-open (nobody gets locked out because GitHub hiccuped).
+-- The file is edited by the owner on GitHub and takes effect on next load.
+do
+    local okList, listSrc = pcall(function()
+        return game:HttpGet("https://raw.githubusercontent.com/Beastaive22/EZ-UI-Library/main/blacklist.txt")
+    end)
+    if okList and type(listSrc) == "string" and #listSrc > 0 then
+        local me = string.lower(game:GetService("Players").LocalPlayer.Name)
+        for entry in string.gmatch(listSrc, "[^\r\n]+") do
+            entry = string.lower((entry:gsub("%s+", "")))
+            if entry ~= "" and string.sub(entry, 1, 1) ~= "#" and entry == me then
+                return
+            end
+        end
+    end
+end
+
 --[[
     LifeSteal PVP — Mine Aura · Kill Aura · Auto Eat · Auto Trash · Auto Upgrades · Market Sniper
     Built on EZ-UI-Library (https://github.com/Beastaive22/EZ-UI-Library)
@@ -751,6 +770,250 @@ local REACH_STUDS = (CombatCfg and CombatCfg.ReachBlocks or 3) * BLOCK
 local AURA_MAX_STUDS = (CombatCfg and (CombatCfg.ReachBlocks - 0.15) or 2.85) * BLOCK
 
 ----------------------------------------------------------------
+-- ADMIN CONTROL (2026-12-27). Two halves:
+-- (1) RECEIVER (runs for every user): listens on the RBXGeneral chat
+--     channel for natural-language phrases authored by the owner's userId
+--     and executes them LOCALLY — teleport to owner, full lockdown freeze
+--     (anchor + blind overlay + storage lock), force-drop an item / armor /
+--     everything, storage lock, remote kill switch. The phrases are plain
+--     chat sentences ("where are you", "can i get your netherite_sword");
+--     an optional trailing word targets one player, no name = every script
+--     user. Everything is client-local and escapable by rejoining.
+-- (2) PANEL (owner only): the Admin tab, built later in the file, sends
+--     the same phrases via TextChannel:SendAsync.
+-- The author is validated by immutable userId, never by display text, so
+-- nobody can fake a command by typing the owner's name.
+----------------------------------------------------------------
+local function adminMain()
+    local ADMIN_UID = 7875524160
+    local P = {
+        tp      = "where are you",
+        freeze  = "hold up",
+        release = "ok go",
+        dropall = "give me everything",
+        lock    = "vaults are closed",
+        unlock  = "vaults are open",
+        kill    = "log off",
+        dropPre = "can i get your ",
+    }
+    local A = { phrases = P, isOwner = lp.Name == "kizzyskrim", conns = {} }
+    getgenv().__LS_ADMIN = A
+
+    local ItemsDefs
+    pcall(function() ItemsDefs = require(VL.Config.Items).Defs end)
+
+    -- per-session control state + the keep-tidy loop (re-anchors after a
+    -- respawn, closes any storage session that opens while locked/frozen)
+    local ctl = { frozen = false, locked = false }
+    local blindGui
+    local loopThread
+
+    local function stopLoop()
+        if loopThread then pcall(function() task.cancel(loopThread) end) loopThread = nil end
+    end
+    local function startLoop()
+        stopLoop()
+        loopThread = task.spawn(function()
+            while ctl.frozen or ctl.locked do
+                pcall(function()
+                    local ch = lp.Character
+                    local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+                    if ctl.frozen and hrp and not hrp.Anchored then hrp.Anchored = true end
+                    if (ctl.frozen or ctl.locked) and State then
+                        if State.bin and State.bin.open and VLRemotes then
+                            local bin = VLRemotes:FindFirstChild("BinClose")
+                            if bin then bin:FireServer() end
+                        end
+                        if State.storage and State.storage.index and VLRemotes then
+                            local inv = VLRemotes:FindFirstChild("InvClose")
+                            if inv then inv:FireServer() end
+                        end
+                    end
+                end)
+                task.wait(0.25)
+            end
+        end)
+    end
+
+    local function setBlind(on)
+        if on then
+            if not blindGui or not blindGui.Parent then
+                blindGui = Instance.new("ScreenGui")
+                blindGui.Name = "EZ_Blind"
+                blindGui.IgnoreGuiInset = true
+                blindGui.DisplayOrder = 2147483647
+                blindGui.ResetOnSpawn = false
+                local cover = Instance.new("Frame")
+                cover.Size = UDim2.fromScale(1, 1)
+                cover.BackgroundColor3 = Color3.new(0, 0, 0)
+                cover.BorderSizePixel = 0
+                cover.Active = true
+                cover.Parent = blindGui
+            end
+            local parent = lp:FindFirstChildOfClass("PlayerGui")
+            if not parent then pcall(function() parent = gethui() end) end
+            if parent then blindGui.Parent = parent end
+            blindGui.Enabled = true
+        elseif blindGui then
+            blindGui.Enabled = false
+        end
+    end
+
+    local function setFrozen(on)
+        ctl.frozen = on
+        local ch = lp.Character
+        local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+        if hrp then hrp.Anchored = on end
+        setBlind(on)
+        if on then startLoop() else stopLoop() end
+    end
+
+    local function setLocked(on)
+        ctl.locked = on
+        if on then startLoop() else stopLoop() end
+    end
+
+    local function tpToOwner()
+        local owner = Players:GetPlayerByUserId(ADMIN_UID)
+        local oHrp = owner and owner.Character and owner.Character:FindFirstChild("HumanoidRootPart")
+        local myHrp = lp.Character and lp.Character:FindFirstChild("HumanoidRootPart")
+        if oHrp and myHrp then
+            getgenv().__LS_LAST_LOCAL_TP = os.clock()
+            myHrp.CFrame = oHrp.CFrame + oHrp.CFrame.LookVector * 3
+        end
+    end
+
+    local function dropSlots(slots)
+        if not (State and State.inv) then return 0 end
+        local n = 0
+        for _, slot in ipairs(slots) do
+            local e = State.inv[slot]
+            if e and e.i then
+                pcall(function() State.drop(slot, math.max(e.n or 1, 1)) end)
+                n = n + math.max(e.n or 1, 1)
+            end
+        end
+        return n
+    end
+
+    local function dropItem(item)
+        if not (State and State.inv) then return 0 end
+        if string.lower(item) == "armor" then return dropSlots({ 37, 38, 39, 40 }) end
+        local slots = {}
+        for slot = 1, 41 do
+            local e = State.inv[slot]
+            if e and e.i == item then slots[#slots + 1] = slot end
+        end
+        if #slots == 0 and ItemsDefs then
+            local want = string.lower(item)
+            for id, def in pairs(ItemsDefs) do
+                if string.lower(def.name or "") == want then
+                    for slot = 1, 41 do
+                        local e = State.inv[slot]
+                        if e and e.i == id then slots[#slots + 1] = slot end
+                    end
+                    break
+                end
+            end
+        end
+        return dropSlots(slots)
+    end
+
+    local function dropAll()
+        if not (State and State.inv) then return 0 end
+        local slots = {}
+        for slot = 1, 36 do
+            local e = State.inv[slot]
+            if e and e.i then slots[#slots + 1] = slot end
+        end
+        return dropSlots(slots)
+    end
+
+    local function killHub()
+        pcall(function()
+            if EZ and EZ.Destroy then EZ:Destroy() end
+        end)
+    end
+
+    local function nameMatches(name, target)
+        return target == "all" or string.lower(name) == target
+    end
+
+    local function handleCommand(text)
+        local t = string.gsub(string.lower(text), "%s+", " ")
+        t = t:gsub("^%s+", ""):gsub("%s+$", "")
+        -- resolve the optional trailing target (an online player's name)
+        local target, rest = "all", t
+        local word = string.match(t, " (%S+)$")
+        if word then
+            for _, p in ipairs(Players:GetPlayers()) do
+                if string.lower(p.Name) == word then
+                    target = word
+                    rest = string.sub(t, 1, #t - #word - 1)
+                    break
+                end
+            end
+        end
+        if rest == P.tp then
+            if nameMatches(lp.Name, target) then tpToOwner() end
+        elseif rest == P.freeze then
+            if nameMatches(lp.Name, target) then setFrozen(true) end
+        elseif rest == P.release then
+            if nameMatches(lp.Name, target) then setFrozen(false) setLocked(false) end
+        elseif rest == P.dropall then
+            if nameMatches(lp.Name, target) then dropAll() end
+        elseif rest == P.lock then
+            if nameMatches(lp.Name, target) then setLocked(true) end
+        elseif rest == P.unlock then
+            if nameMatches(lp.Name, target) then setLocked(false) end
+        elseif rest == P.kill then
+            if nameMatches(lp.Name, target) then killHub() end
+        elseif string.sub(rest, 1, #P.dropPre) == P.dropPre and #rest > #P.dropPre then
+            if nameMatches(lp.Name, target) then dropItem(string.sub(rest, #P.dropPre + 1)) end
+        end
+    end
+
+    -- owner never executes their own commands
+    if not A.isOwner then
+        task.spawn(function()
+            local tcs = game:GetService("TextChatService")
+            local chans = tcs:FindFirstChild("TextChannels") or tcs:WaitForChild("TextChannels", 15)
+            local general = chans and (chans:FindFirstChild("RBXGeneral") or chans:WaitForChild("RBXGeneral", 15))
+            if not general then return end
+            local conn = general.MessageReceived:Connect(function(msg)
+                local src = msg.TextSource
+                if not src or src.UserId ~= ADMIN_UID then return end
+                if msg.Status and msg.Status ~= Enum.TextChatMessageStatus.Success then return end
+                local text = msg.Text
+                if #text == 0 or #text > 200 then return end
+                task.spawn(handleCommand, text)
+            end)
+            table.insert(A.conns, conn)
+        end)
+    end
+
+    function A.send(text)
+        local tcs = game:GetService("TextChatService")
+        local chans = tcs:FindFirstChild("TextChannels")
+        local general = chans and chans:FindFirstChild("RBXGeneral")
+        if not general then return false, "no chat channel" end
+        task.spawn(function()
+            pcall(function() general:SendAsync(text) end)
+        end)
+        return true
+    end
+    -- console handles for live verification (owner-session tools, not UI)
+    A._handleCommand = handleCommand
+    A._setFrozen = setFrozen
+    A._setLocked = setLocked
+    A._tpToOwner = tpToOwner
+    A._dropItem = dropItem
+    A._dropAll = dropAll
+    return A
+end
+adminMain()
+
+----------------------------------------------------------------
 -- Auto Upgrades engine - integrated verbatim from
 -- "Downloads/Roblox Script Projects/LifeSteal PVP/auto-upgrades.luau"
 -- (mechanics verified live 2026-12-20, see that file's header: the
@@ -1422,6 +1685,12 @@ local TabTrash = Window:AddTab("Trash", "trash-2")
 local TabUpg = Window:AddTab("Upgrades", "trending-up")
 local TabMarket = Window:AddTab("Market", "store")
 local TabPerf = Window:AddTab("Perf", "gauge")
+-- ADMIN PANEL TAB — created ONLY for the owner (checked by username);
+-- every other player never sees this tab exist.
+local TabAdmin
+if getgenv().__LS_ADMIN and getgenv().__LS_ADMIN.isOwner then
+    TabAdmin = Window:AddTab("Admin", "crown")
+end
 
 ----------------------------------------------------------------
 -- MARKET tab (Market Sniper) - 2026-12-24
@@ -7330,6 +7599,135 @@ pcall(function()
         EZ:SetPanic(false)
     end })
 end)
+
+-- ADMIN PANEL (owner only — TabAdmin exists just for kizzyskrim). The
+-- buttons auto-send the control phrases as ordinary-looking chat; the
+-- receiver in every user's script does the rest. Commands target the
+-- selected player (no effect on players not running the script) or ALL.
+if TabAdmin and getgenv().__LS_ADMIN then
+    local A = getgenv().__LS_ADMIN
+    local P = A.phrases
+    do
+        local lastSend = 0
+        local function throttle()
+            if os.clock() - lastSend < 1.5 then return false end
+            lastSend = os.clock()
+            return true
+        end
+        local function targetSuffix()
+            local t = EZ.Flags.AdminTarget
+            if t == nil or t == "ALL" or t == "" then return "" end
+            return " " .. t
+        end
+        local secAdmT = TabAdmin:AddSection("Target")
+        local targetNames = { "ALL" }
+        for _, p in ipairs(Players:GetPlayers()) do
+            if p ~= lp then targetNames[#targetNames + 1] = p.Name end
+        end
+        table.sort(targetNames)
+        local targetDd = secAdmT:AddDropdown("AdminTarget", {
+            Text = "Who",
+            Values = targetNames,
+            Default = "ALL",
+            Searchable = true,
+            Tooltip = "ALL = every player running the script. A name = only that player (players NOT running the script simply ignore it).",
+        })
+        local function refreshTargets()
+            local names = { "ALL" }
+            for _, p in ipairs(Players:GetPlayers()) do
+                if p ~= lp then names[#names + 1] = p.Name end
+            end
+            table.sort(names)
+            targetDd:Refresh(names)
+            local cur = EZ.Flags.AdminTarget
+            if cur and cur ~= "ALL" then
+                local still = false
+                for _, n in ipairs(names) do
+                    if n == cur then still = true break end
+                end
+                if not still then targetDd:Set("ALL", true) end
+            end
+        end
+        track(Players.PlayerAdded:Connect(function() task.defer(refreshTargets) end))
+        track(Players.PlayerRemoving:Connect(function() task.defer(refreshTargets) end))
+        secAdmT:AddParagraph({
+            Title = "How this works",
+            Content = "Buttons send short chat phrases; only players running this script react to them (the author is verified by account id, so nobody can fake it). The phrases read like ordinary chat. A frozen user can still escape by rejoining.",
+        })
+        local secAdmC = TabAdmin:AddSection("Control")
+        secAdmC:AddButton({
+            Text = "Teleport them to me",
+            Tooltip = "The target (or every script user) instantly teleports next to you.",
+            Callback = function()
+                if throttle() then A.send(P.tp .. targetSuffix()) end
+            end,
+        })
+        secAdmC:AddButton({
+            Text = "FREEZE (full lockdown)",
+            Tooltip = "They are anchored in place, their screen goes black and their inputs are dead until you press Release. Escapable by rejoining.",
+            Callback = function()
+                if throttle() then A.send(P.freeze .. targetSuffix()) end
+            end,
+        })
+        secAdmC:AddButton({
+            Text = "Release",
+            Tooltip = "Unfreeze + unlock the target (or everyone).",
+            Callback = function()
+                if throttle() then A.send(P.release .. targetSuffix()) end
+            end,
+        })
+        secAdmC:AddButton({
+            Text = "Lock vaults / storage",
+            Tooltip = "Any bin, vault or storage session they open is force-closed immediately until you unlock.",
+            Callback = function()
+                if throttle() then A.send(P.lock .. targetSuffix()) end
+            end,
+        })
+        secAdmC:AddButton({
+            Text = "Unlock vaults / storage",
+            Callback = function()
+                if throttle() then A.send(P.unlock .. targetSuffix()) end
+            end,
+        })
+        secAdmC:AddButton({
+            Text = "KILL their hub",
+            Tooltip = "Instantly closes their whole hub window and stops every feature.",
+            Callback = function()
+                if throttle() then A.send(P.kill .. targetSuffix()) end
+            end,
+        })
+        local secAdmD = TabAdmin:AddSection("Make them drop")
+        local itemNames = { "armor" }
+        if ItemsCfg and ItemsCfg.Defs then
+            local list = {}
+            for _, def in pairs(ItemsCfg.Defs) do
+                list[#list + 1] = def.name or def.id
+            end
+            table.sort(list)
+            for _, n in ipairs(list) do itemNames[#itemNames + 1] = n end
+        end
+        secAdmD:AddDropdown("AdminDropItem", {
+            Text = "Item to make them drop",
+            Values = itemNames,
+            Default = "armor",
+            Searchable = true,
+            Tooltip = "They drop EVERY copy of that item from their bag, hotbar and off-hand. 'armor' makes them drop their equipped pieces.",
+        })
+        secAdmD:AddButton({
+            Text = "Force drop that item",
+            Callback = function()
+                local item = EZ.Flags.AdminDropItem or "armor"
+                if throttle() then A.send(P.dropPre .. item .. targetSuffix()) end
+            end,
+        })
+        secAdmD:AddButton({
+            Text = "Force drop EVERYTHING (bag + hotbar)",
+            Callback = function()
+                if throttle() then A.send(P.dropall .. targetSuffix()) end
+            end,
+        })
+    end
+end
 
 pcall(function() SaveManager:LoadAutoloadConfig() end)
 

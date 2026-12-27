@@ -1,0 +1,4 @@
+# EZ Hub blacklist — one Roblox username per line, case-insensitive.
+# Anyone on this list cannot load the hub (the module checks this file at
+# startup). Lines starting with # are comments. Edit on GitHub and the next
+# load picks it up.
