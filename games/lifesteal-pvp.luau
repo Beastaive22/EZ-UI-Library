@@ -4568,10 +4568,17 @@ local function espCollect()
                     local hum = m:FindFirstChildOfClass("Humanoid")
                     local root = m:FindFirstChild("HumanoidRootPart")
                     if hum and root and hum.Health > 0 and root.Parent then
-                        wanted[m] = {
-                            kind = spec[3], root = root, dist = (root.Position - origin).Magnitude,
-                            name = m.Name, hum = hum,
-                        }
+                        -- bots idling at spawn / the AFK zone are noise; a bot
+                        -- that walks out of the zone shows up again (espUpdate
+                        -- drops the entry while it is hidden)
+                        local hideSafeBot = spec[3] == "bot" and EZ.Flags.ESPHideSafeBots ~= false
+                            and Grid and Grid.inSafeZone(root.Position)
+                        if not hideSafeBot then
+                            wanted[m] = {
+                                kind = spec[3], root = root, dist = (root.Position - origin).Magnitude,
+                                name = m.Name, hum = hum,
+                            }
+                        end
                     end
                 end
             end
@@ -4723,8 +4730,9 @@ local function espUiPool(entry, gui)
 end
 
 -- Gear icon widgets, built lazily (drops/mobs never ask for them): held item
--- icon + off-hand icon on the LEFT of the box (outside the hp bar), worn
--- armor icons stacked on the RIGHT edge. Purple ring = enchanted (glint).
+-- icon + off-hand icon and the worn armor pieces in ONE tidy row BELOW the
+-- info line, centered on the entity column, so nothing overlaps the box, hp
+-- bar or labels. Purple ring = enchanted (glint).
 local GLINT_COLOR = Color3.fromRGB(200, 120, 255)
 local function espGearPool(entry)
     local u = entry.ui
@@ -4732,7 +4740,7 @@ local function espGearPool(entry)
     local function icon(size)
         local img = Instance.new("ImageLabel")
         img.Name = "GearIcon"
-        img.BackgroundTransparency = 0.35
+        img.BackgroundTransparency = 0.5
         img.BackgroundColor3 = Color3.fromRGB(10, 10, 14)
         img.BorderSizePixel = 0
         img.Size = UDim2.fromOffset(size, size)
@@ -4756,7 +4764,7 @@ local function espGearPool(entry)
         txt.Font = Enum.Font.Gotham
         txt.TextSize = 9
         txt.TextStrokeTransparency = 0.4
-        txt.TextXAlignment = Enum.TextXAlignment.Right
+        txt.TextXAlignment = Enum.TextXAlignment.Center
         txt.TextTruncate = Enum.TextTruncate.AtEnd
         txt.TextColor3 = Color3.fromRGB(220, 220, 225)
         txt.ZIndex = 11
@@ -4765,13 +4773,13 @@ local function espGearPool(entry)
         return txt
     end
     local g = {}
-    g.held, g.heldGlint = icon(26)
-    g.off, g.offGlint = icon(20)
+    g.held, g.heldGlint = icon(18)
+    g.off, g.offGlint = icon(18)
     g.fallbackH = fallback()
     g.fallbackO = fallback()
     g.armor = {}
     for i = 1, 4 do
-        local img, stroke = icon(20)
+        local img, stroke = icon(18)
         g.armor[i] = { img = img, glint = stroke }
     end
     entry.gear = g
@@ -4924,75 +4932,89 @@ local function espDrawFrame()
             u.info.Size = UDim2.fromOffset(w + 80, 12)
             u.info.Text = infoText
             u.info.TextColor3 = col
-            -- gear icons: held + off-hand left of the hp bar, armor on the
-            -- right edge; purple ring = enchanted
-            local g
+            -- gear icons: ONE centered row below the info line — held,
+            -- off-hand, then the worn armor pieces (purple ring = enchanted)
+            local g = entry.gear
             if isGearKind and (gh or ga) then
                 g = espGearPool(entry)
+            elseif g then
+                -- both gear toggles now off: clear the row once
+                g.held.Visible = false
+                g.off.Visible = false
+                g.fallbackH.Visible = false
+                g.fallbackO.Visible = false
+                for i = 1, 4 do g.armor[i].img.Visible = false end
+                g = nil
             end
             if g then
-                local heldIcon = (gh and heldId ~= "") and gearIcon(heldId) or nil
-                local offIcon = (gh and offId ~= "") and gearIcon(offId) or nil
-                local heldUsed = (heldId ~= "" and gh) and true or false
-                local offUsed = (offId ~= "" and gh) and true or false
-                local stackH = (heldUsed and 26 or 0) + (offUsed and 22 or 0)
-                local gy = stackH > 0 and (minY + (h - stackH) / 2) or minY
-                if heldUsed then
-                    if heldIcon then
-                        g.held.Visible = true
-                        g.held.Image = heldIcon
-                        g.held.Position = UDim2.fromOffset(minX - 34, gy)
-                        g.heldGlint.Enabled = heldGlint
-                        g.fallbackH.Visible = false
-                    else
-                        g.held.Visible = false
-                        g.fallbackH.Visible = true
-                        local def = ItemsCfg and ItemsCfg.Defs[heldId]
-                        g.fallbackH.Text = (def and def.name) or heldId
-                        g.fallbackH.Position = UDim2.fromOffset(minX - 62, gy + 8)
-                        g.fallbackH.Size = UDim2.fromOffset(54, 11)
-                    end
-                else
-                    g.held.Visible = false
-                    g.fallbackH.Visible = false
-                end
-                if offUsed then
-                    local offY = heldUsed and (gy + 28) or gy
-                    if offIcon then
-                        g.off.Visible = true
-                        g.off.Image = offIcon
-                        g.off.Position = UDim2.fromOffset(minX - 28, offY)
-                        g.offGlint.Enabled = offGlint
-                        g.fallbackO.Visible = false
-                    else
-                        g.off.Visible = false
-                        g.fallbackO.Visible = true
-                        local def = ItemsCfg and ItemsCfg.Defs[offId]
-                        g.fallbackO.Text = (def and def.name) or offId
-                        g.fallbackO.Position = UDim2.fromOffset(minX - 62, offY + 5)
-                        g.fallbackO.Size = UDim2.fromOffset(54, 11)
-                    end
-                else
-                    g.off.Visible = false
-                    g.fallbackO.Visible = false
-                end
                 if entry._sig ~= sig then
                     entry._sig = sig
                     entry._armor = gearArmorList(sig)
                 end
-                local list = ga and entry._armor or nil
-                local n = list and #list or 0
-                local total = n > 0 and (n * 20 + (n - 1) * 2) or 0
-                local ay = total > 0 and (minY + (h - total) / 2) or minY
-                for i = 1, 4 do
-                    local slot = g.armor[i]
-                    local piece = list and list[i]
-                    local asset = piece and gearIcon(piece.id) or nil
-                    slot.img.Visible = asset ~= nil
+                g.held.Visible = false
+                g.off.Visible = false
+                g.fallbackH.Visible = false
+                g.fallbackO.Visible = false
+                for i = 1, 4 do g.armor[i].img.Visible = false end
+                local cells = {}
+                if gh and heldId ~= "" then
+                    local asset = gearIcon(heldId)
                     if asset then
-                        slot.img.Image = asset
-                        slot.img.Position = UDim2.fromOffset(maxX + 3, ay + (i - 1) * 22)
-                        slot.glint.Enabled = piece.glint == true
+                        cells[#cells + 1] = { img = g.held, stroke = g.heldGlint, asset = asset, glint = heldGlint }
+                    else
+                        local def = ItemsCfg and ItemsCfg.Defs[heldId]
+                        cells[#cells + 1] = { txt = g.fallbackH, text = (def and def.name) or heldId }
+                    end
+                end
+                if gh and offId ~= "" then
+                    local asset = gearIcon(offId)
+                    if asset then
+                        cells[#cells + 1] = { img = g.off, stroke = g.offGlint, asset = asset, glint = offGlint }
+                    else
+                        local def = ItemsCfg and ItemsCfg.Defs[offId]
+                        cells[#cells + 1] = { txt = g.fallbackO, text = (def and def.name) or offId }
+                    end
+                end
+                local handCount = #cells
+                if ga and entry._armor then
+                    for i = 1, 4 do
+                        local piece = entry._armor[i]
+                        if piece then
+                            local asset = gearIcon(piece.id)
+                            if asset then
+                                cells[#cells + 1] = { img = g.armor[i].img, stroke = g.armor[i].glint, asset = asset, glint = piece.glint }
+                            end
+                        end
+                    end
+                end
+                if #cells > 0 then
+                    local ICON, GAP, GROUP, TXTW = 18, 3, 9, 46
+                    local total = 0
+                    for i, cell in ipairs(cells) do
+                        total = total + (cell.txt and TXTW or ICON)
+                        if i < #cells then
+                            total = total + (i == handCount and GROUP or GAP)
+                        end
+                    end
+                    local x = (minX + maxX) / 2 - total / 2
+                    local y = minY + h + 15
+                    for i, cell in ipairs(cells) do
+                        local cw = cell.txt and TXTW or ICON
+                        if cell.txt then
+                            cell.txt.Visible = true
+                            cell.txt.Text = cell.text
+                            cell.txt.Position = UDim2.fromOffset(x, y + 3)
+                            cell.txt.Size = UDim2.fromOffset(cw, 12)
+                        else
+                            cell.img.Visible = true
+                            cell.img.Image = cell.asset
+                            cell.img.Position = UDim2.fromOffset(x, y)
+                            cell.img.Size = UDim2.fromOffset(ICON, ICON)
+                            cell.stroke.Enabled = cell.glint == true
+                        end
+                        if i < #cells then
+                            x = x + cw + (i == handCount and GROUP or GAP)
+                        end
                     end
                 end
             end
@@ -5199,6 +5221,11 @@ secEsp:AddToggle("ESPBots", {
     Text = "Training bots",
     Default = true,
     Tooltip = "Orange glow + hp on the map's training bots.",
+})
+secEsp:AddToggle("ESPHideSafeBots", {
+    Text = "Hide bots inside the safe zone",
+    Default = true,
+    Tooltip = "Bots idling at spawn / the AFK zone are skipped — they are not a threat there. A bot that walks out of the safe zone appears again automatically.",
 })
 secEsp:AddToggle("ESPMobs", {
     Text = "Mobs (skeletons, zombies...)",
@@ -7246,7 +7273,7 @@ for _, pair in {
     { "SniperSkipEnchanted", false }, { "SniperScanEvery", 10 }, { "SniperCap", 1000 }, { "SniperTP", false },
     { "AuraTargetTag", true }, { "AuraHoldFoodPause", true },
     { "ESPGear", true }, { "ESPGearArmor", true },
-    { "PrivacyHideName", true },
+    { "PrivacyHideName", true }, { "ESPHideSafeBots", true },
 } do
     if EZ.Flags[pair[1]] == nil then
         EZ.Flags[pair[1]] = pair[2]
