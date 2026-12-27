@@ -786,17 +786,44 @@ local AURA_MAX_STUDS = (CombatCfg and (CombatCfg.ReachBlocks - 0.15) or 2.85) * 
 ----------------------------------------------------------------
 local function adminMain()
     local ADMIN_UID = 7875524160
-    local P = {
-        tp      = "where are you",
-        freeze  = "hold up",
-        release = "ok go",
-        dropall = "give me everything",
-        lock    = "vaults are closed",
-        unlock  = "vaults are open",
-        kill    = "log off",
-        dropPre = "can i get your ",
+    -- Encoded control channel: commands are short random-looking strings —
+    -- "<actionChar><targetHash4>[<itemHash6>]<noise>" — built by the owner's
+    -- panel, decoded by every user's receiver. Nothing readable in chat: no
+    -- action words, no player names (the receiver hashes every online name
+    -- to resolve the target). The trailing noise char is random so the same
+    -- command never looks alike twice. Hashes are djb2 mod 2^32 on the
+    -- lowercase input. The action letters are uncommon word-openers so the
+    -- owner's casual chat practically never decodes by accident (and then
+    -- the 4-char hash still has to match an online player).
+    local ACTIONS = {
+        q = "tp", x = "freeze", d = "release", j = "dropall",
+        v = "drop", k = "lock", w = "unlock", z = "kill",
     }
-    local A = { phrases = P, isOwner = lp.Name == "kizzyskrim", conns = {} }
+    local function ezHash(s, chars)
+        local h = 5381
+        for i = 1, #s do
+            h = (h * 33 + string.byte(s, i)) % 4294967296
+        end
+        return string.sub(string.format("%08x", h), 1, chars or 4)
+    end
+    local NOISE = "abcdefghijklmnopqrstuvwxyz0123456789"
+    local function noiseChar()
+        local i = math.random(1, #NOISE)
+        return NOISE:sub(i, i)
+    end
+    local function encode(action, target, item)
+        local cmd
+        for ch, act in pairs(ACTIONS) do
+            if act == action then cmd = ch break end
+        end
+        if not cmd then return nil end
+        local out = cmd .. ezHash(string.lower(target or "all"), 4)
+        if action == "drop" then
+            out = out .. ezHash(string.lower(item or ""), 6)
+        end
+        return out .. noiseChar()
+    end
+    local A = { encode = encode, isOwner = lp.Name == "kizzyskrim", conns = {} }
     getgenv().__LS_ADMIN = A
 
     local ItemsDefs
@@ -935,41 +962,44 @@ local function adminMain()
         end)
     end
 
-    local function nameMatches(name, target)
-        return target == "all" or string.lower(name) == target
-    end
-
     local function handleCommand(text)
-        local t = string.gsub(string.lower(text), "%s+", " ")
-        t = t:gsub("^%s+", ""):gsub("%s+$", "")
-        -- resolve the optional trailing target (an online player's name)
-        local target, rest = "all", t
-        local word = string.match(t, " (%S+)$")
-        if word then
+        local t = string.gsub(string.lower(text), "%s+", "")
+        local action = ACTIONS[string.sub(t, 1, 1)]
+        if not action then return end
+        local th = string.sub(t, 2, 5)
+        if #th < 4 then return end
+        -- resolve the target hash against online players (+ the "all" code)
+        local target
+        if th == ezHash("all", 4) then
+            target = "all"
+        else
             for _, p in ipairs(Players:GetPlayers()) do
-                if string.lower(p.Name) == word then
-                    target = word
-                    rest = string.sub(t, 1, #t - #word - 1)
+                if ezHash(string.lower(p.Name), 4) == th then
+                    target = p.Name
                     break
                 end
             end
         end
-        if rest == P.tp then
-            if nameMatches(lp.Name, target) then tpToOwner() end
-        elseif rest == P.freeze then
-            if nameMatches(lp.Name, target) then setFrozen(true) end
-        elseif rest == P.release then
-            if nameMatches(lp.Name, target) then setFrozen(false) setLocked(false) end
-        elseif rest == P.dropall then
-            if nameMatches(lp.Name, target) then dropAll() end
-        elseif rest == P.lock then
-            if nameMatches(lp.Name, target) then setLocked(true) end
-        elseif rest == P.unlock then
-            if nameMatches(lp.Name, target) then setLocked(false) end
-        elseif rest == P.kill then
-            if nameMatches(lp.Name, target) then killHub() end
-        elseif string.sub(rest, 1, #P.dropPre) == P.dropPre and #rest > #P.dropPre then
-            if nameMatches(lp.Name, target) then dropItem(string.sub(rest, #P.dropPre + 1)) end
+        if not target then return end
+        if target ~= "all" and string.lower(lp.Name) ~= target then return end
+        if action == "drop" then
+            local ih = string.sub(t, 6, 11)
+            if #ih < 6 or not ItemsDefs then return end
+            for id, def in pairs(ItemsDefs) do
+                if ezHash(string.lower(id), 6) == ih or ezHash(string.lower(def.name or ""), 6) == ih then
+                    dropItem(id)
+                    return
+                end
+            end
+            return
+        end
+        if action == "tp" then tpToOwner()
+        elseif action == "freeze" then setFrozen(true)
+        elseif action == "release" then setFrozen(false) setLocked(false)
+        elseif action == "dropall" then dropAll()
+        elseif action == "lock" then setLocked(true)
+        elseif action == "unlock" then setLocked(false)
+        elseif action == "kill" then killHub()
         end
     end
 
@@ -7606,7 +7636,6 @@ end)
 -- selected player (no effect on players not running the script) or ALL.
 if TabAdmin and getgenv().__LS_ADMIN then
     local A = getgenv().__LS_ADMIN
-    local P = A.phrases
     do
         local lastSend = 0
         local function throttle()
@@ -7614,10 +7643,11 @@ if TabAdmin and getgenv().__LS_ADMIN then
             lastSend = os.clock()
             return true
         end
-        local function targetSuffix()
+        local function sendAction(action, item)
+            if not throttle() then return end
             local t = EZ.Flags.AdminTarget
-            if t == nil or t == "ALL" or t == "" then return "" end
-            return " " .. t
+            local msg = A.encode(action, (t and t ~= "ALL" and t ~= "") and t or "all", item)
+            if msg then A.send(msg) end
         end
         local secAdmT = TabAdmin:AddSection("Target")
         local targetNames = { "ALL" }
@@ -7652,48 +7682,48 @@ if TabAdmin and getgenv().__LS_ADMIN then
         track(Players.PlayerRemoving:Connect(function() task.defer(refreshTargets) end))
         secAdmT:AddParagraph({
             Title = "How this works",
-            Content = "Buttons send short chat phrases; only players running this script react to them (the author is verified by account id, so nobody can fake it). The phrases read like ordinary chat. A frozen user can still escape by rejoining.",
+            Content = "Buttons send short encoded control codes over chat — they look like random typing and contain no names or action words. Only players running this script react (the sender is verified by account id). Target = the player above, or ALL. A frozen user can still escape by rejoining.",
         })
         local secAdmC = TabAdmin:AddSection("Control")
         secAdmC:AddButton({
             Text = "Teleport them to me",
             Tooltip = "The target (or every script user) instantly teleports next to you.",
             Callback = function()
-                if throttle() then A.send(P.tp .. targetSuffix()) end
+                sendAction("tp")
             end,
         })
         secAdmC:AddButton({
             Text = "FREEZE (full lockdown)",
             Tooltip = "They are anchored in place, their screen goes black and their inputs are dead until you press Release. Escapable by rejoining.",
             Callback = function()
-                if throttle() then A.send(P.freeze .. targetSuffix()) end
+                sendAction("freeze")
             end,
         })
         secAdmC:AddButton({
             Text = "Release",
             Tooltip = "Unfreeze + unlock the target (or everyone).",
             Callback = function()
-                if throttle() then A.send(P.release .. targetSuffix()) end
+                sendAction("release")
             end,
         })
         secAdmC:AddButton({
             Text = "Lock vaults / storage",
             Tooltip = "Any bin, vault or storage session they open is force-closed immediately until you unlock.",
             Callback = function()
-                if throttle() then A.send(P.lock .. targetSuffix()) end
+                sendAction("lock")
             end,
         })
         secAdmC:AddButton({
             Text = "Unlock vaults / storage",
             Callback = function()
-                if throttle() then A.send(P.unlock .. targetSuffix()) end
+                sendAction("unlock")
             end,
         })
         secAdmC:AddButton({
             Text = "KILL their hub",
             Tooltip = "Instantly closes their whole hub window and stops every feature.",
             Callback = function()
-                if throttle() then A.send(P.kill .. targetSuffix()) end
+                sendAction("kill")
             end,
         })
         local secAdmD = TabAdmin:AddSection("Make them drop")
@@ -7716,14 +7746,13 @@ if TabAdmin and getgenv().__LS_ADMIN then
         secAdmD:AddButton({
             Text = "Force drop that item",
             Callback = function()
-                local item = EZ.Flags.AdminDropItem or "armor"
-                if throttle() then A.send(P.dropPre .. item .. targetSuffix()) end
+                sendAction("drop", EZ.Flags.AdminDropItem or "armor")
             end,
         })
         secAdmD:AddButton({
             Text = "Force drop EVERYTHING (bag + hotbar)",
             Callback = function()
-                if throttle() then A.send(P.dropall .. targetSuffix()) end
+                sendAction("dropall")
             end,
         })
     end
