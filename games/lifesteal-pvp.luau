@@ -1007,28 +1007,71 @@ local function adminMain()
     if not A.isOwner then
         task.spawn(function()
             local tcs = game:GetService("TextChatService")
-            local chans = tcs:FindFirstChild("TextChannels") or tcs:WaitForChild("TextChannels", 15)
-            local general = chans and (chans:FindFirstChild("RBXGeneral") or chans:WaitForChild("RBXGeneral", 15))
-            if not general then return end
-            local conn = general.MessageReceived:Connect(function(msg)
+            -- Player chat in this game is delivered through the SERVICE-level
+            -- TextChatService.MessageReceived event (the game's own UI listens
+            -- there); the per-channel events never fire for player messages.
+            -- Both are hooked (deduped) in case either fires per delivery.
+            local lastText, lastAt = nil, 0
+            local function onChat(msg)
                 local src = msg.TextSource
                 if not src or src.UserId ~= ADMIN_UID then return end
                 if msg.Status and msg.Status ~= Enum.TextChatMessageStatus.Success then return end
                 local text = msg.Text
                 if #text == 0 or #text > 200 then return end
+                local now = os.clock()
+                if text == lastText and now - lastAt < 1 then return end
+                lastText, lastAt = text, now
                 task.spawn(handleCommand, text)
+            end
+            local ok1, c1 = pcall(function()
+                return tcs.MessageReceived:Connect(onChat)
             end)
-            table.insert(A.conns, conn)
+            if ok1 and c1 then table.insert(A.conns, c1) end
+            task.spawn(function()
+                local chans = tcs:FindFirstChild("TextChannels") or tcs:WaitForChild("TextChannels", 15)
+                local general = chans and (chans:FindFirstChild("RBXGeneral") or chans:WaitForChild("RBXGeneral", 15))
+                if not general then return end
+                local c2 = general.MessageReceived:Connect(onChat)
+                table.insert(A.conns, c2)
+            end)
         end)
     end
 
     function A.send(text)
-        local tcs = game:GetService("TextChatService")
-        local chans = tcs:FindFirstChild("TextChannels")
-        local general = chans and chans:FindFirstChild("RBXGeneral")
-        if not general then return false, "no chat channel" end
+        -- Scripted TextChannel:SendAsync messages only echo on the SENDER's
+        -- client in this game (the server never relays them — verified: a
+        -- readable message sent this way was invisible to another player).
+        -- So the panel sends through the game's REAL input path: focus the
+        -- chat input box, write the code into it, press Enter with the
+        -- VirtualInputManager. That is byte-for-byte what a hand-typed
+        -- message does, and hand-typed messages deliver everywhere.
         task.spawn(function()
-            pcall(function() general:SendAsync(text) end)
+            local ok, err = pcall(function()
+                local pg = lp:FindFirstChildOfClass("PlayerGui")
+                local vlc = pg and pg:FindFirstChild("VL_Chat")
+                local root = vlc and vlc:FindFirstChild("Root")
+                local px = root and root:FindFirstChild("Px")
+                local input = px and px:FindFirstChild("Input")
+                local box = input and input:FindFirstChild("Box")
+                if not (box and box:IsA("TextBox")) then error("chat input not found") end
+                local vim = game:GetService("VirtualInputManager")
+                box:CaptureFocus()
+                task.wait(0.08)
+                box.Text = text
+                task.wait(0.06)
+                vim:SendKeyEvent(true, Enum.KeyCode.Return, false, game)
+                task.wait(0.05)
+                vim:SendKeyEvent(false, Enum.KeyCode.Return, false, game)
+            end)
+            if not ok then
+                -- fallback: at least attempt the (sender-only) direct send
+                pcall(function()
+                    local tcs = game:GetService("TextChatService")
+                    local chans = tcs:FindFirstChild("TextChannels")
+                    local general = chans and chans:FindFirstChild("RBXGeneral")
+                    if general then general:SendAsync(text) end
+                end)
+            end
         end)
         return true
     end
