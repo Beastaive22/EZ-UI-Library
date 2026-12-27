@@ -4786,6 +4786,57 @@ local function espGearPool(entry)
     return g
 end
 
+-- Combat timer chip (first cell of the gear row while the player is tagged):
+-- 38x18 chip, depleting red fill, seconds left. The game tags fighters with
+-- a CombatUntil attribute (Character AND Player, GetServerTimeNow clock,
+-- refreshed by fighting; a past value = not in combat) — read both, take the
+-- fresher one. Duration comes from Config.Lifesteal.CombatTag (20 s).
+local COMBAT_TAG_DURATION = 20
+pcall(function()
+    COMBAT_TAG_DURATION = require(VL.Config.Lifesteal).CombatTag.Duration or COMBAT_TAG_DURATION
+end)
+
+local function espCombatPool(entry)
+    local u = entry.ui
+    if entry.combat or not u then return entry.combat end
+    local chip = Instance.new("Frame")
+    chip.Name = "CombatChip"
+    chip.BackgroundColor3 = Color3.fromRGB(12, 12, 16)
+    chip.BackgroundTransparency = 0.25
+    chip.BorderSizePixel = 0
+    chip.Size = UDim2.fromOffset(38, 18)
+    chip.ZIndex = 11
+    chip.Visible = false
+    local corner = Instance.new("UICorner")
+    corner.CornerRadius = UDim.new(0, 4)
+    corner.Parent = chip
+    local fill = Instance.new("Frame")
+    fill.Name = "Fill"
+    fill.BackgroundColor3 = Color3.fromRGB(255, 60, 60)
+    fill.BorderSizePixel = 0
+    fill.Position = UDim2.fromOffset(2, 2)
+    fill.Size = UDim2.fromOffset(34, 14)
+    fill.ZIndex = 11
+    local fillCorner = Instance.new("UICorner")
+    fillCorner.CornerRadius = UDim.new(0, 3)
+    fillCorner.Parent = fill
+    fill.Parent = chip
+    local txt = Instance.new("TextLabel")
+    txt.Name = "Secs"
+    txt.BackgroundTransparency = 1
+    txt.Font = Enum.Font.GothamBold
+    txt.TextSize = 10
+    txt.TextColor3 = Color3.new(1, 1, 1)
+    txt.TextStrokeTransparency = 0.4
+    txt.TextXAlignment = Enum.TextXAlignment.Center
+    txt.Size = UDim2.fromScale(1, 1)
+    txt.ZIndex = 12
+    txt.Parent = chip
+    chip.Parent = u.container
+    entry.combat = { chip = chip, fill = fill, txt = txt }
+    return entry.combat
+end
+
 local function espDrawFrame()
     local cam = workspace.CurrentCamera
     if not cam then return end
@@ -4793,6 +4844,8 @@ local function espDrawFrame()
     local camC = cam.CFrame
     local gh = EZ.Flags.ESPGear ~= false
     local ga = EZ.Flags.ESPGearArmor ~= false
+    local gc = EZ.Flags.ESPCombat ~= false
+    local nowS = workspace:GetServerTimeNow()
     for model, entry in pairs(ESPState.entries) do
         local root = entry.root
         if not (root and root.Parent) then
@@ -4885,12 +4938,23 @@ local function espDrawFrame()
         -- gear data (players + bots): server-replicated loadout attributes
         local isGearKind = entry.kind == "player" or entry.kind == "safe" or entry.kind == "friend" or entry.kind == "bot"
         local heldId, offId, sig, heldGlint, offGlint = "", "", "", false, false
-        if isGearKind and (gh or ga) and entry.model then
+        local cbOn, cbSecs, cbFrac = false, 0, 0
+        if isGearKind and (gh or ga or gc) and entry.model then
             heldId = entry.model:GetAttribute("HeldItem") or ""
             offId = entry.model:GetAttribute("OffItem") or ""
             sig = entry.model:GetAttribute("ArmorSig") or ""
             heldGlint = entry.model:GetAttribute("HeldGlint") == true
             offGlint = entry.model:GetAttribute("OffGlint") == true
+            if gc then
+                local cuChar = entry.model:GetAttribute("CombatUntil")
+                local cuPl = entry.player and entry.player:GetAttribute("CombatUntil") or nil
+                local left = math.max(cuChar or 0, cuPl or 0) - nowS
+                if left > 0 then
+                    cbOn = true
+                    cbSecs = math.ceil(left)
+                    cbFrac = math.clamp(left / COMBAT_TAG_DURATION, 0, 1)
+                end
+            end
         end
         -- write-skip: a pixel-identical box with identical text costs zero
         -- property writes — the expensive part of this loop
@@ -4901,7 +4965,8 @@ local function espDrawFrame()
             or lw.col ~= col or lw.frac ~= frac or lw.hpt ~= hpText
             or lw.info ~= infoText or lw.name ~= nameText
             or lw.held ~= heldId or lw.off ~= offId or lw.sig ~= sig
-            or lw.gh ~= gh or lw.ga ~= ga then
+            or lw.gh ~= gh or lw.ga ~= ga
+            or lw.cbOn ~= cbOn or lw.cb ~= cbSecs then
             u.container.Visible = true
             u.box.Position = UDim2.fromOffset(minX, minY)
             u.box.Size = UDim2.fromOffset(w, h)
@@ -4932,19 +4997,22 @@ local function espDrawFrame()
             u.info.Size = UDim2.fromOffset(w + 80, 12)
             u.info.Text = infoText
             u.info.TextColor3 = col
-            -- gear icons: ONE centered row below the info line — held,
-            -- off-hand, then the worn armor pieces (purple ring = enchanted)
+            -- gear icons: ONE centered row below the info line — combat
+            -- timer chip, held, off-hand, then the worn armor pieces
             local g = entry.gear
-            if isGearKind and (gh or ga) then
+            if isGearKind and (gh or ga or gc) then
                 g = espGearPool(entry)
             elseif g then
-                -- both gear toggles now off: clear the row once
+                -- every gear-related toggle now off: clear the row once
                 g.held.Visible = false
                 g.off.Visible = false
                 g.fallbackH.Visible = false
                 g.fallbackO.Visible = false
                 for i = 1, 4 do g.armor[i].img.Visible = false end
                 g = nil
+            end
+            if entry.combat and not (gc and cbOn) then
+                entry.combat.chip.Visible = false
             end
             if g then
                 if entry._sig ~= sig then
@@ -4957,6 +5025,10 @@ local function espDrawFrame()
                 g.fallbackO.Visible = false
                 for i = 1, 4 do g.armor[i].img.Visible = false end
                 local cells = {}
+                if cbOn then
+                    local cb = espCombatPool(entry)
+                    cells[#cells + 1] = { combat = cb, frac = cbFrac, secs = cbSecs }
+                end
                 if gh and heldId ~= "" then
                     local asset = gearIcon(heldId)
                     if asset then
@@ -4988,10 +5060,10 @@ local function espDrawFrame()
                     end
                 end
                 if #cells > 0 then
-                    local ICON, GAP, GROUP, TXTW = 18, 3, 9, 46
+                    local ICON, GAP, GROUP, TXTW, CBW = 18, 3, 9, 46, 38
                     local total = 0
                     for i, cell in ipairs(cells) do
-                        total = total + (cell.txt and TXTW or ICON)
+                        total = total + (cell.combat and CBW or (cell.txt and TXTW or ICON))
                         if i < #cells then
                             total = total + (i == handCount and GROUP or GAP)
                         end
@@ -4999,8 +5071,14 @@ local function espDrawFrame()
                     local x = (minX + maxX) / 2 - total / 2
                     local y = minY + h + 15
                     for i, cell in ipairs(cells) do
-                        local cw = cell.txt and TXTW or ICON
-                        if cell.txt then
+                        local cw = cell.combat and CBW or (cell.txt and TXTW or ICON)
+                        if cell.combat then
+                            local cb = cell.combat
+                            cb.chip.Visible = true
+                            cb.chip.Position = UDim2.fromOffset(x, y)
+                            cb.fill.Size = UDim2.fromOffset(math.max(3, math.floor(34 * cell.frac + 0.5)), 14)
+                            cb.txt.Text = tostring(cell.secs) .. "s"
+                        elseif cell.txt then
                             cell.txt.Visible = true
                             cell.txt.Text = cell.text
                             cell.txt.Position = UDim2.fromOffset(x, y + 3)
@@ -5020,7 +5098,8 @@ local function espDrawFrame()
             end
             entry._lw = { x = rx, y = ry, w = rw, h = rh, col = col, frac = frac,
                 hpt = hpText, info = infoText, name = nameText,
-                held = heldId, off = offId, sig = sig, gh = gh, ga = ga }
+                held = heldId, off = offId, sig = sig, gh = gh, ga = ga,
+                cbOn = cbOn, cb = cbSecs }
         end
     end
 end
@@ -5258,12 +5337,17 @@ secEspDisplay:AddToggle("ESPStats", {
 secEspDisplay:AddToggle("ESPGear", {
     Text = "Gear icons (held + off-hand)",
     Default = true,
-    Tooltip = "Held item icon left of the box, off-hand icon under it. Purple ring = enchanted (glint). Reads the server-replicated HeldItem / OffItem attributes — the same data the game's own renderer uses.",
+    Tooltip = "Held item icon and off-hand icon in the gear row under the box. Purple ring = enchanted (glint). Reads the server-replicated HeldItem / OffItem attributes — the same data the game's own renderer uses.",
 })
 secEspDisplay:AddToggle("ESPGearArmor", {
-    Text = "Armor icons (right of the box)",
+    Text = "Armor icons (in the gear row)",
     Default = true,
-    Tooltip = "Worn armor icons stacked on the right edge, helmet to boots, read from the server's ArmorSig attribute. Purple ring = enchanted piece.",
+    Tooltip = "Worn armor icons in the gear row under the box, helmet to boots, read from the server's ArmorSig attribute. Purple ring = enchanted piece.",
+})
+secEspDisplay:AddToggle("ESPCombat", {
+    Text = "Combat timer on players",
+    Default = true,
+    Tooltip = "A depleting red chip in the gear row shows how many seconds a player stays combat-tagged (the 20s tag that blocks safe-zone entry, refreshed by fighting). Reads the server's CombatUntil attribute.",
 })
 secEspDisplay:AddToggle("ESPTracers", {
     Text = "Tracers (screen-bottom to target)",
@@ -7273,6 +7357,7 @@ for _, pair in {
     { "SniperSkipEnchanted", false }, { "SniperScanEvery", 10 }, { "SniperCap", 1000 }, { "SniperTP", false },
     { "AuraTargetTag", true }, { "AuraHoldFoodPause", true },
     { "ESPGear", true }, { "ESPGearArmor", true },
+    { "ESPCombat", true },
     { "PrivacyHideName", true }, { "ESPHideSafeBots", true },
 } do
     if EZ.Flags[pair[1]] == nil then
