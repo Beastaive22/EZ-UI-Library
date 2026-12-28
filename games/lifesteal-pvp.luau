@@ -4823,6 +4823,13 @@ local function gearArmorList(sig)
     return list
 end
 
+-- balance formatting with thousands separators ($62,284)
+local function fmtMoney(n)
+    n = math.floor(n + 0.5)
+    local s = tostring(n):reverse():gsub("(%d%d%d)", "%1,"):reverse()
+    return "$" .. s
+end
+
 local ESP_KINDS = {
     player = { color = Color3.fromRGB(255, 80, 80), hl = Color3.fromRGB(255, 60, 60) },
     safe = { color = Color3.fromRGB(150, 170, 190), hl = Color3.fromRGB(150, 170, 190) },
@@ -5267,6 +5274,12 @@ local function espDrawFrame()
                     table.insert(parts, string.format("%d hp", math.floor(entry.hum.Health + 0.5)))
                 end
             end
+            if entry.player and EZ.Flags.ESPMoney ~= false then
+                local money = entry.player:GetAttribute("Money")
+                if type(money) == "number" then
+                    table.insert(parts, fmtMoney(money))
+                end
+            end
         elseif entry.kind == "drop" then
             table.insert(parts, (entry.glint and "ENCHANTED " or "") .. tostring(entry.name) .. " x" .. tostring(entry.count or 1))
         end
@@ -5690,6 +5703,11 @@ secEspDisplay:AddToggle("ESPCombat", {
     Text = "Combat timer on players",
     Default = true,
     Tooltip = "A depleting red chip in the gear row shows how many seconds a player stays combat-tagged (the 20s tag that blocks safe-zone entry, refreshed by fighting). Reads the server's CombatUntil attribute.",
+})
+secEspDisplay:AddToggle("ESPMoney", {
+    Text = "Show money on players",
+    Default = true,
+    Tooltip = "Appends the player's balance to the info line (read from the server-replicated Money attribute — the same number the scoreboard's Balance line shows).",
 })
 secEspDisplay:AddToggle("ESPTracers", {
     Text = "Tracers (screen-bottom to target)",
@@ -7827,7 +7845,7 @@ for _, pair in {
     { "SniperSkipEnchanted", false }, { "SniperScanEvery", 10 }, { "SniperCap", 1000 }, { "SniperTP", false },
     { "AuraTargetTag", true }, { "AuraHoldFoodPause", true },
     { "ESPGear", true }, { "ESPGearArmor", true },
-    { "ESPCombat", true },
+    { "ESPCombat", true }, { "ESPMoney", true },
     { "PrivacyHideName", true }, { "ESPHideSafeBots", true },
 } do
     if EZ.Flags[pair[1]] == nil then
