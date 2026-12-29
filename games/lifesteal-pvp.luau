@@ -1683,6 +1683,25 @@ if HitConfirm then
             if #Aura.echoDelays > 12 then table.remove(Aura.echoDelays, 1) end
             Aura.fireAt[q - AURA_SEQ_BASE] = nil
         end
+        -- charge feedback: the server's own verdict per swing (fresh = the
+        -- arrival gap held the full weapon cooldown). fresh=false = network
+        -- bunching compressed the gap -> stretch the cadence a notch; a fresh
+        -- streak creeps back toward the slider. Never speeds above the slider.
+        if not info.rejected then
+            local adapt = Aura.adapt
+            if not adapt then
+                adapt = { mult = math.clamp(tonumber(EZ.Flags.AuraCadence) or 0.96, 0.85, 3), fresh = 0, late = 0 }
+                Aura.adapt = adapt
+            end
+            local floor = math.clamp(tonumber(EZ.Flags.AuraCadence) or 0.96, 0.85, 3)
+            if info.fresh == false then
+                adapt.late = adapt.late + 1
+                adapt.mult = math.min(adapt.mult * 1.05, 1.25)
+            elseif info.fresh == true then
+                adapt.fresh = adapt.fresh + 1
+                adapt.mult = math.max(adapt.mult * 0.985, floor)
+            end
+        end
         if info.rejected then
             Aura.rejects = Aura.rejects + 1
             Aura.lastReject = tostring(info.reason or info.reject or info.r
@@ -3881,9 +3900,31 @@ local function auraFire(target)
         -- claimed false so the payload is coherent.
         sprinting = false
     end
-    Attack:FireServer(target.char, target.look, sprinting, false, {
+    -- LAG-COMPENSATED CLAIM: the server validates the claimed victim position
+    -- against its own lag-comp history (VictimClaimTolerance 1.5 studs) while
+    -- our view of the victim lags the server by ~half the round trip — a
+    -- moving victim's claim drifts out of tolerance at high ping and the
+    -- swing is rejected. Lead the claim (and the aim) by velocity x ping/2,
+    -- capped, and only when the victim is actually moving. A still target
+    -- gets the exact same payload as before.
+    local tPos = target.hrp.Position
+    local okPing, ping = pcall(function() return lp:GetNetworkPing() end)
+    if okPing and type(ping) == "number" and ping > 0.03 then
+        local okV, vel = pcall(function() return target.hrp.AssemblyLinearVelocity end)
+        if okV and typeof(vel) == "Vector3" then
+            local lead = vel * (ping * 0.5)
+            if lead.Magnitude > 0.05 then
+                if lead.Magnitude > 4 then lead = lead.Unit * 4 end
+                tPos = tPos + lead
+            end
+        end
+    end
+    local aim = tPos - cam.CFrame.Position
+    local look = target.look
+    if aim.Magnitude > 0.001 then look = aim.Unit end
+    Attack:FireServer(target.char, look, sprinting, false, {
         o = cam.CFrame.Position,
-        t = target.hrp.Position,
+        t = tPos,
         s = state,
         q = AURA_SEQ_BASE + Aura.seq,
     })
@@ -3914,18 +3955,6 @@ task.spawn(function()
         if not e then return false end
         local def = Items.Defs[e.i]
         return def ~= nil and def.food ~= nil
-    end
-    -- jitter estimate: (max - min) / 2 of our recent swing->echo delays -
-    -- real measured spread, not a ping guess. Fewer than 4 samples = 0.
-    local function auraJitter()
-        local d = Aura.echoDelays
-        if not d or #d < 4 then return 0 end
-        local lo, hi = math.huge, 0
-        for _, v in ipairs(d) do
-            if v < lo then lo = v end
-            if v > hi then hi = v end
-        end
-        return math.clamp((hi - lo) * 0.5, 0, 0.15)
     end
     while RUNNING do
         Aura.ticks = Aura.ticks + 1
@@ -3981,19 +4010,21 @@ task.spawn(function()
             -- borrows from the 0.06 s ChargeTolerance budget, which
             -- accumulates and starves later swings once exhausted.
             local mult = math.clamp(tonumber(EZ.Flags.AuraCadence) or 0.96, 0.85, 3)
-            -- JITTER-ADAPTIVE CADENCE (2026-12-25): the server charges swings
-            -- from ITS arrival times; network bunching can shrink the arrival
-            -- gap below the client cadence and starve the charge (live: a
-            -- fresh=false swing paid 3.67 of 7.5). Stretch the cadence just
-            -- enough to absorb the MEASURED echo spread - only ever slows the
-            -- aura down. At clean latency the estimate is 0 and this is
-            -- exactly the user's slider value.
-            local jitter = auraJitter()
-            Aura.cadenceInfo = string.format("%.2fx (jitter %.0f ms)", mult, jitter * 1000)
-            if jitter > 0.025 then
-                local need = 1 + (jitter - 0.025) / math.max(auraCooldown(), 0.05)
-                if need > mult then mult = math.min(need, 1.25) end
-                Aura.cadenceInfo = string.format("%.2fx (jitter %.0f ms - auto-bumped)", mult, jitter * 1000)
+            -- CHARGE FEEDBACK (2026-12-28, replaces the echo-spread guess):
+            -- every HitConfirm echo carries the server's own verdict on the
+            -- swing (info.fresh = arrived fully charged). A fresh=false echo
+            -- means the arrival gap compressed below the cooldown (network
+            -- bunching) - stretch the send cadence a notch; a fresh streak
+            -- creeps back toward the slider. Adapts per swing from the
+            -- server's own measurement instead of guessing from ping noise
+            -- (the old echo-spread estimate was an outlier-sensitive
+            -- max-min that over-slowed clean servers for nothing).
+            local adapt = Aura.adapt
+            if adapt and adapt.mult > mult then
+                mult = adapt.mult
+                Aura.cadenceInfo = string.format("%.2fx (adaptive)", mult)
+            else
+                Aura.cadenceInfo = string.format("%.2fx", mult)
             end
             if os.clock() - Aura.lastFire < auraCooldown() * mult then return end
             -- a REJECTED swing retries quickly instead of waiting a full
@@ -4047,11 +4078,11 @@ task.spawn(function()
             end
         end
         if Aura.ticks % 20 == 0 and Aura.cadenceP then
-            pcall(function()
-                Aura.cadenceP:Set("cadence: " .. (Aura.cadenceInfo or "-")
-                    .. "\nweapon cooldown: " .. string.format("%.2fs", auraCooldown())
-                    .. "\necho samples: " .. tostring(Aura.echoDelays and #Aura.echoDelays or 0))
-            end)
+            local adapt = Aura.adapt
+            Aura.cadenceP:Set("cadence: " .. (Aura.cadenceInfo or "-")
+                .. "\nweapon cooldown: " .. string.format("%.2fs", auraCooldown())
+                .. "\necho samples: " .. tostring(Aura.echoDelays and #Aura.echoDelays or 0)
+                .. (adapt and string.format("\nfresh: %d | late: %d", adapt.fresh, adapt.late) or ""))
         end
         task.wait(0.05)
     end
