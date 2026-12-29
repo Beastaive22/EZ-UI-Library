@@ -1683,6 +1683,21 @@ if HitConfirm then
             if #Aura.echoDelays > 12 then table.remove(Aura.echoDelays, 1) end
             Aura.fireAt[q - AURA_SEQ_BASE] = nil
         end
+        -- KB pull attribution: was this swing an honest claim or a flipped
+        -- pull claim? Hits vs rejects per mode is the live proof of whether
+        -- flipped swings get rejected by the server.
+        local pull = Aura.pull
+        if pull and pull.modes then
+            local mode = pull.modes[q]
+            if mode then
+                if info.rejected then
+                    if mode == "flip" then pull.flipRej = pull.flipRej + 1 else pull.normRej = pull.normRej + 1 end
+                else
+                    if mode == "flip" then pull.flipHits = pull.flipHits + 1 else pull.normHits = pull.normHits + 1 end
+                end
+                pull.modes[q] = nil
+            end
+        end
         if info.rejected then
             Aura.rejects = Aura.rejects + 1
             Aura.lastReject = tostring(info.reason or info.reject or info.r
@@ -3044,6 +3059,18 @@ local secAuraStatus = TabCombat:AddSection("Status")
 local auraTargetP = secAuraStatus:AddParagraph({ Title = "Current Target", Content = "-" })
 local auraStatsP = secAuraStatus:AddParagraph({ Title = "Combat Session", Content = "-" })
 Aura.cadenceP = secAuraStatus:AddParagraph({ Title = "Aura Cadence", Content = "-" })
+local secPull = TabCombat:AddSection("KB Pull")
+secPull:AddToggle("KBPull", {
+    Text = "KB Pull (flipped swing claim)",
+    Default = true,
+    Tooltip = "For a random % of swings the attack payload claims the 180-degree-turned look direction instead of pointing at the target — the Minecraft 'turn and pull' trick done entirely inside the payload, so the camera never moves and there is no visible head turn. If the server computes knockback from the claimed look, the victim is pulled toward you instead of pushed away. The Pull stats paragraph tracks hits vs rejects per mode: if flipped swings start getting rejected, the server validates the look — lower the chance or turn this off.",
+})
+secPull:AddSlider("KBPullChance", {
+    Text = "Pull chance",
+    Min = 0, Max = 100, Default = 20, Increment = 5, Suffix = "%",
+    Tooltip = "How many of the aura's swings use the flipped claim. 0 = never, 100 = every swing.",
+})
+Aura.pullP = secPull:AddParagraph({ Title = "Pull stats", Content = "-" })
 
 ----------------------------------------------------------------
 -- SURVIVAL tab section (auto eat) — lives in Combat with the auras
@@ -3881,11 +3908,40 @@ local function auraFire(target)
         -- claimed false so the payload is coherent.
         sprinting = false
     end
-    Attack:FireServer(target.char, target.look, sprinting, false, {
+    -- KB PULL: the look vector in the Attack payload is a client claim. A
+    -- 180-degree-turned claim (yaw flipped, pitch kept — exactly what a real
+    -- spin would produce) is sent for a random % of swings; if the server
+    -- computes knockback from the claimed look, the victim is pulled toward
+    -- us instead of pushed away. The real camera never moves, so there is no
+    -- visible head turn. UNVERIFIED whether the server uses the claim for KB
+    -- (or rejects flipped swings) — the Pull stats paragraph tracks hits vs
+    -- rejects per mode so a rejection regression is visible immediately.
+    local pull = Aura.pull
+    if not pull then
+        pull = { tries = 0, pulls = 0, flipHits = 0, flipRej = 0, normHits = 0, normRej = 0, modes = {} }
+        Aura.pull = pull
+    end
+    local look = target.look
+    local pullMode = "normal"
+    if EZ.Flags.KBPull ~= false then
+        pull.tries = pull.tries + 1
+        local chance = math.clamp(tonumber(EZ.Flags.KBPullChance) or 20, 0, 100)
+        if chance > 0 and math.random(1, 100) <= chance then
+            local flipped = Vector3.new(-look.X, look.Y, -look.Z)
+            if flipped.Magnitude > 0.001 then
+                look = flipped.Unit
+                pull.pulls = pull.pulls + 1
+                pullMode = "flip"
+            end
+        end
+    end
+    local seq = AURA_SEQ_BASE + Aura.seq
+    pull.modes[seq] = pullMode
+    Attack:FireServer(target.char, look, sprinting, false, {
         o = cam.CFrame.Position,
         t = target.hrp.Position,
         s = state,
-        q = AURA_SEQ_BASE + Aura.seq,
+        q = seq,
     })
     pcall(function()
         if Viewmodel and Viewmodel.swing then Viewmodel.swing() end
@@ -3896,6 +3952,11 @@ local function auraFire(target)
     local cutoff = os.clock() - 10
     for q2, t2 in pairs(Aura.fireAt) do
         if t2 < cutoff then Aura.fireAt[q2] = nil end
+    end
+    if pull and pull.modes then
+        for q2 in pairs(pull.modes) do
+            if q2 < seq - 40 then pull.modes[q2] = nil end
+        end
     end
     Aura.fireAt[Aura.seq] = os.clock()
     Aura.lastFire = os.clock()
@@ -4051,6 +4112,18 @@ task.spawn(function()
                 Aura.cadenceP:Set("cadence: " .. (Aura.cadenceInfo or "-")
                     .. "\nweapon cooldown: " .. string.format("%.2fs", auraCooldown())
                     .. "\necho samples: " .. tostring(Aura.echoDelays and #Aura.echoDelays or 0))
+            end)
+        end
+        if Aura.ticks % 20 == 0 and Aura.pullP then
+            pcall(function()
+                local pull = Aura.pull
+                if pull then
+                    Aura.pullP:Set(string.format(
+                        "swings: %d | pulled: %d (%d%%)\nflip: %d hit / %d rejected\nnormal: %d hit / %d rejected",
+                        pull.tries, pull.pulls,
+                        pull.tries > 0 and math.floor(pull.pulls * 100 / pull.tries + 0.5) or 0,
+                        pull.flipHits, pull.flipRej, pull.normHits, pull.normRej))
+                end
             end)
         end
         task.wait(0.05)
@@ -7844,6 +7917,7 @@ for _, pair in {
     { "FarmEngagePlayers", false }, { "FarmLog", false }, { "AuraMobBias", 3 },
     { "SniperSkipEnchanted", false }, { "SniperScanEvery", 10 }, { "SniperCap", 1000 }, { "SniperTP", false },
     { "AuraTargetTag", true }, { "AuraHoldFoodPause", true },
+    { "KBPull", true }, { "KBPullChance", 20 },
     { "ESPGear", true }, { "ESPGearArmor", true },
     { "ESPCombat", true }, { "ESPMoney", true },
     { "PrivacyHideName", true }, { "ESPHideSafeBots", true },
