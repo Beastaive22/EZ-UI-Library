@@ -2911,7 +2911,7 @@ local function auraTagMain()
     local tag = Instance.new("TextLabel")
     tag.AnchorPoint = Vector2.new(0.5, 0)
     tag.Position = UDim2.new(0.5, 0, 0.5, 22)
-    tag.Size = UDim2.new(0, 340, 0, 18)
+    tag.Size = UDim2.new(0, 340, 0, 54)
     tag.BackgroundTransparency = 1
     tag.Font = Enum.Font.GothamBold
     tag.TextSize = 14
@@ -2931,9 +2931,37 @@ local function auraTagMain()
                 tag.TextColor3 = Color3.fromRGB(170, 170, 170)
                 show = true
             elseif EZ.Flags.AuraTargetTag == true and Aura.current and type(Aura.current.d) == "number" then
-                local txt = tostring(Aura.current.name or "")
+                local cur = Aura.current
+                local txt = tostring(cur.name or "")
                 if txt ~= "" then
-                    tag.Text = txt
+                    -- TARGET INFO (Vape-style): name / hp · distance / held +
+                    -- armor, when the swing left a live character behind
+                    local lines = { txt }
+                    local ch = cur.char
+                    if ch and ch.Parent then
+                        local hum = ch:FindFirstChildOfClass("Humanoid")
+                        if hum then
+                            lines[2] = string.format("%d/%d hp · %d studs",
+                                math.floor(hum.Health + 0.5), math.floor(hum.MaxHealth + 0.5),
+                                math.floor((cur.d or 0) + 0.5))
+                        end
+                        local okD, defs = pcall(function() return require(VL.Config.Items).Defs end)
+                        if okD and defs then
+                            local held = ch:GetAttribute("HeldItem")
+                            local heldName = (held and defs[held]) and defs[held].name or "empty hand"
+                            local sig = ch:GetAttribute("ArmorSig") or ""
+                            local pieces, ench = 0, 0
+                            for piece in string.gmatch(sig, "([^,]*),") do
+                                if piece ~= "-" and piece ~= "" then
+                                    pieces = pieces + 1
+                                    if string.sub(piece, -1) == "*" then ench = ench + 1 end
+                                end
+                            end
+                            lines[3] = string.format("%s · armor %d%s", heldName, pieces,
+                                ench > 0 and (" (+" .. ench .. " ench)") or "")
+                        end
+                    end
+                    tag.Text = table.concat(lines, "\n")
                     tag.TextColor3 = Color3.fromRGB(255, 255, 255)
                     show = true
                 end
@@ -3976,7 +4004,7 @@ local function auraFire(target)
     end
     Aura.fireAt[Aura.seq] = os.clock()
     Aura.lastFire = os.clock()
-    Aura.current = { name = target.char.Name, d = target.d, dummy = target.dummy }
+    Aura.current = { name = target.char.Name, d = target.d, dummy = target.dummy, char = target.char }
     if EZ.Flags.AuraLog and log then
         log:Info(string.format("Swing at %s (%.1f studs)", target.char.Name, target.d))
     end
@@ -5881,6 +5909,16 @@ secEspDisplay:AddToggle("ESPMoney", {
     Default = true,
     Tooltip = "Appends the player's balance to the info line (read from the server-replicated Money attribute — the same number the scoreboard's Balance line shows).",
 })
+secEspDisplay:AddToggle("ESPArmorStatus", {
+    Text = "Armor status (HUD)",
+    Default = true,
+    Tooltip = "Your 4 worn pieces with live durability bars above the hotbar — the Vape ArmorStatus look. Updates every second from your real inventory durability, color-coded green to red.",
+})
+secEspDisplay:AddToggle("ReachDisplay", {
+    Text = "Reach display (last swing)",
+    Default = true,
+    Tooltip = "Shows the distance of your last landed swing under the crosshair — manual attacks and aura swings both.",
+})
 secEspDisplay:AddToggle("ESPTracers", {
     Text = "Tracers (screen-bottom to target)",
     Default = false,
@@ -5925,6 +5963,146 @@ do
     -- stale Drawing objects from broken generations (kill the whole cache
     -- BEFORE this instance draws anything; we are the only Drawing user)
     pcall(cleardrawcache)
+end
+
+----------------------------------------------------------------
+-- ARMOR STATUS + REACH DISPLAY (manual-combat HUD, Vape-style): the 4 worn
+-- pieces with live durability bars above the hotbar (icons from
+-- Items.Defs[id].icon — the same art the gear ESP uses), and the last
+-- landed swing's distance under the crosshair (manual attacks AND aura
+-- swings both — every HitConfirm echo carries the victim).
+----------------------------------------------------------------
+do
+    local hudGui, armorSlots, reachLabel
+    local function buildHud()
+        if hudGui and hudGui.Parent then return end
+        for _, root in ipairs({ lp:FindFirstChildOfClass("PlayerGui"), gethui() }) do
+            if root then
+                for _, g in ipairs(root:GetChildren()) do
+                    if g.Name == "LS_CombatHUD" then pcall(function() g:Destroy() end) end
+                end
+            end
+        end
+        hudGui = Instance.new("ScreenGui")
+        hudGui.Name = "LS_CombatHUD"
+        hudGui.ResetOnSpawn = false
+        hudGui.IgnoreGuiInset = true
+        hudGui.DisplayOrder = 998
+        hudGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+        local panel = Instance.new("Frame")
+        panel.Name = "ArmorPanel"
+        panel.AnchorPoint = Vector2.new(0.5, 1)
+        panel.Position = UDim2.new(0.5, 0, 1, -68)
+        panel.Size = UDim2.new(0, 100, 0, 28)
+        panel.BackgroundTransparency = 1
+        panel.Parent = hudGui
+        armorSlots = {}
+        for i = 1, 4 do
+            local holder = Instance.new("Frame")
+            holder.Name = "Piece" .. i
+            holder.Position = UDim2.new(0, (i - 1) * 26, 0, 0)
+            holder.Size = UDim2.new(0, 22, 0, 27)
+            holder.BackgroundTransparency = 1
+            holder.Parent = panel
+            local icon = Instance.new("ImageLabel")
+            icon.Name = "Icon"
+            icon.Size = UDim2.new(0, 22, 0, 22)
+            icon.BackgroundTransparency = 0.5
+            icon.BackgroundColor3 = Color3.fromRGB(10, 10, 14)
+            icon.BorderSizePixel = 0
+            icon.ScaleType = Enum.ScaleType.Fit
+            icon.ZIndex = 2
+            icon.Visible = false
+            local corner = Instance.new("UICorner")
+            corner.CornerRadius = UDim.new(0, 4)
+            corner.Parent = icon
+            icon.Parent = holder
+            local bar = Instance.new("Frame")
+            bar.Name = "BarBg"
+            bar.Position = UDim2.new(0, 0, 0, 24)
+            bar.Size = UDim2.new(0, 22, 0, 3)
+            bar.BackgroundColor3 = Color3.fromRGB(30, 30, 36)
+            bar.BorderSizePixel = 0
+            bar.Parent = holder
+            local fill = Instance.new("Frame")
+            fill.Name = "Fill"
+            fill.Size = UDim2.fromScale(1, 1)
+            fill.BackgroundColor3 = Color3.fromRGB(120, 220, 120)
+            fill.BorderSizePixel = 0
+            fill.Parent = bar
+            armorSlots[i] = { icon = icon, fill = fill }
+        end
+        reachLabel = Instance.new("TextLabel")
+        reachLabel.Name = "ReachLabel"
+        reachLabel.AnchorPoint = Vector2.new(0.5, 0)
+        reachLabel.Position = UDim2.new(0.5, 0, 0.5, 80)
+        reachLabel.Size = UDim2.new(0, 200, 0, 14)
+        reachLabel.BackgroundTransparency = 1
+        reachLabel.Font = Enum.Font.Gotham
+        reachLabel.TextSize = 12
+        reachLabel.TextColor3 = Color3.fromRGB(200, 200, 210)
+        reachLabel.TextStrokeTransparency = 0.5
+        reachLabel.Text = ""
+        reachLabel.Visible = false
+        reachLabel.Parent = hudGui
+        local pg = lp:FindFirstChildOfClass("PlayerGui")
+        if not pg then pcall(function() pg = gethui() end) end
+        if pg then hudGui.Parent = pg end
+    end
+    -- armor refresh: 1 Hz over the REAL inventory durability
+    task.spawn(function()
+        while RUNNING do
+            pcall(function()
+                local showArmor = EZ.Flags.ESPArmorStatus ~= false
+                local showReach = EZ.Flags.ReachDisplay ~= false
+                if (showArmor or showReach) and (not hudGui or not hudGui.Parent) then buildHud() end
+                if hudGui and hudGui.Parent then
+                    hudGui.ArmorPanel.Visible = showArmor
+                    if showArmor and State and State.inv then
+                        for i = 1, 4 do
+                            local s = armorSlots[i]
+                            local e = State.inv[36 + i] -- 37..40 = head/chest/legs/feet
+                            local def = e and e.i and ItemsCfg and ItemsCfg.Defs[e.i]
+                            if e and e.i and def then
+                                s.icon.Visible = true
+                                s.icon.Image = def.icon or ""
+                                local max = tonumber(def.durability) or 0
+                                local dur = tonumber(e.d)
+                                if max > 0 and dur then
+                                    local f = math.clamp(dur / max, 0, 1)
+                                    s.fill.Size = UDim2.fromScale(f, 1)
+                                    s.fill.BackgroundColor3 = Color3.fromRGB(
+                                        math.floor(230 - 150 * f), math.floor(90 + 150 * f), 70)
+                                    s.fill.Visible = true
+                                else
+                                    s.fill.Visible = false
+                                end
+                            else
+                                s.icon.Visible = false
+                                s.fill.Visible = false
+                            end
+                        end
+                    end
+                end
+            end)
+            task.wait(1)
+        end
+        pcall(function() if hudGui then hudGui:Destroy() end end)
+    end)
+    if HitConfirm then
+        track(HitConfirm.OnClientEvent:Connect(function(char)
+            if EZ.Flags.ReachDisplay == false then return end
+            if typeof(char) ~= "Instance" or not char.Parent then return end
+            local myHrp = lp.Character and lp.Character:FindFirstChild("HumanoidRootPart")
+            local theirHrp = char:FindFirstChild("HumanoidRootPart")
+            if not (myHrp and theirHrp) then return end
+            buildHud()
+            if reachLabel then
+                reachLabel.Text = string.format("%.1f studs", (theirHrp.Position - myHrp.Position).Magnitude)
+                reachLabel.Visible = true
+            end
+        end))
+    end
 end
 
 -- STREAMER PRIVACY (2026-12-27): hides the local player's name everywhere the
@@ -8017,6 +8195,7 @@ for _, pair in {
     { "SniperSkipEnchanted", false }, { "SniperScanEvery", 10 }, { "SniperCap", 1000 }, { "SniperTP", false },
     { "AuraTargetTag", true }, { "AuraHoldFoodPause", true },
     { "AuraMaxAngle", 90 }, { "TriggerBot", false }, { "AimAssist", false }, { "AimAssistStrength", 10 },
+    { "ESPArmorStatus", true }, { "ReachDisplay", true },
     { "ESPGear", true }, { "ESPGearArmor", true },
     { "ESPCombat", true }, { "ESPMoney", true },
     { "PrivacyHideName", true }, { "ESPHideSafeBots", true },
