@@ -3054,6 +3054,11 @@ secAuraTune:AddSlider("AuraCadence", {
     Min = 0.85, Max = 1.6, Default = 0.96, Increment = 0.01, Suffix = "x cooldown",
     Tooltip = "Multiplier on the held weapon's cooldown between swings. 0.96 = fastest the server still pays FULL charge for (it grants full charge once elapsed + half a tick reaches the cooldown; verified in Rules.chargeStep) - about 9% more full-charge crits than 1.05. Going lower borrows from the server's 0.06 s early-swing budget, which runs dry and then guts your damage, so 0.96 is the sweet spot. Higher = more human-looking pauses.",
 })
+secAuraTune:AddSlider("AuraMaxAngle", {
+    Text = "Aura max angle",
+    Min = 10, Max = 180, Default = 90, Increment = 5, Suffix = "°",
+    Tooltip = "The aura only swings at targets within this angle of your crosshair (180 = all around you). Lower = far less detectable: swinging at someone standing behind you is the #1 bot tell. 90 = front hemisphere only.",
+})
 secAuraTune:AddToggle("AuraLog", {
     Text = "Log every aura swing",
     Default = false,
@@ -3063,6 +3068,22 @@ local secAuraStatus = TabCombat:AddSection("Status")
 local auraTargetP = secAuraStatus:AddParagraph({ Title = "Current Target", Content = "-" })
 local auraStatsP = secAuraStatus:AddParagraph({ Title = "Combat Session", Content = "-" })
 Aura.cadenceP = secAuraStatus:AddParagraph({ Title = "Aura Cadence", Content = "-" })
+local secAim = TabCombat:AddSection("Manual Aim")
+secAim:AddToggle("TriggerBot", {
+    Text = "TriggerBot (swing on aim)",
+    Default = false,
+    Tooltip = "Fires your swing the moment your crosshair rests on a valid target in reach. Your aim does the targeting — only the click is automated, which reads as human. Kill Aura must be OFF (mutual exclusion).",
+})
+secAim:AddToggle("AimAssist", {
+    Text = "AimAssist (soft aim while attacking)",
+    Default = false,
+    Tooltip = "While you hold left click, the camera is gently coaxed toward the nearest valid target inside the max-angle cone. Legit-tier: never snaps, never targets outside your view. Works with or without the aura.",
+})
+secAim:AddSlider("AimAssistStrength", {
+    Text = "AimAssist strength",
+    Min = 1, Max = 50, Default = 10, Increment = 1, Suffix = " pull",
+    Tooltip = "How hard the camera pulls toward the target while attacking (higher = stronger pull). 10-15 reads as legit; above ~25 gets snappy.",
+})
 
 ----------------------------------------------------------------
 -- SURVIVAL tab section (auto eat) — lives in Combat with the auras
@@ -3716,7 +3737,7 @@ local function inSafeZoneProtected(char, player)
     return true -- untagged inside the zone: protected
 end
 
-local function auraPick(range, skipChar)
+local function auraPick(range, skipChar, aimDir)
     if not (Rules and Grid) then return nil, { name = "rules/grid missing" } end
     local cam = workspace.CurrentCamera
     if not cam then return nil, { name = "no camera" } end
@@ -3795,8 +3816,23 @@ local function auraPick(range, skipChar)
                 -- vanished/creative, blocking (server refuses), dead,
                 -- invulnerable, out of reach, protected-in-zone. Pressure
                 -- always: everyone else is fair game.
+                -- MAX ANGLE (aura detectability): in crosshair mode the aim
+                -- itself is the filter; in nearest mode reject candidates
+                -- outside the FOV cone — swinging at someone behind you is
+                -- the #1 bot tell.
+                if not aimDir and EZ.Flags.AuraMaxAngle then
+                    local maxAngle = math.clamp(tonumber(EZ.Flags.AuraMaxAngle) or 90, 0, 180)
+                    if maxAngle < 180 then
+                        local toT = (hrp.Position - origin).Unit
+                        local ang = math.deg(math.acos(math.clamp(cam.CFrame.LookVector:Dot(toT), -1, 1)))
+                        if ang > maxAngle then
+                            debugNote(char, string.format("angle %.0f > %.0f", ang, maxAngle))
+                            return
+                        end
+                    end
+                end
                 local center, half = Rules.hitbox(hrp.Position, Rules.poseOf(char))
-                local dir = (hrp.Position - origin).Unit
+                local dir = aimDir or (hrp.Position - origin).Unit
                 local rayD = Rules.rayBox(origin, dir, center, half)
                 if not rayD or rayD > math.min(range, AURA_MAX_STUDS) then
                     debugNote(char, string.format("out of reach ray=%s", rayD and string.format("%.1f", rayD) or "nil"))
@@ -3956,10 +3992,43 @@ task.spawn(function()
         local def = Items.Defs[e.i]
         return def ~= nil and def.food ~= nil
     end
+    -- TRIGGERBOT step: fire the swing the moment the crosshair rests on a
+    -- valid target in reach. The aim is 100% the user's — only the click is
+    -- automated. Shares the aura's machinery (cooldown, charge feedback,
+    -- crit claims, velocity lead) through auraFire, so the pacing behaves
+    -- exactly like the aura's.
+    local triggerT = 0
+    local function triggerBotStep()
+        local now = os.clock()
+        local slider = math.clamp(tonumber(EZ.Flags.AuraCadence) or 0.96, 0.85, 3)
+        local mult = slider
+        local adapt = Aura.adapt
+        if adapt and adapt.mult > mult then mult = adapt.mult end
+        if now - triggerT < auraCooldown() * mult then return end
+        if Aura.retryAt and now < Aura.retryAt then return end
+        if EZ.Flags.AuraHoldFoodPause ~= false and holdingEdible() then return end
+        if Eat.state ~= "idle" then return end
+        if UseMod and UseMod.isEating and UseMod.isEating() then return end
+        if Bow.state == "drawing" then return end
+        local cam = workspace.CurrentCamera
+        if not cam then return end
+        local target = auraPick(tonumber(EZ.Flags.AuraRange) or 8.5, nil, cam.CFrame.LookVector.Unit)
+        if target then
+            triggerT = now
+            auraFire(target)
+        end
+    end
     while RUNNING do
         Aura.ticks = Aura.ticks + 1
         local ok, err = pcall(function()
-            if not (active("KillAura") and Attack and Rules and Grid) then return end
+            if not (active("KillAura") and Attack and Rules and Grid) then
+                -- TRIGGERBOT: manual-aim auto-swing. Runs only while the kill
+                -- aura is OFF (mutual exclusion — one attacker at a time).
+                if active("TriggerBot") and Attack and Rules and Grid then
+                    pcall(triggerBotStep)
+                end
+                return
+            end
             local char = lp.Character
             local hum = char and char:FindFirstChildOfClass("Humanoid")
             local myHrp = char and char:FindFirstChild("HumanoidRootPart")
@@ -4086,6 +4155,78 @@ task.spawn(function()
         end
         task.wait(0.05)
     end
+end)
+
+----------------------------------------------------------------
+-- AIM ASSIST (manual-aim support, legit-tier): while the LEFT button is
+-- held, the camera is gently coaxed toward the best candidate inside the
+-- max-angle cone and reach. Never snaps (exponential blend at the strength
+-- rate) and never targets outside your view. The kill aura is unaffected —
+-- it claims directions in the payload and never moves the camera.
+----------------------------------------------------------------
+task.spawn(function()
+    local AIS = game:GetService("UserInputService")
+    local okC, CamFX = pcall(function() return require(lp.PlayerScripts.VLClient.Modules.CameraFX) end)
+    if not okC or not (CamFX and CamFX.setLook and CamFX.yaw) then return end
+    local conn = RunService.RenderStepped:Connect(function()
+        if not active("AimAssist") then return end
+        if not (Attack and Rules and Grid) then return end
+        if not AIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) then return end
+        local cam = workspace.CurrentCamera
+        if not cam then return end
+        local myHrp = lp.Character and lp.Character:FindFirstChild("HumanoidRootPart")
+        if not myHrp then return end
+        local range = tonumber(EZ.Flags.AuraRange) or 8.5
+        local maxAngle = math.clamp(tonumber(EZ.Flags.AuraMaxAngle) or 90, 5, 180)
+        local camLook = cam.CFrame.LookVector
+        local best, bestAng
+        for _, t in ipairs(auraTargets()) do
+            local char = (typeof(t) == "Instance" and t) or (type(t) == "table" and t.c or nil)
+            if typeof(char) == "Instance" and char ~= lp.Character then
+                pcall(function()
+                    local hum = char:FindFirstChildOfClass("Humanoid")
+                    local hrp = (type(t) == "table" and t.hrp) or char:FindFirstChild("HumanoidRootPart")
+                    if not (hum and hum.Health > 0 and hrp) then return end
+                    if char:GetAttribute("VL_VanishHidden") == true then return end
+                    if char:GetAttribute("Blocking") ~= nil then return end
+                    local player = Players:GetPlayerFromCharacter(char)
+                    if player then
+                        if player:GetAttribute("GameMode") == "creative" or player:GetAttribute("GameMode") == "spectator" or player:GetAttribute("Vanished") then return end
+                        local wl = EZ.Flags.AuraWhitelist
+                        if type(wl) == "table" and wl[player.Name] then return end
+                        if EZ.Flags.AuraSkipFriends ~= false then
+                            local isF = false
+                            pcall(function() isF = player:IsFriendsWith(lp.UserId) == true end)
+                            if isF then return end
+                        end
+                    elseif not EZ.Flags.AuraMobs then
+                        return
+                    end
+                    if inSafeZoneProtected(char, player) then return end
+                    local d = (hrp.Position - myHrp.Position).Magnitude
+                    if d > math.min(range, AURA_MAX_STUDS) then return end
+                    local v = hrp.Position - (myHrp.Position + Vector3.new(0, 1.5, 0))
+                    if v.Magnitude < 0.05 then return end
+                    local u = v.Unit
+                    local ang = math.deg(math.acos(math.clamp(camLook:Dot(u), -1, 1)))
+                    if ang > maxAngle then return end
+                    if not bestAng or ang < bestAng then best, bestAng = u, ang end
+                end)
+            end
+        end
+        if not best then return end
+        local desiredYaw = math.deg(math.atan2(-best.X, -best.Z))
+        local desiredPitch = math.deg(math.asin(math.clamp(best.Y, -1, 1)))
+        local okY, curYaw = pcall(function() return CamFX.yaw() end)
+        if not okY or typeof(curYaw) ~= "number" then return end
+        local strength = math.clamp(tonumber(EZ.Flags.AimAssistStrength) or 10, 1, 50)
+        local k = 1 - math.exp(-strength * 0.016)
+        local a = (desiredYaw - curYaw + 180) % 360 - 180
+        local newYaw = curYaw + a * k
+        local newPitch = desiredPitch
+        pcall(function() CamFX.setLook(newYaw, newPitch) end)
+    end)
+    track(conn)
 end)
 
 ----------------------------------------------------------------
@@ -7875,6 +8016,7 @@ for _, pair in {
     { "FarmEngagePlayers", false }, { "FarmLog", false }, { "AuraMobBias", 3 },
     { "SniperSkipEnchanted", false }, { "SniperScanEvery", 10 }, { "SniperCap", 1000 }, { "SniperTP", false },
     { "AuraTargetTag", true }, { "AuraHoldFoodPause", true },
+    { "AuraMaxAngle", 90 }, { "TriggerBot", false }, { "AimAssist", false }, { "AimAssistStrength", 10 },
     { "ESPGear", true }, { "ESPGearArmor", true },
     { "ESPCombat", true }, { "ESPMoney", true },
     { "PrivacyHideName", true }, { "ESPHideSafeBots", true },
