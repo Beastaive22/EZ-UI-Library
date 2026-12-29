@@ -2911,7 +2911,7 @@ local function auraTagMain()
     local tag = Instance.new("TextLabel")
     tag.AnchorPoint = Vector2.new(0.5, 0)
     tag.Position = UDim2.new(0.5, 0, 0.5, 22)
-    tag.Size = UDim2.new(0, 340, 0, 54)
+    tag.Size = UDim2.new(0, 340, 0, 18)
     tag.BackgroundTransparency = 1
     tag.Font = Enum.Font.GothamBold
     tag.TextSize = 14
@@ -2931,37 +2931,9 @@ local function auraTagMain()
                 tag.TextColor3 = Color3.fromRGB(170, 170, 170)
                 show = true
             elseif EZ.Flags.AuraTargetTag == true and Aura.current and type(Aura.current.d) == "number" then
-                local cur = Aura.current
-                local txt = tostring(cur.name or "")
+                local txt = tostring(Aura.current.name or "")
                 if txt ~= "" then
-                    -- TARGET INFO (Vape-style): name / hp · distance / held +
-                    -- armor, when the swing left a live character behind
-                    local lines = { txt }
-                    local ch = cur.char
-                    if ch and ch.Parent then
-                        local hum = ch:FindFirstChildOfClass("Humanoid")
-                        if hum then
-                            lines[2] = string.format("%d/%d hp · %d studs",
-                                math.floor(hum.Health + 0.5), math.floor(hum.MaxHealth + 0.5),
-                                math.floor((cur.d or 0) + 0.5))
-                        end
-                        local okD, defs = pcall(function() return require(VL.Config.Items).Defs end)
-                        if okD and defs then
-                            local held = ch:GetAttribute("HeldItem")
-                            local heldName = (held and defs[held]) and defs[held].name or "empty hand"
-                            local sig = ch:GetAttribute("ArmorSig") or ""
-                            local pieces, ench = 0, 0
-                            for piece in string.gmatch(sig, "([^,]*),") do
-                                if piece ~= "-" and piece ~= "" then
-                                    pieces = pieces + 1
-                                    if string.sub(piece, -1) == "*" then ench = ench + 1 end
-                                end
-                            end
-                            lines[3] = string.format("%s · armor %d%s", heldName, pieces,
-                                ench > 0 and (" (+" .. ench .. " ench)") or "")
-                        end
-                    end
-                    tag.Text = table.concat(lines, "\n")
+                    tag.Text = txt
                     tag.TextColor3 = Color3.fromRGB(255, 255, 255)
                     show = true
                 end
@@ -3111,6 +3083,11 @@ secAim:AddSlider("AimAssistStrength", {
     Text = "AimAssist strength",
     Min = 1, Max = 50, Default = 10, Increment = 1, Suffix = " pull",
     Tooltip = "How hard the camera pulls toward the target while attacking (higher = stronger pull). 10-15 reads as legit; above ~25 gets snappy.",
+})
+secAim:AddSlider("AimAssistRange", {
+    Text = "AimAssist range",
+    Min = 4, Max = 15, Default = 8.5, Increment = 0.5, Suffix = " studs",
+    Tooltip = "How far the assist looks for a target to coax toward. Independent of the aura's range — aiming at someone 12 studs away is fine, the assist only steers, it never swings.",
 })
 
 ----------------------------------------------------------------
@@ -4204,7 +4181,7 @@ task.spawn(function()
         if not cam then return end
         local myHrp = lp.Character and lp.Character:FindFirstChild("HumanoidRootPart")
         if not myHrp then return end
-        local range = tonumber(EZ.Flags.AuraRange) or 8.5
+        local range = tonumber(EZ.Flags.AimAssistRange) or 8.5
         local maxAngle = math.clamp(tonumber(EZ.Flags.AuraMaxAngle) or 90, 5, 180)
         local camLook = cam.CFrame.LookVector
         local best, bestAng
@@ -5919,6 +5896,11 @@ secEspDisplay:AddToggle("ReachDisplay", {
     Default = true,
     Tooltip = "Shows the distance of your last landed swing under the crosshair — manual attacks and aura swings both.",
 })
+secEspDisplay:AddToggle("TargetInfoCard", {
+    Text = "Target info card (top right)",
+    Default = true,
+    Tooltip = "A moveable card tracking the last player you HIT: health bar, distance, and how many food items they have eaten. Falls to the next-most-recent hit when they die or reach the safe zone. Drag it to move it.",
+})
 secEspDisplay:AddToggle("ESPTracers", {
     Text = "Tracers (screen-bottom to target)",
     Default = false,
@@ -5966,6 +5948,199 @@ do
 end
 
 ----------------------------------------------------------------
+-- TARGET INFO CARD (Vape-style Target Info): a moveable card in the top
+-- right that tracks the last player you HIT — health bar, distance, and
+-- how many food items they have eaten (counted from the server's
+-- replicated Eating flag). The card falls through the hit ring to the
+-- next-most-recent hit while the current one is dead or safe-zone
+-- protected, and hides when nobody qualifies.
+----------------------------------------------------------------
+do
+    local cardGui, card
+    local hitRing = {}   -- newest first: { name, userId }
+    local eatCounts = {} -- name -> bite sessions observed
+    local eatSeen = {}   -- name -> last Eating state
+    local function buildCard()
+        if cardGui and cardGui.Parent then return end
+        for _, root in ipairs({ lp:FindFirstChildOfClass("PlayerGui"), gethui() }) do
+            if root then
+                for _, g in ipairs(root:GetChildren()) do
+                    if g.Name == "LS_TargetCard" then pcall(function() g:Destroy() end) end
+                end
+            end
+        end
+        cardGui = Instance.new("ScreenGui")
+        cardGui.Name = "LS_TargetCard"
+        cardGui.ResetOnSpawn = false
+        cardGui.IgnoreGuiInset = true
+        cardGui.DisplayOrder = 997
+        cardGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+        card = Instance.new("Frame")
+        card.Name = "Card"
+        card.AnchorPoint = Vector2.new(1, 0)
+        card.Position = UDim2.new(1, -12, 0, 60)
+        local savedPos = tostring(EZ.Flags.TargetHUDPos or "")
+        if savedPos ~= "" then
+            local c = {}
+            for num in string.gmatch(savedPos, "([^,]+)") do c[#c + 1] = tonumber(num) end
+            if #c == 4 and c[1] and c[2] and c[3] and c[4] then
+                card.Position = UDim2.new(c[1], c[2], c[3], c[4])
+                card.AnchorPoint = Vector2.new(0, 0)
+            end
+        end
+        card.Size = UDim2.new(0, 190, 0, 66)
+        card.BackgroundColor3 = Color3.fromRGB(14, 14, 20)
+        card.BackgroundTransparency = 0.25
+        card.BorderSizePixel = 0
+        card.Active = true
+        card.Parent = cardGui
+        local corner = Instance.new("UICorner")
+        corner.CornerRadius = UDim.new(0, 6)
+        corner.Parent = card
+        local stroke = Instance.new("UIStroke")
+        stroke.Color = Color3.fromRGB(60, 60, 80)
+        stroke.Parent = card
+        local title = Instance.new("TextLabel")
+        title.Name = "Title"
+        title.Position = UDim2.new(0, 8, 0, 4)
+        title.Size = UDim2.new(1, -16, 0, 16)
+        title.BackgroundTransparency = 1
+        title.Font = Enum.Font.GothamBold
+        title.TextSize = 13
+        title.TextColor3 = Color3.fromRGB(255, 220, 120)
+        title.TextXAlignment = Enum.TextXAlignment.Left
+        title.TextTruncate = Enum.TextTruncate.AtEnd
+        title.Text = ""
+        title.Parent = card
+        local hpBar = Instance.new("Frame")
+        hpBar.Name = "HpBg"
+        hpBar.Position = UDim2.new(0, 8, 0, 24)
+        hpBar.Size = UDim2.new(1, -16, 0, 6)
+        hpBar.BackgroundColor3 = Color3.fromRGB(30, 30, 36)
+        hpBar.BorderSizePixel = 0
+        hpBar.Parent = card
+        local hpFill = Instance.new("Frame")
+        hpFill.Name = "HpFill"
+        hpFill.Size = UDim2.fromScale(1, 1)
+        hpFill.BackgroundColor3 = Color3.fromRGB(230, 90, 70)
+        hpFill.BorderSizePixel = 0
+        hpFill.Parent = hpBar
+        local hpText = Instance.new("TextLabel")
+        hpText.Name = "HpText"
+        hpText.Position = UDim2.new(0, 8, 0, 32)
+        hpText.Size = UDim2.new(1, -16, 0, 14)
+        hpText.BackgroundTransparency = 1
+        hpText.Font = Enum.Font.Gotham
+        hpText.TextSize = 12
+        hpText.TextColor3 = Color3.fromRGB(230, 230, 235)
+        hpText.TextXAlignment = Enum.TextXAlignment.Left
+        hpText.Text = ""
+        hpText.Parent = card
+        local foodText = Instance.new("TextLabel")
+        foodText.Name = "FoodText"
+        foodText.Position = UDim2.new(0, 8, 0, 46)
+        foodText.Size = UDim2.new(1, -16, 0, 14)
+        foodText.BackgroundTransparency = 1
+        foodText.Font = Enum.Font.Gotham
+        foodText.TextSize = 12
+        foodText.TextColor3 = Color3.fromRGB(200, 200, 210)
+        foodText.TextXAlignment = Enum.TextXAlignment.Left
+        foodText.Text = ""
+        foodText.Parent = card
+        -- drag wiring: the position persists in TargetHUDPos
+        local dragging, dragStart, startPos
+        local dragUIS = game:GetService("UserInputService")
+        card.InputBegan:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.MouseButton1 then
+                dragging = true
+                dragStart = input.Position
+                startPos = card.Position
+            end
+        end)
+        track(dragUIS.InputChanged:Connect(function(input)
+            if dragging and input.UserInputType == Enum.UserInputType.MouseMovement then
+                local delta = input.Position - dragStart
+                card.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X,
+                    startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+            end
+        end))
+        track(dragUIS.InputEnded:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.MouseButton1 and dragging then
+                dragging = false
+                EZ.Flags.TargetHUDPos = string.format("%.3f,%d,%.3f,%d",
+                    card.Position.X.Scale, card.Position.X.Offset,
+                    card.Position.Y.Scale, card.Position.Y.Offset)
+            end
+        end))
+        local pg = lp:FindFirstChildOfClass("PlayerGui")
+        if not pg then pcall(function() pg = gethui() end) end
+        if pg then cardGui.Parent = pg end
+    end
+    -- hit ring: every landed swing on a PLAYER pushes them to the front
+    if HitConfirm then
+        track(HitConfirm.OnClientEvent:Connect(function(char)
+            if typeof(char) ~= "Instance" then return end
+            local p = Players:GetPlayerFromCharacter(char)
+            if not p then return end
+            if hitRing[1] and hitRing[1].name == p.Name then return end
+            for i, e in ipairs(hitRing) do
+                if e.name == p.Name then table.remove(hitRing, i) break end
+            end
+            table.insert(hitRing, 1, { name = p.Name, userId = p.UserId })
+            if #hitRing > 8 then table.remove(hitRing) end
+        end))
+    end
+    -- card update: walk the ring, show the first hit player who is alive
+    -- and not safe-zone protected; count their bite sessions live
+    task.spawn(function()
+        while RUNNING do
+            pcall(function()
+                local show = EZ.Flags.TargetInfoCard ~= false
+                if show and (not cardGui or not cardGui.Parent) then buildCard() end
+                if not (show and cardGui and cardGui.Parent) then return end
+                local pick, pickHp, pickMax, pickDist
+                for _, e in ipairs(hitRing) do
+                    local p = Players:FindFirstChild(e.name)
+                    local ch = p and p.Character
+                    local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+                    local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+                    if p and ch and hum and hum.Health > 0 and hrp then
+                        local myHrp = lp.Character and lp.Character:FindFirstChild("HumanoidRootPart")
+                        local protected = (Grid and Grid.inSafeZone) and Grid.inSafeZone(hrp.Position) or false
+                        if not protected then
+                            pick, pickHp, pickMax = p, hum.Health, hum.MaxHealth
+                            pickDist = myHrp and (hrp.Position - myHrp.Position).Magnitude or 0
+                            break
+                        end
+                    end
+                end
+                if pick then
+                    local ch = pick.Character
+                    local eating = ch and ch:GetAttribute("Eating") == true
+                    if eatSeen[pick.Name] == false and eating then
+                        eatCounts[pick.Name] = (eatCounts[pick.Name] or 0) + 1
+                    end
+                    eatSeen[pick.Name] = eating
+                    card.Title.Text = pick.Name
+                    local f = math.clamp(pickHp / math.max(1, pickMax), 0, 1)
+                    card.HpFill.Size = UDim2.fromScale(f, 1)
+                    card.HpFill.BackgroundColor3 = Color3.fromRGB(
+                        math.floor(230 - 150 * f), math.floor(90 + 150 * f), 70)
+                    card.HpText.Text = string.format("%d/%d hp · %d studs",
+                        math.floor(pickHp + 0.5), math.floor(pickMax + 0.5),
+                        math.floor(pickDist + 0.5))
+                    card.FoodText.Text = "food eaten: " .. (eatCounts[pick.Name] or 0)
+                    card.Visible = true
+                else
+                    card.Visible = false
+                end
+            end)
+            task.wait(0.5)
+        end
+        pcall(function() if cardGui then cardGui:Destroy() end end)
+    end)
+end
+----------------------------------------------------------------
 -- ARMOR STATUS + REACH DISPLAY (manual-combat HUD, Vape-style): the 4 worn
 -- pieces with live durability bars above the hotbar (icons from
 -- Items.Defs[id].icon — the same art the gear ESP uses), and the last
@@ -5992,9 +6167,21 @@ do
         local panel = Instance.new("Frame")
         panel.Name = "ArmorPanel"
         panel.AnchorPoint = Vector2.new(0.5, 1)
-        panel.Position = UDim2.new(0.5, 0, 1, -68)
+        -- position persists: the user drags the panel, the final spot is
+        -- saved into the ArmorHUDPos flag and restored on every load
+        local px
+        local savedPos = tostring(EZ.Flags.ArmorHUDPos or "")
+        if savedPos ~= "" then
+            local c = {}
+            for num in string.gmatch(savedPos, "([^,]+)") do c[#c + 1] = tonumber(num) end
+            if #c == 4 and c[1] and c[2] and c[3] and c[4] then
+                px = UDim2.new(c[1], c[2], c[3], c[4])
+            end
+        end
+        panel.Position = px or UDim2.new(0.5, 0, 1, -68)
         panel.Size = UDim2.new(0, 100, 0, 28)
         panel.BackgroundTransparency = 1
+        panel.Active = true
         panel.Parent = hudGui
         armorSlots = {}
         for i = 1, 4 do
@@ -6045,6 +6232,33 @@ do
         reachLabel.Text = ""
         reachLabel.Visible = false
         reachLabel.Parent = hudGui
+        -- drag wiring: grab the panel with the mouse to move it anywhere;
+        -- the final position is written into the ArmorHUDPos flag so it
+        -- survives reloads (and the user's SaveManager config)
+        local dragging, dragStart, startPos
+        local dragUIS = game:GetService("UserInputService")
+        panel.InputBegan:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.MouseButton1 then
+                dragging = true
+                dragStart = input.Position
+                startPos = panel.Position
+            end
+        end)
+        track(dragUIS.InputChanged:Connect(function(input)
+            if dragging and input.UserInputType == Enum.UserInputType.MouseMovement then
+                local delta = input.Position - dragStart
+                panel.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X,
+                    startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+            end
+        end))
+        track(dragUIS.InputEnded:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.MouseButton1 and dragging then
+                dragging = false
+                EZ.Flags.ArmorHUDPos = string.format("%.3f,%d,%.3f,%d",
+                    panel.Position.X.Scale, panel.Position.X.Offset,
+                    panel.Position.Y.Scale, panel.Position.Y.Offset)
+            end
+        end))
         local pg = lp:FindFirstChildOfClass("PlayerGui")
         if not pg then pcall(function() pg = gethui() end) end
         if pg then hudGui.Parent = pg end
@@ -8196,6 +8410,8 @@ for _, pair in {
     { "AuraTargetTag", true }, { "AuraHoldFoodPause", true },
     { "AuraMaxAngle", 90 }, { "TriggerBot", false }, { "AimAssist", false }, { "AimAssistStrength", 10 },
     { "ESPArmorStatus", true }, { "ReachDisplay", true },
+    { "TargetInfoCard", true }, { "TargetHUDPos", "1,-12,0,60" },
+    { "AimAssistRange", 8.5 }, { "ArmorHUDPos", "0.5,0,1,-68" },
     { "ESPGear", true }, { "ESPGearArmor", true },
     { "ESPCombat", true }, { "ESPMoney", true },
     { "PrivacyHideName", true }, { "ESPHideSafeBots", true },
