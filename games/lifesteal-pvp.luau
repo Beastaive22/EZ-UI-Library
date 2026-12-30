@@ -5707,7 +5707,6 @@ local function espUiPool(entry, gui)
     local stroke = Instance.new("UIStroke")
     stroke.Thickness = 2
     stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
-    stroke.CornerRadius = UDim.new(0, 3)
     stroke.Color = Color3.new(1, 1, 1)
     stroke.Parent = u.box
     u.stroke = stroke
