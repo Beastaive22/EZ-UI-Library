@@ -877,8 +877,12 @@ end
 -- NUKER TARGET: instant-break the block under the crosshair. A Heartbeat
 -- raycasts from the camera, resolves the cell, and fires once per block
 -- (the RecentCell gate keeps it from re-firing the same block).
+local nukerPauseUntil = 0
+local nukerLastFire = 0
 local function nukerTargetStep()
     if not (active("NukerTarget") and BreakStart and BreakFinish) then return end
+    local now = os.clock()
+    if now < nukerPauseUntil or now < DenyPauseUntil or now - nukerLastFire < 0.15 then return end
     local cam = workspace.CurrentCamera
     local myHrp = lp.Character and lp.Character:FindFirstChild("HumanoidRootPart")
     if not (cam and myHrp) then return end
@@ -890,10 +894,15 @@ local function nukerTargetStep()
     if not hit then return end
     local part = hit.Instance
     if not (part and part:IsA("BasePart") and part.Parent) then return end
-    local cell = toCell(part.Position)
-    local x, y, z = cell.x or cell[1], cell.y or cell[2], cell.z or cell[3]
+    -- only Placed-folder blocks accept the instant Start+Finish break on the
+    -- [BACK] map — the terrain parts refuse it silently, and every refused
+    -- fire burns the server's token bucket (the "fast then slow" report)
+    if Placed and not part:IsDescendantOf(Placed) then return end
+    -- the hit POINT is the cell the crosshair is actually on (variable-size
+    -- parts span multiple cells — the part centre can be a different block)
+    local cell = toCell(hit.Position)
+    local x, y, z = cell
     local key = cellKey(x, y, z)
-    local now = os.clock()
     local untilAt = RecentCell[key]
     if untilAt and now < untilAt then return end
     if inRankZone(part.Position) and not hasRankAccess() then return end
@@ -901,9 +910,15 @@ local function nukerTargetStep()
     seqN = seqN + 1
     local seq = SEQ_BASE + seqN
     Pending[seq] = key
-    pcall(function() BreakStart:FireServer(x, y, z, 3, seq) end)
-    pcall(function() BreakFinish:FireServer(x, y, z, seq) end)
+    local ok1 = pcall(function() BreakStart:FireServer(x, y, z, 3, seq) end)
+    local ok2 = pcall(function() BreakFinish:FireServer(x, y, z, seq) end)
     Stats.fired = Stats.fired + 1
+    nukerLastFire = now
+    if ok1 and ok2 then
+        nukerPauseUntil = now + 0.15 -- token-bucket headroom between fires
+    else
+        nukerPauseUntil = now + 1
+    end
 end
 
 -- AUTOTOOL: swap to the best pickaxe for the block being mined. The mining
