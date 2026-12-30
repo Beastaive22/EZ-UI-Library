@@ -136,6 +136,14 @@ local HitConfirm = VLRemotes and find(VLRemotes, "HitConfirm", 5)
 local EatStartR = VLRemotes and find(VLRemotes, "EatStart", 5)
 local EatFinishR = VLRemotes and find(VLRemotes, "EatFinish", 5)
 local EatCancelR = VLRemotes and find(VLRemotes, "EatCancel", 5)
+local Net, Items, State
+if VL then
+    pcall(function() Net = require(VL.Shared.Net) end)
+    pcall(function() Items = require(VL.Config.Items) end)
+end
+pcall(function() State = require(lp.PlayerScripts.VLClient.Modules.State) end)
+local MenuCommand = Net and Net.get and Net.get("MenuCommand")
+
 -- Grid math: cell = floor((world - origin) / BlockSize). The origin and
 -- block size come from the game's own Game config so a map change cannot
 -- silently desync us; the fallbacks are the values live in the map today
