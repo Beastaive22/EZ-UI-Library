@@ -1619,6 +1619,40 @@ end
 
 -- One break: Start then Finish immediately. The server accepted this exact
 -- shape live (BlockAck(seq) + BlockFx "break" + part removed) with zero wait.
+
+-- AUTOTOOL: swap to the best pickaxe for the block being mined. The mining
+-- progress comes from Rules.mining(blockId, heldItem) — the best tool for
+-- the block type wins. The swap runs once per sweep, before the first
+-- break, and only when the currently selected slot mines worse.
+local function autoToolSwap(partName)
+    if not active("AutoTool") then return end
+    if not (State and State.inv and State.selected and Rules and Blocks) then return end
+    local blockId = partName
+    if not Blocks.Types[blockId] then
+        blockId = string.lower(string.gsub(blockId, "^sm_", ""))
+    end
+    if not Blocks.Types[blockId] then return end
+    local bestSlot, bestProg
+    for s = 1, 9 do
+        local e = State.inv[s]
+        if e and e.i then
+            local okP, prog = pcall(Rules.mining, blockId, e.i)
+            if okP and type(prog) == "number" and prog > 0 then
+                if not bestProg or prog > bestProg then
+                    bestSlot, bestProg = s, prog
+                end
+            end
+        end
+    end
+    if bestSlot and bestSlot ~= State.selected then
+        local SelectSlotR = VLRemotes and VLRemotes:FindFirstChild("SelectSlot")
+        if SelectSlotR then
+            pcall(function() SelectSlotR:FireServer(bestSlot) end)
+            State.selected = bestSlot
+        end
+    end
+end
+
 local function fireBreak(target)
     seqN = seqN + 1
     local seq = SEQ_BASE + seqN
@@ -2527,6 +2561,11 @@ fastHandle = secMine:AddToggle("MineAura", {
         if log then log:Info("Mine Aura " .. (v and "ON" or "OFF")) end
     end,
 })
+secMine:AddToggle("AutoTool", {
+    Text = "AutoTool (best pickaxe on break)",
+    Default = true,
+    Tooltip = "Before each sweep the aura swaps to the hotbar item that mines the target block fastest (read from the server's own mining rule). Only swaps when the selected slot mines worse.",
+})
 secMine:AddButton({
     Text = "Mine all in reach now (one pass)",
     Tooltip = "Breaks everything currently in reach once, whether or not Mine Aura is on. Handy while walking around without running the continuous loop.",
@@ -2536,6 +2575,7 @@ secMine:AddButton({
             return
         end
         local list = targets()
+        if #list > 0 then pcall(autoToolSwap, list[1].part.Name) end
         for _, target in ipairs(list) do
             fireBreak(target)
         end
@@ -3130,6 +3170,11 @@ secSurvival:AddToggle("AutoRepairAll", {
     Default = true,
     Tooltip = "Fires the pause menu's free 'Repair All' the instant your combat tag expires (within ~0.5 s), so every fight ends with full durability on your sword, armor and bow. VERIFIED FREE with your rank (money unchanged, full set repaired). The server refuses repairs while tagged, so 'repair during combat' is impossible - the tag expiring IS the earliest the game allows. Also fires once on load if you are untagged.",
 })
+secSurvival:AddToggle("AutoArmor", {
+    Text = "AutoArmor (equip upgrades)",
+    Default = true,
+    Tooltip = "Automatically equips any BETTER armor piece you pick up — tier rank first, then durability, then enchants. The replaced piece moves back to your bag, so nothing is lost.",
+})
 secSurvival:AddToggle("ArmorSwap", {
     Text = "Auto Armor Swap (never die to broken armor)",
     Default = true,
@@ -3145,6 +3190,11 @@ secSurvival:AddSlider("ArmorSwapPct", {
 -- BOW AURA controls
 ----------------------------------------------------------------
 local secBow = TabCombat:AddSection("Bow Aura")
+secBow:AddToggle("Trajectories", {
+    Text = "Trajectories (arrow arc preview)",
+    Default = true,
+    Tooltip = "While you draw a bow, renders the predicted arrow arc — the server's own arrow physics (speed per power, gravity) simulated ahead. Works for manual bowing and the Bow Aura both.",
+})
 secBow:AddToggle("BowAura", {
     Text = "Bow Aura (auto full-draw at the nearest enemy — no aiming)",
     Default = false,
@@ -3618,6 +3668,7 @@ task.spawn(function()
 
             local burst = math.floor(math.clamp(tonumber(EZ.Flags.BurstSize) or 8, 1, 25))
             local fired = 0
+            pcall(autoToolSwap, list[1].part.Name)
             for i, target in ipairs(list) do
                 if fired >= burst then break end
                 fireBreak(target)
@@ -4314,6 +4365,146 @@ secWorldCam:AddToggle("NoHurtCam", {
     Default = false,
     Tooltip = "Replaces the game's hurt handler so the camera flinch never plays. Note: the hurt direction indicator runs through the same handler and is suppressed with it.",
 })
+secWorldCam:AddToggle("FreeLook", {
+    Text = "FreeLook (hold LeftAlt to look around)",
+    Default = false,
+    Tooltip = "While holding LeftAlt: your camera becomes a free mouse orbit and your movement CONTINUES in the direction it was going (the movement sim's yaw is frozen at the press-time value and re-applied every frame, so the mouse can't steer you). Release LeftAlt to snap the camera back. Minecraft F5-style recon without stopping.",
+})
+
+----------------------------------------------------------------
+-- FREELOOK engine: (1) a Heartbeat re-applies the locked yaw/pitch to
+-- the game's camera state every frame so neither the mouse input nor the
+-- movement sim can steer the locked direction, (2) a RenderStep override
+-- at Camera+1 paints a free mouse orbit AFTER the game's own camera
+-- render (which would otherwise stomp it), (3) UIS mouse deltas drive
+-- the free orbit, and (4) the keyboard keeps working naturally because
+-- the sim's yaw never changes.
+----------------------------------------------------------------
+
+----------------------------------------------------------------
+-- TRAJECTORIES (Vape-style): render the predicted arrow arc while you
+-- draw the bow — the server's own arrow physics (SpeedPerPower 3,
+-- gravity 0.05/tick²) simulated ahead, 2-tick segments.
+----------------------------------------------------------------
+do
+    local trajLines = {}
+    track(RunService.RenderStepped:Connect(function()
+        local show = EZ.Flags.Trajectories ~= false
+        local ch = lp.Character
+        local drawStart = ch and ch:GetAttribute("Drawing")
+        local held = ch and ch:GetAttribute("HeldItem")
+        local cam = workspace.CurrentCamera
+        if not (show and cam and ch and drawStart and held) then
+            for _, line in ipairs(trajLines) do
+                if line.Visible then line.Visible = false end
+            end
+            return
+        end
+        local okR, Ranged = pcall(function() return require(lp.PlayerScripts.VLClient.Modules.Ranged) end)
+        local bowItem = okR and Ranged and Ranged.Bow and Ranged.Bow.Item
+        if held ~= bowItem then
+            for _, line in ipairs(trajLines) do
+                if line.Visible then line.Visible = false end
+            end
+            return
+        end
+        local now = workspace:GetServerTimeNow()
+        local power = math.clamp((now - drawStart) * 20 / 20, 0, 1)
+        local speed = 3 * power
+        if speed < 0.3 then
+            for _, line in ipairs(trajLines) do
+                if line.Visible then line.Visible = false end
+            end
+            return
+        end
+        local myHrp = ch:FindFirstChild("HumanoidRootPart")
+        if not myHrp then return end
+        local pos = myHrp.Position + Vector3.new(0, 1.5, 0)
+        local dir = cam.CFrame.LookVector
+        local vel = dir * speed
+        for i = 1, 20 do
+            if not trajLines[i] then
+                local line = drawing.new("Line")
+                line.Thickness = 1.5
+                line.Transparency = 0.8
+                line.Visible = false
+                trajLines[i] = line
+            end
+            local p1 = pos
+            pos = pos + vel * 2 -- 2 ticks per segment
+            vel = Vector3.new(vel.X, vel.Y - 0.05 * 2, vel.Z)
+            local v1 = cam:WorldToViewportPoint(p1)
+            local v2 = cam:WorldToViewportPoint(pos)
+            local line = trajLines[i]
+            if v1.Z > 0 and v2.Z > 0 then
+                line.From = Vector2.new(v1.X, v1.Y)
+                line.To = Vector2.new(v2.X, v2.Y)
+                line.Color = Color3.fromRGB(255, 220, 120)
+                line.Visible = true
+            else
+                line.Visible = false
+            end
+        end
+    end))
+end
+----------------------------------------------------------------
+local FreeLook = { on = false, active = false, lockedYaw = 0, lockedPitch = 0, freeYaw = 0, freePitch = 0 }
+local FLKEY = Enum.KeyCode.LeftAlt
+local okFx, CamFX = pcall(function() return require(lp.PlayerScripts.VLClient.Modules.CameraFX) end)
+if okFx and CamFX and CamFX.setLook and CamFX.yaw then
+    local flUIS = game:GetService("UserInputService")
+    local function flEye()
+        local myHrp = lp.Character and lp.Character:FindFirstChild("HumanoidRootPart")
+        return myHrp and myHrp.Position + Vector3.new(0, 1.5, 0) or nil
+    end
+    track(RunService.Heartbeat:Connect(function()
+        if not FreeLook.active then
+            if FreeLook.wasActive then
+                FreeLook.wasActive = false
+            end
+            return
+        end
+        pcall(function() CamFX.setLook(FreeLook.lockedYaw, FreeLook.lockedPitch) end)
+    end))
+    track(flUIS.InputChanged:Connect(function(input)
+        if not (FreeLook.on and FreeLook.active) then return end
+        if input.UserInputType == Enum.UserInputType.MouseMovement then
+            -- immediately re-lock the sim yaw after the game's own mouse
+            -- handler moved it, then accumulate the free orbit
+            pcall(function() CamFX.setLook(FreeLook.lockedYaw, FreeLook.lockedPitch) end)
+            FreeLook.freeYaw = FreeLook.freeYaw - input.Delta.X * 0.25
+            FreeLook.freePitch = math.clamp(FreeLook.freePitch - input.Delta.Y * 0.25, -1.55, 1.55)
+        end
+    end))
+    track(flUIS.InputBegan:Connect(function(input)
+        if not FreeLook.on then return end
+        if input.KeyCode == FLKEY and not FreeLook.active then
+            FreeLook.active = true
+            local okY, curYaw = pcall(function() return CamFX.yaw() end)
+            FreeLook.lockedYaw = (okY and typeof(curYaw) == "number") and curYaw or 0
+            local cam = workspace.CurrentCamera
+            local lv = cam and cam.CFrame.LookVector or Vector3.new(0, 0, -1)
+            FreeLook.lockedPitch = math.deg(math.asin(math.clamp(lv.Y, -1, 1)))
+            FreeLook.freeYaw = FreeLook.lockedYaw
+            FreeLook.freePitch = math.asin(math.clamp(lv.Y, -1, 1))
+        end
+    end))
+    track(flUIS.InputEnded:Connect(function(input)
+        if input.KeyCode == FLKEY and FreeLook.active then
+            FreeLook.active = false
+        end
+    end))
+    pcall(function()
+        RunService:BindToRenderStep("LS_FreeLook", Enum.RenderPriority.Camera.Value + 1, function()
+            if not (FreeLook.on and FreeLook.active) then return end
+            local cam = workspace.CurrentCamera
+            local eye = flEye()
+            if not (cam and eye) then return end
+            cam.CFrame = CFrame.new(eye) * CFrame.Angles(FreeLook.freePitch, math.rad(FreeLook.freeYaw), 0)
+        end)
+    end)
+end
+
 local secWorldMove = TabWorld:AddSection("Movement")
 -- Anti-AFK: the mine grind is exactly where Roblox's idle kick would find you.
 local idledConnections = {}
@@ -4906,6 +5097,68 @@ task.spawn(function()
         end)
         if not okL and log then pcall(function() log:Warn("Armor Swap error: " .. tostring(errL)) end) end
         task.wait(0.5)
+    end
+end)
+
+----------------------------------------------------------------
+-- AUTO ARMOR (Vape-style): auto-equip BETTER pieces as you pick them up —
+-- tier rank first (starter < leather < copper < chain < iron < gold <
+-- diamond < netherite < crystal), then durability, then the enchant
+-- tie-break. The worn piece moves back to the bag with the swap, so
+-- nothing is lost. Shares the eat-swap guard with the Armor Swap.
+----------------------------------------------------------------
+local ARMOR_RANK = {
+    starter = 1, leather = 2, copper = 3, chain = 4, iron = 5,
+    gold = 6, diamond = 7, netherite = 8, crystal = 9,
+}
+local function armorRankOf(def)
+    local m = def.material
+    if m and ARMOR_RANK[m] then return ARMOR_RANK[m] end
+    if def.tier == "end" then return 9 end
+    if def.tier == "mid" then return 5 end
+    return 1
+end
+task.spawn(function()
+    while RUNNING do
+        local okL, errL = pcall(function()
+            if not active("AutoArmor") then return end
+            if Eat.swappedFrom ~= nil or Eat.state ~= "idle" then return end -- never fight the eat swap
+            for slot = 37, 40 do
+                local worn = State.inv[slot]
+                local wornDef = worn and Items.Defs[worn.i]
+                if worn and wornDef and wornDef.armor and Rules.ARMOR_SLOT[wornDef.armor.slot] == slot then
+                    local wornKey = armorRankOf(wornDef) * 1000000
+                        + math.floor(((worn.d or 0) / (wornDef.durability or 1)) * 1000)
+                        + (worn.e and next(worn.e) ~= nil and 500 or 0)
+                    local bestSlot, bestKey, bestName
+                    for s = 10, 36 do
+                        local e = State.inv[s]
+                        if e and e.i then
+                            local d2 = Items.Defs[e.i]
+                            if d2 and d2.armor and Rules.ARMOR_SLOT[d2.armor.slot] == slot then
+                                local key = armorRankOf(d2) * 1000000
+                                    + math.floor(((e.d or 0) / (d2.durability or 1)) * 1000)
+                                    + (e.e and next(e.e) ~= nil and 500 or 0)
+                                if key > wornKey and (not bestKey or key > bestKey) then
+                                    bestSlot, bestKey, bestName = s, key, d2.name
+                                end
+                            end
+                        end
+                    end
+                    if bestSlot then
+                        local moved = State.predictMove(bestSlot, slot, nil)
+                        if moved then
+                            if log then
+                                pcall(function() log:Info(string.format("AutoArmor: equipped %s (upgrade)", bestName or "piece")) end)
+                            end
+                            task.wait(0.8)
+                        end
+                    end
+                end
+            end
+        end)
+        if not okL and log then pcall(function() log:Warn("AutoArmor error: " .. tostring(errL)) end) end
+        task.wait(1)
     end
 end)
 
@@ -6002,6 +6255,72 @@ local function espTracersFrame()
     for i = #want + 1, #ESPState.tracers do
         pcall(function() ESPState.tracers[i].Visible = false end)
     end
+end
+
+----------------------------------------------------------------
+-- ARROWS (off-screen indicators): for the nearest 8 entities whose boxes
+-- are off-screen, draw a triangle at the screen edge pointing toward them,
+-- colored by the entity color. Triangles are pooled, created on demand.
+----------------------------------------------------------------
+do
+    local arrowPool = {}
+    track(RunService.RenderStepped:Connect(function()
+        local show = EZ.Flags.ESPArrows ~= false
+        local cam = workspace.CurrentCamera
+        if not (show and cam) then
+            for _, t in ipairs(arrowPool) do
+                if t.Visible then t.Visible = false end
+            end
+            return
+        end
+        local vp = cam.ViewportSize
+        local cx, cy = vp.X / 2, vp.Y / 2
+        local edge = math.min(vp.X, vp.Y) / 2 - 46
+        local list = {}
+        for _, entry in pairs(ESPState.entries) do
+            if entry.kind ~= "drop" and entry.root and entry.root.Parent then
+                local dc = entry._dc
+                if not (dc and dc.on) then
+                    local pos = entry.root.Position
+                    local v = cam:WorldToViewportPoint(pos)
+                    if v.Z > 0 then
+                        local dx, dy = v.X - cx, v.Y - cy
+                        local dist = math.sqrt(dx * dx + dy * dy)
+                        if dist > 70 then
+                            list[#list + 1] = { dx = dx / dist, dy = dy / dist, dist = dist,
+                                col = ESP_KINDS[entry.kind].color }
+                        end
+                    end
+                end
+            end
+        end
+        table.sort(list, function(a, b) return a.dist < b.dist end)
+        for i = 1, 8 do
+            local e = list[i]
+            if not e then
+                local t = arrowPool[i]
+                if t and t.Visible then t.Visible = false end
+            else
+                local t = arrowPool[i]
+                if not t then
+                    t = drawing.new("Triangle")
+                    t.Filled = true
+                    t.Transparency = 0.75
+                    t.Thickness = 1
+                    t.Visible = false
+                    arrowPool[i] = t
+                end
+                local tipX, tipY = cx + e.dx * edge, cy + e.dy * edge
+                local baseX, baseY = tipX - e.dx * 14, tipY - e.dy * 14
+                local perpX, perpY = -e.dy, e.dx
+                t.PointA = Vector2.new(tipX, tipY)
+                t.PointB = Vector2.new(baseX + perpX * 8, baseY + perpY * 8)
+                t.PointC = Vector2.new(baseX - perpX * 8, baseY - perpY * 8)
+                t.Color = e.col
+                t.Visible = true
+            end
+        end
+    end))
 end
 
 -- ESP UI
@@ -8612,6 +8931,7 @@ for _, pair in {
     { "TrashDropTagged", true }, { "TrashScanEvery", 2 },
     { "DrillEnable", false }, { "AutoRepairAll", true }, { "ArmorSwap", true }, { "ArmorSwapPct", 20 },
     { "AutoTPHP", 30 },
+    { "AutoArmor", true },
     { "FarmBots", true }, { "FarmMobs", true }, { "FarmLoot", true },
     { "FarmLootTier", "high" }, { "FarmThreatMax", 40 },
     { "FarmDmgWindow", 30 }, { "FarmRetreatSec", 4 }, { "FarmMultiPlayers", 2 },
@@ -8767,6 +9087,8 @@ local function destroy()
     Eat.state = "idle"
     eatRestore()
     setNoEatSlow(false)
+    -- FreeLook: unbind the camera override
+    pcall(function() RunService:UnbindFromRenderStep("LS_FreeLook") end)
     -- restore the environment patches (Fullbright / Clear Water / Time)
     if envSaved then
         Lighting.Brightness = envSaved.brightness
