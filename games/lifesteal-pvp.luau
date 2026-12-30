@@ -3103,6 +3103,28 @@ secAim:AddSlider("AimAssistRange", {
     Tooltip = "How far the assist looks for a target to coax toward. Independent of the aura's range — aiming at someone 12 studs away is fine, the assist only steers, it never swings.",
 })
 local secVelocity = TabCombat:AddSection("Velocity")
+local JumpReset = { lastHitAt = 0, lastInterval = 0, lastAttacker = nil }
+track(RunService.Heartbeat:Connect(function()
+    -- JUMP RESET: when the last attacker is in reach and their next hit is
+    -- due (the measured cadence), fire the jump — if the server reduces
+    -- knockback on airborne victims this halves the KB taken.
+    if EZ.Flags.JumpReset == false then return end
+    local jr = JumpReset
+    if not (jr.lastAttacker and jr.lastAttacker.Parent and jr.lastInterval and jr.lastInterval > 0.4) then return end
+    local now = os.clock()
+    local since = now - jr.lastHitAt
+    if since < jr.lastInterval * 0.85 or since > jr.lastInterval * 1.3 then return end
+    if math.random(1, 100) > math.clamp(tonumber(EZ.Flags.JumpResetChance) or 50, 0, 100) then return end
+    local myHrp = lp.Character and lp.Character:FindFirstChild("HumanoidRootPart")
+    local theirHrp = jr.lastAttacker:FindFirstChild("HumanoidRootPart")
+    if not (myHrp and theirHrp) then return end
+    if (theirHrp.Position - myHrp.Position).Magnitude > 12 then return end
+    local hum = lp.Character and lp.Character:FindFirstChildOfClass("Humanoid")
+    if hum and hum.Health > 0 then
+        Movement.jumpHeld = true
+        task.delay(0.25, function() Movement.jumpHeld = false end)
+    end
+end))
 secVelocity:AddToggle("Velocity", {
     Text = "Velocity (reduce knockback taken)",
     Default = false,
@@ -3117,6 +3139,26 @@ secVelocity:AddSlider("VelocityVertical", {
     Text = "Vertical keep",
     Min = 0, Max = 100, Default = 100, Increment = 5, Suffix = "%",
     Tooltip = "How much of the Y knockback you keep (reducing it kills the pop-up on hits).",
+})
+secVelocity:AddToggle("WTap", {
+    Text = "WTap (sprint-claim knockback)",
+    Default = false,
+    Tooltip = "For a % of swings the payload claims SPRINTING instead of the crit claim (a sprint hit can't crit). In Minecraft the sprint hit adds knockback — here it only does anything if the server scales KB by the sprint claim. UNVERIFIED — the swing also loses its crit, so test before committing.",
+})
+secVelocity:AddSlider("WTapChance", {
+    Text = "WTap chance",
+    Min = 0, Max = 100, Default = 25, Increment = 5, Suffix = "%",
+    Tooltip = "How many swings use the sprint claim instead of the crit claim.",
+})
+secVelocity:AddToggle("JumpReset", {
+    Text = "JumpReset (jump before being hit)",
+    Default = false,
+    Tooltip = "Jumps right before the enemy's next hit lands — if the server reduces knockback on airborne victims, this halves the KB taken. Tracks the last attacker's hit cadence from the Hurt history and jumps just before the next expected hit. UNVERIFIED.",
+})
+secVelocity:AddSlider("JumpResetChance", {
+    Text = "JumpReset chance",
+    Min = 0, Max = 100, Default = 50, Increment = 5, Suffix = "%",
+    Tooltip = "The chance the jump fires when a hit is expected.",
 })
 
 ----------------------------------------------------------------
@@ -4003,6 +4045,15 @@ local function auraFire(target)
     local aim = tPos - cam.CFrame.Position
     local look = target.look
     if aim.Magnitude > 0.001 then look = aim.Unit end
+    -- WTap: claim sprinting for a % of swings (in Minecraft the sprint hit
+    -- adds knockback). The claim drops the crit claim for that swing — a
+    -- sprint hit can't crit. UNVERIFIED: only matters if the server scales
+    -- KB by the claimed sprint flag.
+    if EZ.Flags.WTap ~= false
+        and math.random(1, 100) <= math.clamp(tonumber(EZ.Flags.WTapChance) or 25, 0, 100) then
+        sprinting = true
+        state = nil
+    end
     Attack:FireServer(target.char, look, sprinting, false, {
         o = cam.CFrame.Position,
         t = tPos,
@@ -4370,6 +4421,66 @@ secWorldCam:AddToggle("FreeLook", {
     Default = false,
     Tooltip = "While holding LeftAlt: your camera becomes a free mouse orbit and your movement CONTINUES in the direction it was going (the movement sim's yaw is frozen at the press-time value and re-applied every frame, so the mouse can't steer you). Release LeftAlt to snap the camera back. Minecraft F5-style recon without stopping.",
 })
+secWorldCam:AddToggle("Freecam", {
+    Text = "Freecam (detached camera fly)",
+    Default = false,
+    Tooltip = "Detaches the camera: WASD flies it through walls, Space/LeftShift for up/down, mouse looks around. Your character stays put (anchored) — the server sees you standing still. Toggle off to return to your character.",
+})
+local Freecam = { on = false, pos = nil, yaw = 0, pitch = 0, lockedYaw = 0, lockedPitch = 0 }
+local function freecamSet(on)
+    local myHrp = lp.Character and lp.Character:FindFirstChild("HumanoidRootPart")
+    if on then
+        local cam = workspace.CurrentCamera
+        Freecam.pos = cam and cam.CFrame.Position
+        local okY, y = pcall(function() return CamFX.yaw() end)
+        Freecam.lockedYaw = (okY and typeof(y) == "number") and y or 0
+        Freecam.lockedPitch = 0
+        Freecam.yaw = Freecam.lockedYaw
+        Freecam.pitch = 0
+        if myHrp then myHrp.Anchored = true end
+        Freecam.on = true
+    else
+        Freecam.on = false
+        if myHrp then myHrp.Anchored = false end
+    end
+end
+do
+    local fcUIS = game:GetService("UserInputService")
+    pcall(function()
+        RunService:BindToRenderStep("LS_Freecam", Enum.RenderPriority.Camera.Value + 1, function()
+            if not Freecam.on then return end
+            local cam = workspace.CurrentCamera
+            if not cam then return end
+            cam.CFrame = CFrame.new(Freecam.pos) * CFrame.Angles(Freecam.pitch, Freecam.yaw, 0)
+        end)
+    end)
+    track(RunService.Heartbeat:Connect(function()
+        if not Freecam.on then return end
+        -- freeze the sim's yaw so the anchored character doesn't spin with
+        -- the mouse, then fly the camera with WASD
+        pcall(function() CamFX.setLook(Freecam.lockedYaw, Freecam.lockedPitch) end)
+        local basis = CFrame.Angles(Freecam.pitch, Freecam.yaw, 0)
+        local look, right = basis.LookVector, basis.RightVector
+        local move = Vector3.zero
+        if fcUIS:IsKeyDown(Enum.KeyCode.W) then move = move + look end
+        if fcUIS:IsKeyDown(Enum.KeyCode.S) then move = move - look end
+        if fcUIS:IsKeyDown(Enum.KeyCode.D) then move = move + right end
+        if fcUIS:IsKeyDown(Enum.KeyCode.A) then move = move - right end
+        if fcUIS:IsKeyDown(Enum.KeyCode.Space) then move = move + Vector3.new(0, 1, 0) end
+        if fcUIS:IsKeyDown(Enum.KeyCode.LeftShift) then move = move - Vector3.new(0, 1, 0) end
+        if move.Magnitude > 0 then
+            Freecam.pos = Freecam.pos + move.Unit * 42 * 0.016
+        end
+    end))
+    track(fcUIS.InputChanged:Connect(function(input)
+        if not Freecam.on then return end
+        if input.UserInputType == Enum.UserInputType.MouseMovement then
+            pcall(function() CamFX.setLook(Freecam.lockedYaw, Freecam.lockedPitch) end)
+            Freecam.yaw = Freecam.yaw - input.Delta.X * 0.25
+            Freecam.pitch = math.clamp(Freecam.pitch - input.Delta.Y * 0.25, -1.55, 1.55)
+        end
+    end))
+end
 
 ----------------------------------------------------------------
 -- FREELOOK engine: (1) a Heartbeat re-applies the locked yaw/pitch to
@@ -6258,6 +6369,73 @@ local function espTracersFrame()
 end
 
 ----------------------------------------------------------------
+-- RADAR (minimap): a circle in the top-right corner with a dot per
+-- entity in 250 studs (players red, bots orange, mobs purple). Up =
+-- north, right = east. 20 dots max, pooled.
+----------------------------------------------------------------
+do
+    local radarCircle, radarDots = nil, {}
+    track(RunService.RenderStepped:Connect(function()
+        local show = EZ.Flags.ESPRadar ~= false
+        local cam = workspace.CurrentCamera
+        local myHrp = lp.Character and lp.Character:FindFirstChild("HumanoidRootPart")
+        if not (show and cam and myHrp) then
+            if radarCircle and radarCircle.Visible then radarCircle.Visible = false end
+            for _, d in ipairs(radarDots) do
+                if d.Visible then d.Visible = false end
+            end
+            return
+        end
+        local vp = cam.ViewportSize
+        local rx, ry = vp.X - 92, 132
+        local range = 250
+        if not radarCircle then
+            radarCircle = drawing.new("Circle")
+            radarCircle.Thickness = 1
+            radarCircle.Radius = 74
+            radarCircle.Filled = false
+            radarCircle.NumSides = 32
+            radarCircle.Color = Color3.fromRGB(200, 200, 210)
+            radarCircle.Transparency = 0.55
+        end
+        radarCircle.Position = Vector2.new(rx, ry)
+        radarCircle.Visible = true
+        local dots = {}
+        for _, entry in pairs(ESPState.entries) do
+            if entry.kind ~= "drop" and entry.root and entry.root.Parent then
+                local off = entry.root.Position - myHrp.Position
+                local flat = Vector3.new(off.X, 0, off.Z)
+                local dist = flat.Magnitude
+                if dist < range then
+                    local ang = math.atan2(off.X, -off.Z)
+                    local r = (dist / range) * 70
+                    dots[#dots + 1] = { x = rx + math.sin(ang) * r, y = ry - math.cos(ang) * r,
+                        col = ESP_KINDS[entry.kind].color }
+                end
+            end
+        end
+        local n = math.min(20, #dots)
+        for i = 1, n do
+            local d = radarDots[i]
+            if not d then
+                d = drawing.new("FilledCircle")
+                d.Radius = 3
+                d.NumSides = 8
+                d.Filled = true
+                d.Visible = false
+                radarDots[i] = d
+            end
+            d.Position = Vector2.new(dots[i].x, dots[i].y)
+            d.Color = dots[i].col
+            d.Visible = true
+        end
+        for i = n + 1, #radarDots do
+            if radarDots[i].Visible then radarDots[i].Visible = false end
+        end
+    end))
+end
+
+----------------------------------------------------------------
 -- ARROWS (off-screen indicators): for the nearest 8 entities whose boxes
 -- are off-screen, draw a triangle at the screen edge pointing toward them,
 -- colored by the entity color. Triangles are pooled, created on demand.
@@ -6361,6 +6539,11 @@ secEspStyle:AddToggle("ESP3DBoxes", {
     Text = "3D boxes (wireframe cube)",
     Default = false,
     Tooltip = "Renders a 3D wireframe cube around each entity instead of the flat 2D box. 12 lines per entity — noticeably heavier on the renderer, off by default.",
+})
+secEspStyle:AddToggle("ESPRadar", {
+    Text = "Radar (top-right minimap)",
+    Default = false,
+    Tooltip = "A small minimap circle in the top-right corner: every entity in 250 studs is a colored dot (players red, bots orange, mobs purple). Up = north, right = east. 20 dots max.",
 })
 secEspStyle:AddSlider("ESPDistance", {
     Text = "Show within",
@@ -7571,6 +7754,14 @@ track(HurtR.OnClientEvent:Connect(function(char, dmg, _, kb, attacker, _, info)
     th.score = (th.score or 0) + d * w
     th.lastAt = now
     th.char = attacker
+    -- JUMP RESET tracking: the last attacker's hit cadence (their spacing)
+    if typeof(kb) == "Vector3" or true then
+        if not JumpReset.lastHitAt or now - JumpReset.lastHitAt > 0.3 then
+            JumpReset.lastInterval = now - (JumpReset.lastHitAt or now)
+        end
+        JumpReset.lastHitAt = now
+        JumpReset.lastAttacker = attacker
+    end
     if EZ.Flags.FarmLog then
         farmLog("info", string.format("hit by %s for %d (threat %.0f)", name, d, th.score or 0))
     end
@@ -8944,6 +9135,8 @@ for _, pair in {
     { "ESPArmorStatus", true }, { "ReachDisplay", true },
     { "TargetInfoCard", true }, { "TargetHUDPos", "1,-12,0,60" },
     { "Velocity", false }, { "VelocityHorizontal", 60 }, { "VelocityVertical", 100 },
+    { "WTap", false }, { "WTapChance", 25 }, { "JumpReset", false }, { "JumpResetChance", 50 },
+    { "ESPRadar", false },
     { "Fullbright", false }, { "ClearWater", false },
     { "TimeChanger", false }, { "TimeChangerTime", 14.5 }, { "NoHurtCam", false },
     { "AimAssistRange", 8.5 }, { "ArmorHUDPos", "0.5,0,1,-68" },
@@ -9089,6 +9282,8 @@ local function destroy()
     setNoEatSlow(false)
     -- FreeLook: unbind the camera override
     pcall(function() RunService:UnbindFromRenderStep("LS_FreeLook") end)
+    pcall(function() RunService:UnbindFromRenderStep("LS_Freecam") end)
+    if Freecam and Freecam.on then freecamSet(false) end
     -- restore the environment patches (Fullbright / Clear Water / Time)
     if envSaved then
         Lighting.Brightness = envSaved.brightness
