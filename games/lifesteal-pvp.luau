@@ -4535,7 +4535,7 @@ do
         local vel = dir * speed
         for i = 1, 20 do
             if not trajLines[i] then
-                local line = drawing.new("Line")
+                local line = Drawing.new("Line")
                 line.Thickness = 1.5
                 line.Transparency = 0.8
                 line.Visible = false
@@ -6029,7 +6029,7 @@ local function espDrawFrame()
                 if not cube then
                     cube = {}
                     for i = 1, 12 do
-                        local line = drawing.new("Line")
+                        local line = Drawing.new("Line")
                         line.Thickness = 1.5
                         line.Transparency = 0.85
                         line.Visible = false
@@ -6352,7 +6352,7 @@ local function espTracersFrame()
     for i = 1, math.min(#want, 20) do
         local line = ESPState.tracers[i]
         if not line then
-            line = drawing.new("Line")
+            line = Drawing.new("Line")
             line.Thickness = 1.5
             line.Transparency = 0
             ESPState.tracers[i] = line
@@ -6390,7 +6390,7 @@ do
         local rx, ry = vp.X - 92, 132
         local range = 250
         if not radarCircle then
-            radarCircle = drawing.new("Circle")
+            radarCircle = Drawing.new("Circle")
             radarCircle.Thickness = 1
             radarCircle.Radius = 74
             radarCircle.Filled = false
@@ -6418,7 +6418,7 @@ do
         for i = 1, n do
             local d = radarDots[i]
             if not d then
-                d = drawing.new("FilledCircle")
+                d = Drawing.new("FilledCircle")
                 d.Radius = 3
                 d.NumSides = 8
                 d.Filled = true
@@ -6481,7 +6481,7 @@ do
             else
                 local t = arrowPool[i]
                 if not t then
-                    t = drawing.new("Triangle")
+                    t = Drawing.new("Triangle")
                     t.Filled = true
                     t.Transparency = 0.75
                     t.Thickness = 1
@@ -9136,7 +9136,7 @@ for _, pair in {
     { "TargetInfoCard", true }, { "TargetHUDPos", "1,-12,0,60" },
     { "Velocity", false }, { "VelocityHorizontal", 60 }, { "VelocityVertical", 100 },
     { "WTap", false }, { "WTapChance", 25 }, { "JumpReset", false }, { "JumpResetChance", 50 },
-    { "ESPRadar", false },
+    { "ESPRadar", false }, { "ESP3DBoxes", false }, { "ESPPlayerColor", "Default" }, { "ESPArrows", false }, { "Trajectories", true },
     { "Fullbright", false }, { "ClearWater", false },
     { "TimeChanger", false }, { "TimeChangerTime", 14.5 }, { "NoHurtCam", false },
     { "AimAssistRange", 8.5 }, { "ArmorHUDPos", "0.5,0,1,-68" },
