@@ -136,579 +136,6 @@ local HitConfirm = VLRemotes and find(VLRemotes, "HitConfirm", 5)
 local EatStartR = VLRemotes and find(VLRemotes, "EatStart", 5)
 local EatFinishR = VLRemotes and find(VLRemotes, "EatFinish", 5)
 local EatCancelR = VLRemotes and find(VLRemotes, "EatCancel", 5)
-----------------------------------------------------------------
--- Auto Trash engine v2 - re-integrated from
--- "Downloads/Roblox Script Projects/LifeSteal PVP/auto-trash.luau"
--- (2026-12-22 rewrite: the ticked junk list is the ONLY decision -
--- no whitelist mode, no auto-junk, no rarity floor, no enchanted
--- keep, no shield strip. Bin true-delete when calm; waits out the
--- combat tag instead of dropping. Bulk guard now syncs the UI
--- toggle. Mechanics re-verified live 2026-12-22, see the source
--- file header for the full inventory/trash mechanics doc.)
--- Service locals, find and VL above are the module's own.
--- Do not edit the logic here - edit the source file and re-integrate.
-----------------------------------------------------------------
-----------------------------------------------------------------
--- Engine
-----------------------------------------------------------------
-
--- replace a previous load of this engine (crashed or superseded)
-if getgenv().__LS_AUTOTRASH_LOADED then
-    pcall(function() getgenv().__LS_AUTOTRASH_DESTROY() end)
-end
-
-local Net, Items, State
-if VL then
-    pcall(function() Net = require(VL.Shared.Net) end)
-    pcall(function() Items = require(VL.Config.Items) end)
-end
-pcall(function() State = require(lp.PlayerScripts.VLClient.Modules.State) end)
-
-local MenuCommand = Net and Net.get and Net.get("MenuCommand")
-local BinOpen = Net and Net.get and Net.get("BinOpen")
-local BinQuick = Net and Net.get and Net.get("BinQuick")
-local BinClose = Net and Net.get and Net.get("BinClose")
-local InvSync = Net and Net.get and Net.get("InvSync")
-
-local Trash = {
-    Config = {
-        Enabled = false,
-        DropWhileTagged = true, -- user rule: in combat the bin is locked, throw junk on the ground
-        ScanEvery = 2,          -- fallback full-scan cadence (the event feed is primary)
-        MaxPerSweep = 40,       -- bin deletes per disposal (a full bag needs ~27)
-        DropCap = 12,           -- ground drops per disposal (loot scatter cap)
-        IncludeHotbar = false,
-        MinHealthPct = 0,       -- bin mode has no window; HP gate off by default
-        BulkGuardMax = 40,      -- verified disposals/60s backstop (0 = off)
-        KeepEnchanted = true,   -- enchanted items are NEVER auto-trashed while on
-        JunkIds = { cobble = true },
-        JunkCategories = {},
-    },
-    Stats = {
-        swept = 0, trashed = 0, fired = 0, denied = 0, aborts = 0,
-        combatDrops = 0, events = 0, instant = 0,
-        lastSweep = "-", lastError = "",
-        items = {},           -- [itemId] = lifetime count disposed
-        recentlyDropped = {}, -- [itemId] = os.clock() of the last drop (re-drop skip)
-    },
-    Queue = {},  -- [slot] = os.clock() when the junk arrived (event feed)
-    OnEvent = nil,
-    _uiSync = nil,
-    _loop = nil,
-    _conn = nil,
-}
-
-local function combatTagged()
-    local now = workspace:GetServerTimeNow()
-    local t1 = lp:GetAttribute("CombatUntil")
-    if type(t1) == "number" and t1 > now then return true end
-    local char = lp.Character
-    local t2 = char and char:GetAttribute("CombatUntil")
-    return type(t2) == "number" and t2 > now
-end
-
-local function healthPct()
-    local char = lp.Character
-    local hum = char and char:FindFirstChildOfClass("Humanoid")
-    if not hum then return 100 end
-    return hum.Health / math.max(1, hum.MaxHealth) * 100
-end
-
-local function eatingNow()
-    local char = lp.Character
-    if char and char:GetAttribute("Eating") then return true end
-    return false
-end
-
--- THE decision. Ticked id or ticked category = junk. Enchanted items are
--- kept while KeepEnchanted is on (user rule: enchanted = keep). noDrop and
--- unknown defs are hard-kept (starter kit safety).
-local function junkReason(entry, def)
-    if not (entry and def) then return nil end
-    if def.noDrop then return nil end
-    if Trash.Config.KeepEnchanted ~= false and entry.e and next(entry.e) ~= nil then
-        return nil
-    end
-    if Trash.Config.JunkIds and Trash.Config.JunkIds[entry.i] then return "id" end
-    if Trash.Config.JunkCategories and def.category
-        and Trash.Config.JunkCategories[def.category] then
-        return "category"
-    end
-    return nil
-end
-
-function Trash.ItemName(id)
-    local def = Items and Items.Defs and Items.Defs[id]
-    return (def and def.name) or id
-end
-
-local LabelToId
-local function labelMap()
-    if not LabelToId and Items and Items.Defs then
-        LabelToId = {}
-        for id, def in pairs(Items.Defs) do
-            LabelToId[def.name or id] = id
-        end
-    end
-    return LabelToId
-end
-
-function Trash.IdFromLabel(label)
-    local m = labelMap()
-    if m and m[label] then return m[label] end
-    if Items and Items.Defs and Items.Defs[label] then return label end
-    return nil
-end
-
-function Trash.LabelsToIds(selection)
-    local out = {}
-    if type(selection) ~= "table" then return out end
-    for label in pairs(selection) do
-        local id = type(label) == "string" and Trash.IdFromLabel(label) or nil
-        if id then out[id] = true end
-    end
-    return out
-end
-
-function Trash.AllItemOptions()
-    local out = {}
-    if Items and Items.Defs then
-        for id, def in pairs(Items.Defs) do out[#out + 1] = def.name or id end
-        table.sort(out)
-    end
-    return out
-end
-
-function Trash.BagOptions()
-    local seen, out = {}, {}
-    if State and State.inv then
-        for slot = 1, 36 do
-            local e = State.inv[slot]
-            if e and type(e.i) == "string" and not seen[e.i] then
-                seen[e.i] = true
-                out[#out + 1] = e.i
-            end
-        end
-        table.sort(out)
-    end
-    return out
-end
-
-function Trash.Preview()
-    local out = {}
-    if not (State and Items) then return out end
-    local first = Trash.Config.IncludeHotbar and 1 or 10
-    for slot = first, 36 do -- armor 37+ and offhand are never listed
-        local e = State.inv[slot]
-        if e and type(e.i) == "string" then
-            local why = junkReason(e, Items.Defs[e.i])
-            if why then
-                out[#out + 1] = {
-                    slot = slot, id = e.i, n = tonumber(e.n) or 1,
-                    name = Trash.ItemName(e.i), why = why,
-                }
-            end
-        end
-    end
-    return out
-end
-
-----------------------------------------------------------------
--- Bin session: invisible (no window ever renders)
-----------------------------------------------------------------
-local Suppressed = {}
-
-local function suppressBinOpenUI()
-    if type(getconnections) ~= "function" or not BinOpen then return end
-    local ok, conns = pcall(getconnections, BinOpen.OnClientEvent)
-    if not ok or type(conns) ~= "table" then return end
-    for _, c in ipairs(conns) do
-        local enabled = false
-        pcall(function() enabled = c.Enabled == true end)
-        if enabled then
-            pcall(function() c:Disable() end)
-            Suppressed[#Suppressed + 1] = c
-        end
-    end
-end
-
-function Trash.ForceRestore()
-    for _, c in ipairs(Suppressed) do
-        pcall(function() c:Enable() end)
-    end
-    Suppressed = {}
-end
-
--- Opens a suppressed bin session. Returns session table (finish/closed) or
--- nil + err. Every failure path closes the session and restores the UI.
-local function openBinSession()
-    if not (MenuCommand and BinOpen and BinQuick and BinClose) then
-        return nil, "remotes missing"
-    end
-    -- stale-session recovery vs manual-bin respect: if State.bin.open is
-    -- true, close ONCE and re-check. If it clears, it was a stale mirror of
-    -- a server force-closed session; if it stays open, a REAL session is
-    -- live (probably the user's own manual bin) - never force-close that.
-    if State and State.bin and State.bin.open then
-        pcall(function() BinClose:FireServer() end)
-        local tStale = os.clock()
-        while State and State.bin and State.bin.open and os.clock() - tStale < 1 do
-            task.wait(0.1)
-        end
-        if State and State.bin and State.bin.open then
-            return nil, "a bin session is already open (manual bin?)"
-        end
-    end
-
-    suppressBinOpenUI()
-
-    local sessionPayload, closedByServer = nil, false
-    local probeConn = BinOpen.OnClientEvent:Connect(function(payload)
-        if type(payload) == "table" then sessionPayload = payload end
-    end)
-    local closeConn = BinClose.OnClientEvent:Connect(function()
-        closedByServer = true
-    end)
-
-    -- the invoke runs DETACHED: a RemoteFunction that never replies (server
-    -- lag spike) would otherwise hang the sweep loop forever on this yield
-    -- (2026-12-22: the whole loop was found suspended exactly here). The
-    -- session state comes from the BinOpen event below, not from the return.
-    task.spawn(function()
-        pcall(function() MenuCommand:InvokeServer("bin") end)
-    end)
-    local t0 = os.clock()
-    while sessionPayload == nil and not closedByServer and os.clock() - t0 < 8 do
-        if combatTagged() then closedByServer = true end
-        -- lag: our BinOpen probe may miss the event while the session is
-        -- real - the State module's own mirror is the truth
-        if State and State.bin and State.bin.open then sessionPayload = sessionPayload or {} end
-        task.wait(0.1)
-    end
-
-    if sessionPayload == nil then
-        pcall(function() probeConn:Disconnect() end)
-        pcall(function() closeConn:Disconnect() end)
-        pcall(function() BinClose:FireServer() end)
-        Trash.ForceRestore()
-        return nil, closedByServer and "bin refused (combat?)" or "bin did not open"
-    end
-
-    return {
-        closed = function() return closedByServer end,
-        finish = function()
-            pcall(function() probeConn:Disconnect() end)
-            pcall(function() closeConn:Disconnect() end)
-            if not closedByServer then
-                pcall(function() BinClose:FireServer() end)
-            end
-            Trash.ForceRestore()
-        end,
-    }
-end
-
-local function sweepSlotList(list, modeOverride)
-    -- bin = BinQuick true delete (needs a session); drop = State.drop
-    local mode = modeOverride or "bin"
-    local useBin = mode ~= "drop"
-    if not useBin and not (State and State.drop) then
-        return false, "drop mode unavailable (State missing)", 0, 0
-    end
-
-    local session = nil
-    if useBin then
-        local err
-        session, err = openBinSession()
-        if not session then return false, err, 0, 0 end
-    end
-
-    local cap = useBin and (tonumber(Trash.Config.MaxPerSweep) or 40)
-        or (tonumber(Trash.Config.DropCap) or 12)
-
-    -- burst firing: fire the whole list with tiny spacing, then ONE
-    -- reconcile window counts what the server actually accepted. Refused
-    -- stacks stay in the bag and the next feed/scan re-throws them.
-    local trashed, attempted = 0, 0
-    local spacing = useBin and 0.12 or 0.1
-    local fired = {}
-    for _, j in ipairs(list) do
-        if attempted >= cap then break end
-        if useBin and (session.closed() or combatTagged()) then
-            Trash.Stats.aborts = Trash.Stats.aborts + 1
-            break
-        end
-        local entry = State and State.inv and State.inv[j.slot]
-        if entry and entry.i == j.id then
-            if not useBin then
-                -- drop boomerang: the server re-picks your own drops up
-                -- while you stand still; re-drop what came home after a
-                -- short skip (10 s - the user wants the bag EMPTY of junk)
-                local lastDrop = Trash.Stats.recentlyDropped[j.id]
-                if lastDrop and os.clock() - lastDrop < 10 then
-                    continue
-                end
-            end
-            attempted = attempted + 1
-            if useBin then
-                pcall(function() BinQuick:FireServer(j.slot, true) end)
-            else
-                pcall(function() State.drop(j.slot, tonumber(j.n) or 1) end)
-                Trash.Stats.recentlyDropped[j.id] = os.clock()
-            end
-            fired[#fired + 1] = { slot = j.slot, id = j.id, n = tonumber(j.n) or 1 }
-            Trash.Stats.fired = Trash.Stats.fired + 1
-            task.wait(spacing)
-        end
-    end
-
-    local t1 = os.clock()
-    while os.clock() - t1 < 0.9 do
-        task.wait(0.1)
-        local allGone = true
-        for _, f in ipairs(fired) do
-            local e2 = State and State.inv and State.inv[f.slot]
-            if e2 and e2.i == f.id then allGone = false end
-        end
-        if allGone then break end
-    end
-    for _, f in ipairs(fired) do
-        local e2 = State and State.inv and State.inv[f.slot]
-        if not e2 or e2.i ~= f.id then
-            trashed = trashed + 1
-            Trash.Stats.items[f.id] = (Trash.Stats.items[f.id] or 0) + f.n
-        else
-            Trash.Stats.denied = Trash.Stats.denied + 1
-        end
-    end
-
-    if session then
-        session.finish()
-    end
-    Trash.Stats.trashed = Trash.Stats.trashed + trashed
-    return trashed > 0, string.format("%d %s (%d attempted)", trashed,
-        mode == "drop" and "dropped" or "trashed", attempted), trashed, attempted
-end
-
--- deduped event reporting: idle gates log once per state change, not every
--- scan (the activity log stays readable)
-local function report(ok, msg)
-    if ok then
-        Trash._lastWarn = nil
-        if Trash.OnEvent then pcall(Trash.OnEvent, "sweep", msg) end
-        return true, msg
-    end
-    if msg == Trash._lastWarn then return false, msg end
-    Trash._lastWarn = msg
-    if Trash.OnEvent then pcall(Trash.OnEvent, "warn", msg) end
-    return false, msg
-end
-
--- Shared disposal path for both the event feed and the full scan: mode
--- selection (bin when calm, drop when tagged if allowed), gates, bulk guard.
-function Trash.runDisposal(list)
-    local tagged = combatTagged()
-    local mode = "bin"
-    if tagged then
-        if Trash.Config.DropWhileTagged and os.clock() >= (Trash.Config.CombatHoldUntil or 0) then
-            mode = "drop"
-            Trash.Stats.combatDrops = (Trash.Stats.combatDrops or 0) + 1
-        else
-            return report(false, "bin locked: combat-tagged - waiting for calm")
-        end
-    end
-    if eatingNow() then return report(false, "eating - sweep skipped") end
-    local hpFloor = tonumber(Trash.Config.MinHealthPct) or 0
-    if hpFloor > 0 and healthPct() < hpFloor then
-        return report(false, string.format("hp below %d%% - skipped", hpFloor))
-    end
-    local ok, msg, count, attempted = sweepSlotList(list, mode)
-    Trash.Stats.swept = Trash.Stats.swept + 1
-    Trash.Stats.lastSweep = msg
-    -- BULK CIRCUIT BREAKER: counts VERIFIED disposals only. When it trips,
-    -- the toggle checkbox is synced OFF via Trash._uiSync - the v1 bug was
-    -- the engine dying silently while the UI still showed "on".
-    if (tonumber(count) or 0) > 0 then
-        local bulkMax = tonumber(Trash.Config.BulkGuardMax) or 40
-        if bulkMax > 0 then
-            Trash.Stats.bulk = Trash.Stats.bulk or {}
-            local bw = Trash.Stats.bulk
-            local nowClock = os.clock()
-            for i = #bw, 1, -1 do
-                if nowClock - bw[i] > 60 then table.remove(bw, i) end
-            end
-            for _ = 1, count do bw[#bw + 1] = nowClock end
-            if #bw >= bulkMax then
-                Trash.Stats.bulk = {}
-                local guardMsg = string.format(
-                    "BULK GUARD: %d+ items disposed in 60s - auto trash STOPPED. Check the junk list, re-enable it in the Trash tab.",
-                    bulkMax)
-                if Trash.OnEvent then pcall(Trash.OnEvent, "warn", guardMsg) end
-                Trash.SetEnabled(false)
-                return false, guardMsg
-            end
-        end
-    end
-    -- combat-drop calibration: two consecutive all-denied tagged DROP
-    -- disposals (attempted > 0, nothing stayed gone) mean the server refuses
-    -- drops mid-combat - pause instead of spamming refused fires
-    if tagged and mode == "drop" then
-        if (tonumber(count) or 0) > 0 then
-            Trash._combatDropFails = 0
-        elseif (tonumber(attempted) or 0) > 0 then
-            Trash._combatDropFails = (Trash._combatDropFails or 0) + 1
-            if Trash._combatDropFails >= 2 then
-                Trash._combatDropFails = 0
-                Trash.Config.CombatHoldUntil = os.clock() + 60
-                if Trash.OnEvent then
-                    pcall(Trash.OnEvent, "warn",
-                        "server refuses drops while combat-tagged - pausing 60s")
-                end
-            end
-        end
-    end
-    return report(ok, msg)
-end
-
-function Trash.SweepOnce()
-    if not (State and Items) then return report(false, "State/Items missing") end
-    local junk = Trash.Preview()
-    if #junk == 0 then
-        return report(false, "nothing in the bag matches the junk list")
-    end
-    local tagged = combatTagged()
-    local cap = tagged and (tonumber(Trash.Config.DropCap) or 12)
-        or (tonumber(Trash.Config.MaxPerSweep) or 40)
-    if #junk > cap then
-        local trimmed = {}
-        for i = 1, cap do trimmed[i] = junk[i] end
-        junk = trimmed
-    end
-    return Trash.runDisposal(junk)
-end
-
-function Trash.SweepSlots(slots)
-    if type(slots) ~= "table" or #slots == 0 then return false, "no slots given" end
-    local list = {}
-    for _, s in ipairs(slots) do
-        local n = tonumber(s)
-        if n and n >= 1 and n <= 40 and math.floor(n) == n then
-            local e = State and State.inv and State.inv[n]
-            if e then
-                list[#list + 1] = { slot = n, id = e.i, n = tonumber(e.n) or 1 }
-            end
-        end
-    end
-    if #list == 0 then return false, "given slots are empty" end
-    local ok, msg = sweepSlotList(list)
-    Trash.Stats.lastSweep = msg
-    if Trash.OnEvent then pcall(Trash.OnEvent, ok and "sweep" or "warn", msg) end
-    return ok, msg
-end
-
-----------------------------------------------------------------
--- EVENT FEED: the game's own inventory change channel
--- InvSync fires (changes, clearAll, selected, ackSeq) where changes is
--- { [slotNumber] = entry or nil }. Every junk arrival is queued here
--- within ~0.1 s of the server knowing about it.
-----------------------------------------------------------------
-function Trash.OnInvSync(changes, clearAll)
-    if not Trash.Config.Enabled then return end
-    if type(changes) ~= "table" or not (State and Items) then return end
-    local first = Trash.Config.IncludeHotbar and 1 or 10
-    for slot, entry in pairs(changes) do
-        local s = tonumber(slot)
-        if s and s >= first and s <= 36 and type(entry) == "table" and type(entry.i) == "string" then
-            local def = Items.Defs[entry.i]
-            if junkReason(entry, def) then
-                if not Trash.Queue[s] then
-                    Trash.Queue[s] = os.clock()
-                    Trash.Stats.events = Trash.Stats.events + 1
-                end
-            end
-        end
-    end
-end
-if InvSync then
-    Trash._conn = InvSync.OnClientEvent:Connect(Trash.OnInvSync)
-end
-
-function Trash.SetEnabled(v)
-    v = (v == true)
-    -- idempotence is load-bearing: the EZ toggle's Set() ALWAYS fires its
-    -- callback (Library.lua toggle:Set has no silent flag), so _uiSync ->
-    -- Set -> Callback -> SetEnabled would recurse forever without this
-    -- early return (observed: C stack overflow, loop thread born suspended)
-    if Trash.Config.Enabled == v and (not v or Trash._loop) then return end
-    Trash.Config.Enabled = v
-    if Trash.OnEvent then
-        pcall(Trash.OnEvent, "state", Trash.Config.Enabled and "enabled" or "disabled")
-    end
-    if Trash._uiSync then pcall(Trash._uiSync, Trash.Config.Enabled) end
-    if Trash.Config.Enabled and not Trash._loop then
-        Trash._loop = task.spawn(function()
-            local lastScan = 0
-            while Trash.Config.Enabled do
-                Trash._loopBeat = os.clock() -- liveness probe for external checks
-                local didWork = false
-                -- 1) EVENT PATH: drain the junk queue (instant reaction)
-                if next(Trash.Queue) then
-                    local tagged = combatTagged()
-                    local canDispose = not tagged
-                        or (Trash.Config.DropWhileTagged == true
-                            and os.clock() >= (Trash.Config.CombatHoldUntil or 0))
-                    local oldest = math.huge
-                    for _, t in pairs(Trash.Queue) do
-                        if t < oldest then oldest = t end
-                    end
-                    if canDispose and os.clock() - oldest >= 0.4 then
-                        -- 0.4 s debounce: kill-loot bursts become ONE disposal
-                        local list = {}
-                        for slot in pairs(Trash.Queue) do
-                            Trash.Queue[slot] = nil
-                            local e = State and State.inv and State.inv[slot]
-                            if e and type(e.i) == "string" then
-                                local def = Items and Items.Defs[e.i]
-                                if junkReason(e, def) then
-                                    list[#list + 1] = {
-                                        slot = slot, id = e.i,
-                                        n = tonumber(e.n) or 1,
-                                        name = Trash.ItemName(e.i),
-                                    }
-                                end
-                            end
-                        end
-                        if #list > 0 then
-                            Trash.Stats.instant = Trash.Stats.instant + #list
-                            pcall(Trash.runDisposal, list)
-                            didWork = true
-                        end
-                    elseif not canDispose then
-                        -- tagged and drops not allowed: keep queued, flush
-                        -- the moment the tag clears (checked every 0.1 s)
-                        report(false, "bin locked: combat-tagged - waiting for calm")
-                    end
-                end
-                -- 2) FALLBACK: full scan every ScanEvery seconds
-                if not didWork
-                    and os.clock() - lastScan >= (tonumber(Trash.Config.ScanEvery) or 2) then
-                    lastScan = os.clock()
-                    pcall(Trash.SweepOnce)
-                end
-                task.wait(0.1)
-            end
-            Trash._loop = nil
-        end)
-    end
-end
-
-getgenv().__LS_AUTOTRASH_LOADED = true
-getgenv().__LS_AUTOTRASH = Trash
-getgenv().__LS_AUTOTRASH_DESTROY = function()
-    if Trash._conn then pcall(function() Trash._conn:Disconnect() end) end
-    pcall(function() Trash.SetEnabled(false) end)
-    pcall(function() Trash.ForceRestore() end)
-end
-
 -- Grid math: cell = floor((world - origin) / BlockSize). The origin and
 -- block size come from the game's own Game config so a map change cannot
 -- silently desync us; the fallbacks are the values live in the map today
@@ -751,6 +178,36 @@ local Movement
 pcall(function() Movement = require(lp.PlayerScripts.VLClient.Modules.Movement) end)
 local Viewmodel
 pcall(function() Viewmodel = require(lp.PlayerScripts.VLClient.Modules.Viewmodel) end)
+
+-- SHARED: the state table passed to the subsystem chunks (each chunk has
+-- its own Luau register budget — the main chunk is over the 200-local
+-- compiler limit on some executor builds). The chunks re-require their
+-- own game modules; this table carries what they cannot re-require.
+local SHARED = getgenv().__LS_SHARED or {}
+getgenv().__LS_SHARED = SHARED
+SHARED.EZ = EZ
+SHARED.lp = lp
+SHARED.Players = Players
+SHARED.State = State
+SHARED.Items = Items
+SHARED.Rules = Rules
+SHARED.Net = Net
+SHARED.VL = VL
+SHARED.VLRemotes = VLRemotes
+SHARED.HttpService = HttpService
+SHARED.log = log
+SHARED.track = track
+SHARED.running = function() return RUNNING end
+SHARED.UpgradesCfg = UpgradesCfg
+SHARED.CombatCfg = CombatCfg
+SHARED.game = game
+
+-- ECONOMY subsystem (Trash + Upgrades engines) loaded from its own chunk
+pcall(function()
+    local src = game:HttpGet("https://raw.githubusercontent.com/Beastaive22/EZ-UI-Library/main/games/_ls-econ.luau")
+    local fn = loadstring(src)
+    if fn then fn(SHARED) end
+end)
 -- Auto Eat needs the client's inventory state, the Use module's session flag
 -- and the item/hunger configs (same tables the game itself holds).
 local InvState
@@ -1102,223 +559,12 @@ if VL then
     pcall(function() Net = require(VL.Shared.Net) end)
     pcall(function() UpgradesCfg = require(VL.Config.Upgrades) end)
 end----------------------------------------------------------------
--- Engine (no UI beyond Upgrades.OnEvent)
-----------------------------------------------------------------
-if getgenv().__LS_UPGRADES_LOADED then
-    pcall(function() getgenv().__LS_UPGRADES_DESTROY() end)
-end
-
-
-local Upgrade = Net and Net.get and Net.get("Upgrade")
-
-local Upgrades = {
-    Config = {
-        Enabled = false,
-        Cooldown = 15,
-        Gap = 2.5,
-        VerifyTimeout = 6,
-        MaxPerPass = 20, -- hard purchase cap per pass ( runaway guard)
-        Order = nil,     -- defaults to UpgradesCfg.Order
-        Targets = { strength = 10, merchant = 8 },
-    },
-    Stats = {
-        bought = 0, spent = 0, passes = 0,
-        lastBuy = "-", lastError = "",
-    },
-    OnEvent = nil,
-    _loop = nil,
-}
-
-local function emit(kind, text)
-    if Upgrades.OnEvent then pcall(Upgrades.OnEvent, kind, text) end
-end
-
-function Upgrades.Points()
-    return tonumber(lp:GetAttribute("KillPoints")) or 0
-end
-
-function Upgrades.Levels()
-    local ok, t = pcall(function()
-        return HttpService:JSONDecode(lp:GetAttribute("Upgrades") or "{}")
-    end)
-    return (ok and type(t) == "table") and t or {}
-end
-
-function Upgrades.BranchLabel(id)
-    local def = UpgradesCfg and UpgradesCfg.Defs and UpgradesCfg.Defs[id]
-    if not def then return id end
-    local nice = { strength = "Strength", agility = "Agility", toughness = "Toughness",
-        vitality = "Vitality", merchant = "Merchant", smith = "Smith" }
-    local stat = { damage = "damage", speed = "speed", resistance = "damage resist",
-        regen = "HP regen", money = "kill money", repair = "repair cost" }
-    local pct = (tonumber(def.perLevel) or 0) * 100
-    local pstr = (pct == math.floor(pct)) and string.format("%d", pct) or string.format("%.1f", pct)
-    local sign = (def.effect == "repair") and "-" or "+"
-    return string.format("%s (%s%s%% %s per level)",
-        nice[id] or def.name or id, sign, pstr, stat[def.effect] or def.effect or "?")
-end
-
-local function branchOrder()
-    return Upgrades.Config.Order or (UpgradesCfg and UpgradesCfg.Order) or {}
-end
-
-local function fireOnce(id)
-    local guid
-    pcall(function() guid = HttpService:GenerateGUID(false) end)
-    local ok, res = false, nil
-    pcall(function() ok, res = Upgrade:InvokeServer(guid, id) end)
-    -- the reply is UNRELIABLE (nil after ~2 fast buys while still applying);
-    -- callers must verify via the attribute, never trust this return value
-    return ok and type(res) == "table" and res.ok == true
-end
-
--- Fire once, then watch the attribute. Never blind-retries.
--- Returns true if the level provably moved.
-local function buyOneVerified(id)
-    local before = (Upgrades.Levels()[id]) or 0
-    local pBefore = Upgrades.Points()
-    fireOnce(id)
-
-    local t0 = os.clock()
-    while os.clock() - t0 < (tonumber(Upgrades.Config.VerifyTimeout) or 6) do
-        task.wait(0.4)
-        if (Upgrades.Levels()[id] or 0) > before then return true end
-    end
-
-    local pNow = Upgrades.Points()
-    local lNow = (Upgrades.Levels()[id] or 0)
-    if pNow ~= pBefore or lNow > before then
-        -- server applied it; attribute may still be settling
-        local t2 = os.clock()
-        while os.clock() - t2 < (tonumber(Upgrades.Config.VerifyTimeout) or 6) do
-            task.wait(0.4)
-            if (Upgrades.Levels()[id] or 0) > before then return true end
-        end
-        return (Upgrades.Levels()[id] or 0) > before
-    end
-
-    -- provably nothing happened: exactly ONE guarded retry
-    task.wait(3)
-    fireOnce(id)
-    local t3 = os.clock()
-    while os.clock() - t3 < (tonumber(Upgrades.Config.VerifyTimeout) or 6) do
-        task.wait(0.4)
-        if (Upgrades.Levels()[id] or 0) > before then return true end
-    end
-    return (Upgrades.Levels()[id] or 0) > before
-end
-
-function Upgrades.Preview()
-    local out = {}
-    local lv = Upgrades.Levels()
-    local points = Upgrades.Points()
-    for _, id in ipairs(branchOrder()) do
-        local target = tonumber(Upgrades.Config.Targets[id]) or 0
-        local level = tonumber(lv[id]) or 0
-        local nextCost, blocked = nil, ""
-        if target > level then
-            local reqOk, reqId, reqLvl = true, nil, nil
-            if Rules and Rules.upgradeRequirements then
-                reqOk, reqId, reqLvl = Rules.upgradeRequirements(lv, id)
-            end
-            if not reqOk then
-                blocked = string.format("requires %s lvl %s", tostring(reqId), tostring(reqLvl))
-            elseif Rules and Rules.upgradeCost then
-                nextCost = Rules.upgradeCost(id, level + 1)
-                if points < nextCost then
-                    blocked = string.format("need %d more pts", nextCost - points)
-                end
-            end
-        end
-        out[#out + 1] = {
-            id = id, label = Upgrades.BranchLabel(id),
-            level = level, target = target,
-            nextCost = nextCost, blocked = blocked,
-        }
-    end
-    return out
-end
-
-function Upgrades.PassOnce()
-    if not (Upgrade and Rules and UpgradesCfg) then
-        return false, "remotes/config missing"
-    end
-    local lv = Upgrades.Levels()
-    local bought, spent, passes = 0, 0, 0
-    local cap = tonumber(Upgrades.Config.MaxPerPass) or 20
-
-    for _, id in ipairs(branchOrder()) do
-        local target = tonumber(Upgrades.Config.Targets[id]) or 0
-        while (tonumber(lv[id]) or 0) < target and passes < cap do
-            local lvl = (tonumber(lv[id]) or 0) + 1
-            local reqOk, reqId, reqLvl = true, nil, nil
-            if Rules.upgradeRequirements then
-                reqOk, reqId, reqLvl = Rules.upgradeRequirements(lv, id)
-            end
-            if not reqOk then
-                break -- branch blocked by requirement; other branches continue
-            end
-            local cost = Rules.upgradeCost(id, lvl)
-            if Upgrades.Points() < cost then
-                break -- out of points for this branch
-            end
-
-            if buyOneVerified(id) then
-                lv = Upgrades.Levels()
-                bought = bought + 1
-                spent = spent + cost
-                passes = passes + 1
-                Upgrades.Stats.bought = bought
-                Upgrades.Stats.spent = spent
-                Upgrades.Stats.lastBuy = string.format("%s lvl %d (%d pts)", id, lvl, cost)
-                emit("buy", string.format("%s -> lvl %d (-%d pts)", id, lvl, cost))
-                task.wait(math.max(tonumber(Upgrades.Config.Gap) or 2.5, 1))
-            else
-                Upgrades.Stats.lastError = string.format("%s lvl %d did not verify", id, lvl)
-                emit("warn", Upgrades.Stats.lastError)
-                break -- stuck: stop this branch, try the next
-            end
-        end
-    end
-
-    Upgrades.Stats.passes = Upgrades.Stats.passes + 1
-    if bought == 0 then
-        return false, "nothing affordable / all targets met"
-    end
-    return true, string.format("%d bought, %d pts spent, %d left", bought, spent, Upgrades.Points())
-end
-
-function Upgrades.SetEnabled(v)
-    Upgrades.Config.Enabled = v == true
-    emit("state", Upgrades.Config.Enabled and "enabled" or "disabled")
-    if Upgrades.Config.Enabled and not Upgrades._loop then
-        Upgrades._loop = task.spawn(function()
-            while Upgrades.Config.Enabled do
-                local okPass, msg = pcall(Upgrades.PassOnce)
-                if not okPass then
-                    Upgrades.Stats.lastError = tostring(msg)
-                    emit("warn", msg)
-                elseif msg ~= "nothing affordable / all targets met" then
-                    emit("sweep", msg)
-                end
-                local left = math.max(tonumber(Upgrades.Config.Cooldown) or 15, 5)
-                while left > 0 and Upgrades.Config.Enabled do
-                    local step = math.min(left, 0.5)
-                    task.wait(step)
-                    left = left - step
-                end
-            end
-            Upgrades._loop = nil
-        end)
-    end
-end
-
-getgenv().__LS_UPGRADES_LOADED = true
-getgenv().__LS_UPGRADES = Upgrades
-getgenv().__LS_UPGRADES_DESTROY = function()
-    pcall(function() Upgrades.SetEnabled(false) end)
-end
-
+-- ECONOMY subsystem (Trash + Upgrades engines) loaded from its own chunk
+pcall(function()
+    local src = game:HttpGet("https://raw.githubusercontent.com/Beastaive22/EZ-UI-Library/main/games/_ls-econ.luau")
+    local fn = loadstring(src)
+    if fn then fn(SHARED) end
+end)
 
 ----------------------------------------------------------------
 -- State
@@ -2848,7 +2094,7 @@ log:Info("LifeSteal Mine Aura loaded")
 -- gates itself (a repeated warn only logs on state change), so no extra
 -- filtering is needed here beyond the noise gate below.
 local TrashNote, TrashNoteAt = "-", 0
-Trash.OnEvent = function(kind, text)
+getgenv().__LS_AUTOTRASH.OnEvent = function(kind, text)
     text = tostring(text)
     if kind == "warn" then
         TrashNote, TrashNoteAt = text, os.clock()
@@ -2866,8 +2112,8 @@ end
 -- sweeps while an eat swap is out or an eat cycle is running; the swap
 -- restores within ~2 s and the loop retries on the next scan.
 do
-    local origSweep = Trash.SweepOnce
-    Trash.SweepOnce = function()
+    local origSweep = getgenv().__LS_AUTOTRASH.SweepOnce
+    getgenv().__LS_AUTOTRASH.SweepOnce = function()
         if Eat.swappedFrom ~= nil or Eat.state ~= "idle" then
             return false, "eat swap in progress - sweep skipped"
         end
@@ -2877,7 +2123,7 @@ end
 
 -- Auto Upgrades event feed -> the activity log (the loop already suppresses
 -- its idle "nothing affordable" message, so no extra filtering here)
-Upgrades.OnEvent = function(kind, text)
+getgenv().__LS_UPGRADES.OnEvent = function(kind, text)
     if kind == "warn" then
         log:Warn("Upgrades: " .. tostring(text))
     else
@@ -3341,15 +2587,15 @@ trashHandle = secTrash:AddToggle("TrashEnable", {
     Callback = function(v)
         -- reentrancy guard: EZ's toggle Set() always fires this callback,
         -- including programmatic sets from the engine's own UI sync
-        if Trash._syncingUI then return end
-        Trash.SetEnabled(v)
+        if getgenv().__LS_AUTOTRASH._syncingUI then return end
+        getgenv().__LS_AUTOTRASH.SetEnabled(v)
     end,
 })
 secTrash:AddButton({
     Text = "Trash once now",
     Tooltip = "One pass right now (same safety gates).",
     Callback = function()
-        local ok, msg = Trash.SweepOnce()
+        local ok, msg = getgenv().__LS_AUTOTRASH.SweepOnce()
         if log then
             if ok then log:Info("Trash: " .. msg) else log:Warn("Trash: " .. msg) end
         end
@@ -3360,7 +2606,7 @@ secTrash:AddButton({
     Tooltip = "Lists exactly what a pass would delete with the current junk list.",
     Callback = function()
         local n = 0
-        for _, j in ipairs(Trash.Preview()) do
+        for _, j in ipairs(getgenv().__LS_AUTOTRASH.Preview()) do
             n = n + 1
             if log then log:Info(string.format("Trash: would delete slot %d - %s x%d", j.slot, j.name, j.n)) end
         end
@@ -3371,17 +2617,17 @@ secTrash:AddSlider("TrashScanEvery", {
     Text = "Scan bag every",
     Min = 1, Max = 30, Default = 2, Increment = 1, Suffix = "s",
     Tooltip = "How often the bag is scanned and the junk list flushed. 2 s default.",
-    Callback = function(v) Trash.Config.ScanEvery = v end,
+    Callback = function(v) getgenv().__LS_AUTOTRASH.Config.ScanEvery = v end,
 })
 
 local secRules = TabEconomy:AddSection("Junk rules")
 secRules:AddDropdown("TrashJunkIds", {
     Text = "Junk items (always delete)",
     Multi = true, Searchable = true, AllowEmptySelection = true,
-    Values = Trash.AllItemOptions(),
+    Values = getgenv().__LS_AUTOTRASH.AllItemOptions(),
     Default = { Cobblestone = true },
     Tooltip = "THE junk list. Every item ticked here is deleted on sight, every scan - with one protection: ENCHANTED items are never touched while 'Never trash enchanted items' is on (your standing rule: enchanted = keep, plain dupes = trash). Steak is the auto-eat food supply - only tick it if you really want it deleted too.",
-    Callback = function(t) Trash.Config.JunkIds = Trash.LabelsToIds(t) end,
+    Callback = function(t) getgenv().__LS_AUTOTRASH.Config.JunkIds = getgenv().__LS_AUTOTRASH.LabelsToIds(t) end,
 })
 secRules:AddDropdown("TrashCats", {
     Text = "Junk categories",
@@ -3389,37 +2635,37 @@ secRules:AddDropdown("TrashCats", {
     Values = { "block", "misc", "food", "tool", "weapon", "book" },
     Default = {},
     Tooltip = "Whole categories (Items.Defs category field) - same tick-means-delete rule.",
-    Callback = function(t) Trash.Config.JunkCategories = t end,
+    Callback = function(t) getgenv().__LS_AUTOTRASH.Config.JunkCategories = t end,
 })
 secRules:AddToggle("TrashKeepEnchanted", {
     Text = "Never trash enchanted items",
     Default = true,
     Tooltip = "ON (your rule): anything with enchants is NEVER deleted, even if its id is ticked in the junk list - only plain (unenchanted) copies of ticked items go. Turn OFF only if you explicitly want enchanted dupes deleted too.",
-    Callback = function(v) Trash.Config.KeepEnchanted = v end,
+    Callback = function(v) getgenv().__LS_AUTOTRASH.Config.KeepEnchanted = v end,
 })
 secRules:AddToggle("TrashDropTagged", {
     Text = "While tagged: drop junk on the ground",
     Default = true,
     Tooltip = "The server refuses the trash bin during combat, so tagged junk is thrown on the ground instead (your rule): instant, no window, frees bag space mid-fight - but your own drops get picked back up if you stand still, they are lootable by anyone walking over them, and they get true-deleted by the next calm bin sweep. Turn OFF to make tagged scans just wait for calm instead.",
-    Callback = function(v) Trash.Config.DropWhileTagged = v end,
+    Callback = function(v) getgenv().__LS_AUTOTRASH.Config.DropWhileTagged = v end,
 })
 secRules:AddSlider("TrashBulkGuard", {
     Text = "Bulk guard: stop after",
     Min = 0, Max = 120, Default = 40, Increment = 5,
     Tooltip = "Backstop: this many verified deletions within one minute turns auto trash OFF and un-ticks its checkbox, so a wrong junk list can never silently empty your bag (and the toggle can never lie about the engine being dead again). 0 = off.",
-    Callback = function(v) Trash.Config.BulkGuardMax = v end,
+    Callback = function(v) getgenv().__LS_AUTOTRASH.Config.BulkGuardMax = v end,
 })
 secRules:AddToggle("TrashHotbar", {
     Text = "Include hotbar (1-9)",
     Default = false,
     Tooltip = "Off = your PVP loadout on 1-9 can never be deleted, even if the item is in the junk list.",
-    Callback = function(v) Trash.Config.IncludeHotbar = v end,
+    Callback = function(v) getgenv().__LS_AUTOTRASH.Config.IncludeHotbar = v end,
 })
 secRules:AddSlider("TrashMinHP", {
     Text = "Skip while HP below",
     Min = 0, Max = 100, Default = 0, Increment = 5, Suffix = "%",
     Tooltip = "0 = never skip (bin mode shows no window and is safe at any HP). Raise it only if you want sweeps paused while hurt.",
-    Callback = function(v) Trash.Config.MinHealthPct = v end,
+    Callback = function(v) getgenv().__LS_AUTOTRASH.Config.MinHealthPct = v end,
 })
 ----------------------------------------------------------------
 -- UPGRADES tab (auto upgrades)
@@ -3429,7 +2675,7 @@ secU:AddToggle("UpgEnable", {
     Text = "Auto-buy pass (targets)",
     Default = false,
     Tooltip = "Runs a spending pass every 15 s toward whatever target levels are configured. The +1 buttons below are the manual path; with no targets set this idles. Buys are verified against the game's own attribute (the server stops replying after a few fast buys but still applies them - the engine never double-buys). Purchases are instant and safe in combat.",
-    Callback = function(v) Upgrades.SetEnabled(v) end,
+    Callback = function(v) getgenv().__LS_UPGRADES.SetEnabled(v) end,
 })
 
 local secT = TabEconomy:AddSection("Branches (buy +1 level)")
@@ -3437,19 +2683,19 @@ local upgPtsP = secT:AddParagraph({ Title = "Kill Points", Content = "-" })
 local upgRowP = {} -- [branch id] = live paragraph handle
 local upgStatName = { damage = "damage", speed = "speed", resistance = "damage resist",
     regen = "HP regen", money = "kill money", repair = "repair cost" }
-for _, id in ipairs(Upgrades.Config.Order or (UpgradesCfg and UpgradesCfg.Order) or {}) do
-    upgRowP[id] = secT:AddParagraph({ Title = Upgrades.BranchLabel(id), Content = "-" })
+for _, id in ipairs(getgenv().__LS_UPGRADES.Config.Order or (UpgradesCfg and UpgradesCfg.Order) or {}) do
+    upgRowP[id] = secT:AddParagraph({ Title = getgenv().__LS_UPGRADES.BranchLabel(id), Content = "-" })
     secT:AddButton({
-        Text = "Buy +1 " .. (Upgrades.BranchLabel(id):match("^[^ (]+") or id),
+        Text = "Buy +1 " .. (getgenv().__LS_UPGRADES.BranchLabel(id):match("^[^ (]+") or id),
         Tooltip = "Buys exactly one level of this branch right now, through the engine's verified buy (fire once, then watch the Upgrades attribute - the server stops replying after a few fast buys but still applies them, so nothing is ever double-bought). Instant and safe in combat. Agility needs Strength 1+ first.",
         Callback = function()
             task.spawn(function()
-                local lvl = (Upgrades.Levels()[id]) or 0
-                local old = Upgrades.Config.Targets[id]
-                Upgrades.Config.Targets[id] = lvl + 1 -- brief target bump: the
+                local lvl = (getgenv().__LS_UPGRADES.Levels()[id]) or 0
+                local old = getgenv().__LS_UPGRADES.Config.Targets[id]
+                getgenv().__LS_UPGRADES.Config.Targets[id] = lvl + 1 -- brief target bump: the
                 -- engine's verified PassOnce path buys exactly this one level
-                local ok, msg = Upgrades.PassOnce()
-                Upgrades.Config.Targets[id] = old or 0
+                local ok, msg = getgenv().__LS_UPGRADES.PassOnce()
+                getgenv().__LS_UPGRADES.Config.Targets[id] = old or 0
                 if log then
                     if ok then log:Info("Upgrades: " .. msg) else log:Warn("Upgrades: " .. msg) end
                 end
@@ -4385,359 +3631,12 @@ task.spawn(function()
 end)
 
 ----------------------------------------------------------------
--- WORLD FEATURES (environment + camera): Fullbright, Clear Water, Time
--- Changer, NoHurtCam. Every patch is restorable — the originals are
--- captured once and written back on disable and on unload.
-----------------------------------------------------------------
-local Terrain = workspace:FindFirstChildOfClass("Terrain")
-local envSaved = nil
-local hurtHook = nil
-local function applyEnvironment()
-    local show = EZ.Flags.Fullbright ~= false
-    local cw = EZ.Flags.ClearWater ~= false
-    local tc = EZ.Flags.TimeChanger ~= false
-    if not envSaved then
-        envSaved = {
-            brightness = Lighting.Brightness,
-            ambient = Lighting.Ambient,
-            outdoor = Lighting.OutdoorAmbient,
-            clockTime = Lighting.ClockTime,
-            waterT = Terrain.WaterTransparency,
-            waterR = Terrain.WaterReflectance,
-        }
-    end
-    if show then
-        Lighting.Brightness = 2
-        Lighting.Ambient = Color3.fromRGB(190, 190, 190)
-        Lighting.OutdoorAmbient = Color3.fromRGB(190, 190, 190)
-    else
-        Lighting.Brightness = envSaved.brightness
-        Lighting.Ambient = envSaved.ambient
-        Lighting.OutdoorAmbient = envSaved.outdoor
-    end
-    if cw then
-        Terrain.WaterTransparency = 0.85
-        Terrain.WaterReflectance = 0
-    else
-        Terrain.WaterTransparency = envSaved.waterT
-        Terrain.WaterReflectance = envSaved.waterR
-    end
-    if tc then
-        Lighting.ClockTime = math.clamp(tonumber(EZ.Flags.TimeChangerTime) or 14.5, 0, 24)
-    else
-        Lighting.ClockTime = envSaved.clockTime
-    end
-end
-
-local function applyNoHurtCam()
-    local okC, CamFX = pcall(function() return require(lp.PlayerScripts.VLClient.Modules.CameraFX) end)
-    if not (okC and CamFX) then return end
-    if EZ.Flags.NoHurtCam ~= false then
-        if not hurtHook and CamFX.hurt then
-            hurtHook = CamFX.hurt
-            CamFX.hurt = function() end
-        end
-    else
-        if hurtHook then
-            CamFX.hurt = hurtHook
-            hurtHook = nil
-        end
-    end
-end
-
-pcall(applyEnvironment)
-pcall(applyNoHurtCam)
-
-local secWorldEnv = TabWorld:AddSection("Environment")
-secWorldEnv:AddToggle("Fullbright", {
-    Text = "Fullbright",
-    Default = false,
-    Tooltip = "Full ambient lighting — see inside the dark mine pockets and night areas. Restores the original lighting when disabled or unloaded.",
-    Callback = applyEnvironment,
-})
-secWorldEnv:AddToggle("ClearWater", {
-    Text = "Clear water",
-    Default = false,
-    Tooltip = "Makes water transparent so you can see through it. Restores when disabled or unloaded.",
-    Callback = applyEnvironment,
-})
-secWorldEnv:AddToggle("TimeChanger", {
-    Text = "Time changer",
-    Default = false,
-    Tooltip = "Pins the world clock to your chosen time of day (client-side). Restores when disabled or unloaded.",
-    Callback = applyEnvironment,
-})
-secWorldEnv:AddSlider("TimeChangerTime", {
-    Text = "Time of day",
-    Min = 0, Max = 24, Default = 14.5, Increment = 0.5, Suffix = "h",
-    Tooltip = "The world clock time while Time Changer is on.",
-    Callback = applyEnvironment,
-})
-local secWorldCam = TabWorld:AddSection("Camera")
-secWorldCam:AddToggle("NoHurtCam", {
-    Text = "NoHurtCam (no camera flinch)",
-    Default = false,
-    Callback = applyNoHurtCam,
-    Tooltip = "Replaces the game's hurt handler so the camera flinch never plays. Note: the hurt direction indicator runs through the same handler and is suppressed with it.",
-})
-secWorldCam:AddToggle("FreeLook", {
-    Text = "FreeLook (hold LeftAlt to look around)",
-    Default = false,
-    Tooltip = "While holding LeftAlt: your camera becomes a free mouse orbit and your movement CONTINUES in the direction it was going (the movement sim's yaw is frozen at the press-time value and re-applied every frame, so the mouse can't steer you). Release LeftAlt to snap the camera back. Minecraft F5-style recon without stopping.",
-})
-secWorldCam:AddToggle("Freecam", {
-    Text = "Freecam (detached camera fly)",
-    Default = false,
-    Tooltip = "Detaches the camera: WASD flies it through walls, Space/LeftShift for up/down, mouse looks around. Your character stays put (anchored) — the server sees you standing still. Toggle off to return to your character.",
-})
-local Freecam = { on = false, pos = nil, yaw = 0, pitch = 0, lockedYaw = 0, lockedPitch = 0 }
-local origIsKeyDown
-local function freecamSet(on)
-    local myHrp = lp.Character and lp.Character:FindFirstChild("HumanoidRootPart")
-    if on then
-        local cam = workspace.CurrentCamera
-        Freecam.pos = cam and cam.CFrame.Position
-        local okY, y = pcall(function() return CamFX.yaw() end)
-        Freecam.lockedYaw = (okY and typeof(y) == "number") and y or 0
-        Freecam.lockedPitch = 0
-        Freecam.yaw = Freecam.lockedYaw
-        Freecam.pitch = 0
-        if myHrp then myHrp.Anchored = true end
-        Freecam.on = true
-    else
-        Freecam.on = false
-        if myHrp then myHrp.Anchored = false end
-    end
-end
-do
-    local fcUIS = game:GetService("UserInputService")
-    -- the movement sim reads UIS:IsKeyDown directly: while freecam is on,
-    -- the hook feeds it "no keys held" so the anchored character stays put,
-    -- and our own WASD state table drives the camera flight instead.
-    local myKeys = {}
-    local WASD = {
-        [Enum.KeyCode.W] = true, [Enum.KeyCode.A] = true,
-        [Enum.KeyCode.S] = true, [Enum.KeyCode.D] = true,
-        [Enum.KeyCode.Space] = true, [Enum.KeyCode.LeftShift] = true,
-    }
-    pcall(function()
-        origIsKeyDown = hookfunction(fcUIS.IsKeyDown, function(self, key)
-            if Freecam.on and WASD[key] then return false end
-            return origIsKeyDown(self, key)
-        end)
-    end)
-    track(fcUIS.InputBegan:Connect(function(input)
-        if input.UserInputType == Enum.UserInputType.Keyboard and WASD[input.KeyCode] then
-            myKeys[input.KeyCode] = true
-        end
-    end))
-    track(fcUIS.InputEnded:Connect(function(input)
-        if input.UserInputType == Enum.UserInputType.Keyboard then
-            myKeys[input.KeyCode] = nil
-        end
-    end))
-    -- the locked yaw re-apply at FIRST priority (before the game's mouse
-    -- handler and camera render) so the anchored character doesn't spin
-    pcall(function()
-        RunService:BindToRenderStep("LS_FC_Yaw", Enum.RenderPriority.First.Value + 1, function()
-            if not Freecam.on then return end
-            pcall(function() CamFX.setLook(Freecam.lockedYaw, Freecam.lockedPitch) end)
-        end)
-    end)
-    pcall(function()
-        RunService:BindToRenderStep("LS_Freecam", Enum.RenderPriority.Camera.Value + 1, function()
-            if not Freecam.on then return end
-            local cam = workspace.CurrentCamera
-            if not cam then return end
-            cam.CFrame = CFrame.new(Freecam.pos) * CFrame.Angles(Freecam.pitch, Freecam.yaw, 0)
-        end)
-    end)
-    track(RunService.Heartbeat:Connect(function()
-        if not Freecam.on then return end
-        local basis = CFrame.Angles(Freecam.pitch, Freecam.yaw, 0)
-        local look, right = basis.LookVector, basis.RightVector
-        local move = Vector3.zero
-        if myKeys[Enum.KeyCode.W] then move = move + look end
-        if myKeys[Enum.KeyCode.S] then move = move - look end
-        if myKeys[Enum.KeyCode.D] then move = move + right end
-        if myKeys[Enum.KeyCode.A] then move = move - right end
-        if myKeys[Enum.KeyCode.Space] then move = move + Vector3.new(0, 1, 0) end
-        if myKeys[Enum.KeyCode.LeftShift] then move = move - Vector3.new(0, 1, 0) end
-        if move.Magnitude > 0 then
-            Freecam.pos = Freecam.pos + move.Unit * 42 * 0.016
-        end
-    end))
-    track(fcUIS.InputChanged:Connect(function(input)
-        if not Freecam.on then return end
-        if input.UserInputType == Enum.UserInputType.MouseMovement then
-            pcall(function() CamFX.setLook(Freecam.lockedYaw, Freecam.lockedPitch) end)
-            Freecam.yaw = Freecam.yaw - input.Delta.X * 0.25
-            Freecam.pitch = math.clamp(Freecam.pitch - input.Delta.Y * 0.25, -1.55, 1.55)
-        end
-    end))
-end
-
-----------------------------------------------------------------
--- FREELOOK engine: (1) a Heartbeat re-applies the locked yaw/pitch to
--- the game's camera state every frame so neither the mouse input nor the
--- movement sim can steer the locked direction, (2) a RenderStep override
--- at Camera+1 paints a free mouse orbit AFTER the game's own camera
--- render (which would otherwise stomp it), (3) UIS mouse deltas drive
--- the free orbit, and (4) the keyboard keeps working naturally because
--- the sim's yaw never changes.
-----------------------------------------------------------------
-
-----------------------------------------------------------------
--- TRAJECTORIES (Vape-style): render the predicted arrow arc while you
--- draw the bow — the server's own arrow physics (SpeedPerPower 3,
--- gravity 0.05/tick²) simulated ahead, 2-tick segments.
-----------------------------------------------------------------
-do
-    local trajLines = {}
-    track(RunService.RenderStepped:Connect(function()
-        local show = EZ.Flags.Trajectories ~= false
-        local ch = lp.Character
-        local drawStart = ch and ch:GetAttribute("Drawing")
-        local held = ch and ch:GetAttribute("HeldItem")
-        local cam = workspace.CurrentCamera
-        if not (show and cam and ch and drawStart and held) then
-            for _, line in ipairs(trajLines) do
-                if line.Visible then line.Visible = false end
-            end
-            return
-        end
-        local okR, Ranged = pcall(function() return require(lp.PlayerScripts.VLClient.Modules.Ranged) end)
-        local bowItem = okR and Ranged and Ranged.Bow and Ranged.Bow.Item
-        if held ~= bowItem then
-            for _, line in ipairs(trajLines) do
-                if line.Visible then line.Visible = false end
-            end
-            return
-        end
-        local now = workspace:GetServerTimeNow()
-        local power = math.clamp((now - drawStart) * 20 / 20, 0, 1)
-        local speed = 3 * power
-        if speed < 0.3 then
-            for _, line in ipairs(trajLines) do
-                if line.Visible then line.Visible = false end
-            end
-            return
-        end
-        local myHrp = ch:FindFirstChild("HumanoidRootPart")
-        if not myHrp then return end
-        local pos = myHrp.Position + Vector3.new(0, 1.5, 0)
-        local dir = cam.CFrame.LookVector
-        local vel = dir * speed
-        for i = 1, 20 do
-            if not trajLines[i] then
-                local line = Drawing.new("Line")
-                line.Thickness = 1.5
-                line.Transparency = 0.8
-                line.Visible = false
-                trajLines[i] = line
-            end
-            local p1 = pos
-            pos = pos + vel * 2 -- 2 ticks per segment
-            vel = Vector3.new(vel.X, vel.Y - 0.05 * 2, vel.Z)
-            local v1 = cam:WorldToViewportPoint(p1)
-            local v2 = cam:WorldToViewportPoint(pos)
-            local line = trajLines[i]
-            if v1.Z > 0 and v2.Z > 0 then
-                line.From = Vector2.new(v1.X, v1.Y)
-                line.To = Vector2.new(v2.X, v2.Y)
-                line.Color = Color3.fromRGB(255, 220, 120)
-                line.Visible = true
-            else
-                line.Visible = false
-            end
-        end
-    end))
-end
-----------------------------------------------------------------
-local FreeLook = { on = false, active = false, lockedYaw = 0, lockedPitch = 0, freeYaw = 0, freePitch = 0 }
-local FLKEY = Enum.KeyCode.LeftAlt
-local okFx, CamFX = pcall(function() return require(lp.PlayerScripts.VLClient.Modules.CameraFX) end)
-if okFx and CamFX and CamFX.setLook and CamFX.yaw then
-    local flUIS = game:GetService("UserInputService")
-    local function flEye()
-        local myHrp = lp.Character and lp.Character:FindFirstChild("HumanoidRootPart")
-        return myHrp and myHrp.Position + Vector3.new(0, 1.5, 0) or nil
-    end
-    -- the locked yaw re-apply runs at FIRST priority — before the game's
-    -- own mouse handler and camera render read the state each frame. A
-    -- Heartbeat raced them and lost most frames, which is why the body
-    -- turned with the camera before.
-    pcall(function()
-        RunService:BindToRenderStep("LS_FL_Yaw", Enum.RenderPriority.First.Value + 1, function()
-            if not FreeLook.active then return end
-            pcall(function() CamFX.setLook(FreeLook.lockedYaw, FreeLook.lockedPitch) end)
-        end)
-    end)
-    track(flUIS.InputChanged:Connect(function(input)
-        if not (FreeLook.on and FreeLook.active) then return end
-        if input.UserInputType == Enum.UserInputType.MouseMovement then
-            -- immediately re-lock the sim yaw after the game's own mouse
-            -- handler moved it, then accumulate the free orbit
-            pcall(function() CamFX.setLook(FreeLook.lockedYaw, FreeLook.lockedPitch) end)
-            FreeLook.freeYaw = FreeLook.freeYaw - input.Delta.X * 0.25
-            FreeLook.freePitch = math.clamp(FreeLook.freePitch - input.Delta.Y * 0.25, -1.55, 1.55)
-        end
-    end))
-    track(flUIS.InputBegan:Connect(function(input)
-        if not FreeLook.on then return end
-        if input.KeyCode == FLKEY and not FreeLook.active then
-            FreeLook.active = true
-            local okY, curYaw = pcall(function() return CamFX.yaw() end)
-            FreeLook.lockedYaw = (okY and typeof(curYaw) == "number") and curYaw or 0
-            local cam = workspace.CurrentCamera
-            local lv = cam and cam.CFrame.LookVector or Vector3.new(0, 0, -1)
-            FreeLook.lockedPitch = math.deg(math.asin(math.clamp(lv.Y, -1, 1)))
-            FreeLook.freeYaw = FreeLook.lockedYaw
-            FreeLook.freePitch = math.asin(math.clamp(lv.Y, -1, 1))
-        end
-    end))
-    track(flUIS.InputEnded:Connect(function(input)
-        if input.KeyCode == FLKEY and FreeLook.active then
-            FreeLook.active = false
-        end
-    end))
-    pcall(function()
-        RunService:BindToRenderStep("LS_FreeLook", Enum.RenderPriority.Camera.Value + 1, function()
-            if not (FreeLook.on and FreeLook.active) then return end
-            local cam = workspace.CurrentCamera
-            local eye = flEye()
-            if not (cam and eye) then return end
-            cam.CFrame = CFrame.new(eye) * CFrame.Angles(FreeLook.freePitch, math.rad(FreeLook.freeYaw), 0)
-        end)
-    end)
-end
-
-local secWorldMove = TabWorld:AddSection("Movement")
--- Anti-AFK: the mine grind is exactly where Roblox's idle kick would find you.
-local idledConnections = {}
-local function setAntiAFK(enabled)
-    if enabled then
-        for _, conn in ipairs(getconnections(lp.Idled)) do
-            if conn.Enabled then
-                conn:Disable()
-                table.insert(idledConnections, conn)
-            end
-        end
-        if log then log:Info("Anti-AFK: idle kick blocked (" .. #idledConnections .. " handler(s))") end
-    else
-        for _, conn in ipairs(idledConnections) do
-            pcall(function() conn:Enable() end)
-        end
-        idledConnections = {}
-        if log then log:Info("Anti-AFK: disabled — Roblox idle kick restored") end
-    end
-end
-secWorldMove:AddToggle("AntiAFK", {
-    Text = "Anti-AFK (never kicked for idling)",
-    Default = true,
-    Callback = setAntiAFK,
-})
-if EZ.Flags.AntiAFK then setAntiAFK(true) end
+-- WORLD subsystem loaded from its own chunk (register budget)
+pcall(function()
+    local src = game:HttpGet("https://raw.githubusercontent.com/Beastaive22/EZ-UI-Library/main/games/_ls-world.luau")
+    local fn = loadstring(src)
+    if fn then fn(SHARED) end
+end)
 
 ----------------------------------------------------------------
 -- Auto Eat
@@ -7207,9 +6106,9 @@ task.spawn(function()
                 Stats.fired, Stats.accepted, Stats.denied, Stats.sweeps, Stats.reaches,
                 radiusBlocks, (BreakStart and BreakFinish) and "ok" or "MISSING",
                 rankState, Stats.rankSkipped,
-                Trash.Stats.trashed, Trash.Stats.denied, Trash.Stats.lastSweep,
-                Upgrades.Points(), Upgrades.Stats.bought, Upgrades.Stats.spent,
-                Upgrades.Stats.lastBuy,
+                getgenv().__LS_AUTOTRASH.Stats.trashed, getgenv().__LS_AUTOTRASH.Stats.denied, getgenv().__LS_AUTOTRASH.Stats.lastSweep,
+                getgenv().__LS_UPGRADES.Points(), getgenv().__LS_UPGRADES.Stats.bought, getgenv().__LS_UPGRADES.Stats.spent,
+                getgenv().__LS_UPGRADES.Stats.lastBuy,
                 (os.clock() - TrashNoteAt < 120) and TrashNote or "-"))
 
             local regen = nextRegenAt()
@@ -7262,9 +6161,9 @@ task.spawn(function()
                 Eat.lastError ~= "" and ("note: " .. Eat.lastError) or "no issues"))
 
             do -- Auto Upgrades live rows: points + level / current % / next cost
-                local upgPts = Upgrades.Points()
+                local upgPts = getgenv().__LS_UPGRADES.Points()
                 upgPtsP:Set("Points: " .. upgPts)
-                local lv = Upgrades.Levels()
+                local lv = getgenv().__LS_UPGRADES.Levels()
                 for id, handle in pairs(upgRowP) do
                     local def = UpgradesCfg.Defs and UpgradesCfg.Defs[id]
                     local lvl = tonumber(lv[id]) or 0
@@ -7407,7 +6306,7 @@ local function farmSyncFlags()
     Farm.Config.RetreatSec = tonumber(EZ.Flags.FarmRetreatSec) or Farm.Config.RetreatSec
     Farm.Config.MultiPlayers = tonumber(EZ.Flags.FarmMultiPlayers) or Farm.Config.MultiPlayers
     if farmHandle then pcall(function() farmHandle:Set(EZ.Flags.FarmEnable == true, true) end) end
-if trashHandle then pcall(function() trashHandle:Set(Trash.Config.Enabled == true, true) end) end
+if trashHandle then pcall(function() trashHandle:Set(getgenv().__LS_AUTOTRASH.Config.Enabled == true, true) end) end
 if autoEatHandle then pcall(function() autoEatHandle:Set(EZ.Flags.AutoEat == true, true) end) end
 Farm.Config.EngagePlayers = EZ.Flags.FarmEngagePlayers == true
 end
@@ -9143,26 +8042,26 @@ end)
 -- Auto Trash: re-sync the engine from the normalized flags. v2 semantics:
 -- the ticked junk list is the only decision (no mode / rarity / enchanted /
 -- whitelist layers - those silently overrode the user's selection).
-Trash.Config.JunkIds = Trash.LabelsToIds(EZ.Flags.TrashJunkIds or { Cobblestone = true })
-Trash.Config.JunkCategories = EZ.Flags.TrashCats or {}
-Trash.Config.DropWhileTagged = EZ.Flags.TrashDropTagged == true
-Trash.Config.BulkGuardMax = tonumber(EZ.Flags.TrashBulkGuard) or 40
-Trash.Config.ScanEvery = tonumber(EZ.Flags.TrashScanEvery) or 2
-Trash.Config.IncludeHotbar = EZ.Flags.TrashHotbar == true
-Trash.Config.MinHealthPct = tonumber(EZ.Flags.TrashMinHP) or 0
-Trash.Config.KeepEnchanted = EZ.Flags.TrashKeepEnchanted ~= false
+getgenv().__LS_AUTOTRASH.Config.JunkIds = getgenv().__LS_AUTOTRASH.LabelsToIds(EZ.Flags.TrashJunkIds or { Cobblestone = true })
+getgenv().__LS_AUTOTRASH.Config.JunkCategories = EZ.Flags.TrashCats or {}
+getgenv().__LS_AUTOTRASH.Config.DropWhileTagged = EZ.Flags.TrashDropTagged == true
+getgenv().__LS_AUTOTRASH.Config.BulkGuardMax = tonumber(EZ.Flags.TrashBulkGuard) or 40
+getgenv().__LS_AUTOTRASH.Config.ScanEvery = tonumber(EZ.Flags.TrashScanEvery) or 2
+getgenv().__LS_AUTOTRASH.Config.IncludeHotbar = EZ.Flags.TrashHotbar == true
+getgenv().__LS_AUTOTRASH.Config.MinHealthPct = tonumber(EZ.Flags.TrashMinHP) or 0
+getgenv().__LS_AUTOTRASH.Config.KeepEnchanted = EZ.Flags.TrashKeepEnchanted ~= false
 -- no shield strip: the SweepOnce wrapper above skips sweeps during the
 -- auto-eat swap, so the parked off-hand shield is protected the honest way
 -- UI honesty hook: the bulk guard (or any programmatic SetEnabled) keeps the
 -- checkbox + flag in step with the engine - v1 let the engine die silently
 -- while the toggle still read ON
-Trash._uiSync = function(enabled)
+getgenv().__LS_AUTOTRASH._uiSync = function(enabled)
     enabled = (enabled == true)
     EZ.Flags.TrashEnable = enabled
     if trashHandle then
-        Trash._syncingUI = true
+        getgenv().__LS_AUTOTRASH._syncingUI = true
         pcall(function() trashHandle:Set(enabled) end)
-        Trash._syncingUI = nil
+        getgenv().__LS_AUTOTRASH._syncingUI = nil
     end
 end
 if EZ.Flags.TrashEnable == true then
@@ -9182,9 +8081,9 @@ end
 -- starts with no targets (inert until targets are set) instead of silently
 -- buying toward the engine defaults. Still honor UpgEnable if a config
 -- autoloads it ON.
-Upgrades.Config.Targets = {}
+getgenv().__LS_UPGRADES.Config.Targets = {}
 if EZ.Flags.UpgEnable == true then
-    Upgrades.SetEnabled(true)
+    getgenv().__LS_UPGRADES.SetEnabled(true)
 end
 
 -- Farm brain: re-sync the engine config from the normalized flags (the
@@ -9224,7 +8123,7 @@ local function destroy()
         pcall(function() conn:Disconnect() end)
     end
     Conns = {}
-    setAntiAFK(false)
+    if SHARED.setAntiAFK then SHARED.setAntiAFK(false) end
     -- restore the eat click-protection hook (Use.press) before teardown
     pcall(function()
         if Eat._origPress and UseMod then
@@ -9263,7 +8162,7 @@ local function destroy()
             hookfunction(fcUIS2.IsKeyDown, origIsKeyDown)
         end
     end)
-    if Freecam and Freecam.on then freecamSet(false) end
+    if SHARED.Freecam and SHARED.Freecam.on and SHARED.freecamSet then SHARED.freecamSet(false) end
     -- restore the environment patches (Fullbright / Clear Water / Time)
     if envSaved then
         Lighting.Brightness = envSaved.brightness
