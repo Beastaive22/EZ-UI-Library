@@ -1767,15 +1767,14 @@ local Window = EZ:CreateWindow({
 QuickBar:Bind(EZ, Window)
 NotifHistory:Bind(EZ, Window)
 
-local TabMain = Window:AddTab("Mine", "pickaxe")
+local TabMain = Window:AddTab("Mining", "pickaxe")
 local TabCombat = Window:AddTab("Combat", "sword")
 local TabFarm = Window:AddTab("Farm", "target")
-local TabMove = Window:AddTab("Move", "wind")
+local TabSurvival = Window:AddTab("Survival", "heart-pulse")
 local TabESP = Window:AddTab("ESP", "eye")
+local TabWorld = Window:AddTab("World", "globe")
+local TabEconomy = Window:AddTab("Economy", "coins")
 local TabStatus = Window:AddTab("Status", "chart-line")
-local TabTrash = Window:AddTab("Trash", "trash-2")
-local TabUpg = Window:AddTab("Upgrades", "trending-up")
-local TabMarket = Window:AddTab("Market", "store")
 local TabPerf = Window:AddTab("Perf", "gauge")
 -- ADMIN PANEL TAB — created ONLY for the owner (checked by username);
 -- every other player never sees this tab exist.
@@ -2340,7 +2339,7 @@ Market.OnEvent = function(kind, text)
     end
 end
 
-local secSnipe = TabMarket:AddSection("Market Sniper")
+local secSnipe = TabEconomy:AddSection("Market Sniper")
 local sniperHandle
 sniperHandle = secSnipe:AddToggle("SniperEnable", {
     Text = "MARKET SNIPER",
@@ -2431,7 +2430,7 @@ local marketP = secSnipe:AddParagraph({ Title = "Session", Content = "-" })
 ----------------------------------------------------------------
 -- Advanced (defaults are fine) - the knobs, out of the main flow
 ----------------------------------------------------------------
-local secAdv = TabMarket:AddSection("Advanced (defaults are fine)")
+local secAdv = TabEconomy:AddSection("Advanced (defaults are fine)")
 
 secAdv:AddToggle("SniperSkipEnchanted", {
     Text = "Skip enchanted listings",
@@ -2752,32 +2751,6 @@ secTune:AddToggle("LogBreaks", {
     Tooltip = "Off by default — at full speed this floods the log. Denies and sweeps are always logged.",
 })
 
--- Anti-AFK: the mine grind is exactly where Roblox's idle kick would find you.
-local idledConnections = {}
-local function setAntiAFK(enabled)
-    if enabled then
-        for _, conn in ipairs(getconnections(lp.Idled)) do
-            if conn.Enabled then
-                conn:Disable()
-                table.insert(idledConnections, conn)
-            end
-        end
-        if log then log:Info("Anti-AFK: idle kick blocked (" .. #idledConnections .. " handler(s))") end
-    else
-        for _, conn in ipairs(idledConnections) do
-            pcall(function() conn:Enable() end)
-        end
-        idledConnections = {}
-        if log then log:Info("Anti-AFK: disabled — Roblox idle kick restored") end
-    end
-end
-secTune:AddToggle("AntiAFK", {
-    Text = "Anti-AFK (never kicked for idling)",
-    Default = true,
-    Callback = setAntiAFK,
-})
-if EZ.Flags.AntiAFK then setAntiAFK(true) end
-
 secCtl:AddButton({
     Text = "Panic (kill every feature, keep the window)",
     Callback = function() EZ:SetPanic(true) end,
@@ -3089,11 +3062,27 @@ secAim:AddSlider("AimAssistRange", {
     Min = 4, Max = 15, Default = 8.5, Increment = 0.5, Suffix = " studs",
     Tooltip = "How far the assist looks for a target to coax toward. Independent of the aura's range — aiming at someone 12 studs away is fine, the assist only steers, it never swings.",
 })
+local secVelocity = TabCombat:AddSection("Velocity")
+secVelocity:AddToggle("Velocity", {
+    Text = "Velocity (reduce knockback taken)",
+    Default = false,
+    Tooltip = "Scales down the knockback impulse the server applies to you when hit — the client owns this character's physics and the server accepts the resulting positions. Horizontal and Vertical sliders set how much knockback you KEEP (100 = normal, 0 = no knockback).",
+})
+secVelocity:AddSlider("VelocityHorizontal", {
+    Text = "Horizontal keep",
+    Min = 0, Max = 100, Default = 60, Increment = 5, Suffix = "%",
+    Tooltip = "How much of the X/Z knockback you keep when hit.",
+})
+secVelocity:AddSlider("VelocityVertical", {
+    Text = "Vertical keep",
+    Min = 0, Max = 100, Default = 100, Increment = 5, Suffix = "%",
+    Tooltip = "How much of the Y knockback you keep (reducing it kills the pop-up on hits).",
+})
 
 ----------------------------------------------------------------
 -- SURVIVAL tab section (auto eat) — lives in Combat with the auras
 ----------------------------------------------------------------
-local secEat = TabCombat:AddSection("Auto Eat")
+local secEat = TabSurvival:AddSection("Auto Eat")
 local autoEatHandle
 autoEatHandle = secEat:AddToggle("AutoEat", {
     Text = "Auto Eat (eats from the off-hand — sword stays equipped)",
@@ -3135,7 +3124,7 @@ secEat:AddToggle("NoEatSlow", {
 })
 local eatP = secEat:AddParagraph({ Title = "Auto Eat", Content = "-" })
 
-local secSurvival = TabCombat:AddSection("Survival")
+local secSurvival = TabSurvival:AddSection("Survival")
 secSurvival:AddToggle("AutoRepairAll", {
     Text = "Auto Repair All the moment combat ends",
     Default = true,
@@ -3155,7 +3144,7 @@ secSurvival:AddSlider("ArmorSwapPct", {
 ----------------------------------------------------------------
 -- BOW AURA controls
 ----------------------------------------------------------------
-local secBow = TabCombat:AddSection("Bow Aura (off-hand)")
+local secBow = TabCombat:AddSection("Bow Aura")
 secBow:AddToggle("BowAura", {
     Text = "Bow Aura (auto full-draw at the nearest enemy — no aiming)",
     Default = false,
@@ -3183,7 +3172,7 @@ local bowP = secBow:AddParagraph({ Title = "Bow Aura", Content = "-" })
 ----------------------------------------------------------------
 -- TRASH tab (auto trash)
 ----------------------------------------------------------------
-local secTrash = TabTrash:AddSection("Auto Trash")
+local secTrash = TabEconomy:AddSection("Auto Trash")
 local trashHandle
 trashHandle = secTrash:AddToggle("TrashEnable", {
     Text = "Auto trash junk",
@@ -3225,7 +3214,7 @@ secTrash:AddSlider("TrashScanEvery", {
     Callback = function(v) Trash.Config.ScanEvery = v end,
 })
 
-local secRules = TabTrash:AddSection("Junk rules")
+local secRules = TabEconomy:AddSection("Junk rules")
 secRules:AddDropdown("TrashJunkIds", {
     Text = "Junk items (always delete)",
     Multi = true, Searchable = true, AllowEmptySelection = true,
@@ -3275,7 +3264,7 @@ secRules:AddSlider("TrashMinHP", {
 ----------------------------------------------------------------
 -- UPGRADES tab (auto upgrades)
 ----------------------------------------------------------------
-local secU = TabUpg:AddSection("Auto Upgrades")
+local secU = TabEconomy:AddSection("Auto Upgrades")
 secU:AddToggle("UpgEnable", {
     Text = "Auto-buy pass (targets)",
     Default = false,
@@ -3283,7 +3272,7 @@ secU:AddToggle("UpgEnable", {
     Callback = function(v) Upgrades.SetEnabled(v) end,
 })
 
-local secT = TabUpg:AddSection("Branches (buy +1 level)")
+local secT = TabEconomy:AddSection("Branches (buy +1 level)")
 local upgPtsP = secT:AddParagraph({ Title = "Kill Points", Content = "-" })
 local upgRowP = {} -- [branch id] = live paragraph handle
 local upgStatName = { damage = "damage", speed = "speed", resistance = "damage resist",
@@ -3336,7 +3325,7 @@ local function applySpeed()
     end
 end
 
-local secSpeed = TabMove:AddSection("Speed")
+local secSpeed = TabWorld:AddSection("Speed")
 secSpeed:AddToggle("SpeedHack", {
     Text = "Speed (patch the movement constants)",
     Default = false,
@@ -3356,7 +3345,7 @@ secSpeed:AddSlider("SpeedMult", {
 })
 local speedP = secSpeed:AddParagraph({ Title = "Speed Patch", Content = "-" })
 
-local secZone = TabMove:AddSection("Safe Zone")
+local secZone = TabSurvival:AddSection("Safe Zone")
 local function tpUnderground(why)
     local tag = why and (" [" .. why .. "]") or " [manual]"
     local char = lp.Character
@@ -4235,6 +4224,124 @@ task.spawn(function()
 end)
 
 ----------------------------------------------------------------
+-- WORLD FEATURES (environment + camera): Fullbright, Clear Water, Time
+-- Changer, NoHurtCam. Every patch is restorable — the originals are
+-- captured once and written back on disable and on unload.
+----------------------------------------------------------------
+local Terrain = workspace:FindFirstChildOfClass("Terrain")
+local envSaved = nil
+local hurtHook = nil
+local function applyEnvironment()
+    local show = EZ.Flags.Fullbright ~= false
+    local cw = EZ.Flags.ClearWater ~= false
+    local tc = EZ.Flags.TimeChanger ~= false
+    if not envSaved then
+        envSaved = {
+            brightness = Lighting.Brightness,
+            ambient = Lighting.Ambient,
+            outdoor = Lighting.OutdoorAmbient,
+            clockTime = Lighting.ClockTime,
+            waterT = Terrain.WaterTransparency,
+            waterR = Terrain.WaterReflectance,
+        }
+    end
+    if show then
+        Lighting.Brightness = 2
+        Lighting.Ambient = Color3.fromRGB(190, 190, 190)
+        Lighting.OutdoorAmbient = Color3.fromRGB(190, 190, 190)
+    else
+        Lighting.Brightness = envSaved.brightness
+        Lighting.Ambient = envSaved.ambient
+        Lighting.OutdoorAmbient = envSaved.outdoor
+    end
+    if cw then
+        Terrain.WaterTransparency = 0.85
+        Terrain.WaterReflectance = 0
+    else
+        Terrain.WaterTransparency = envSaved.waterT
+        Terrain.WaterReflectance = envSaved.waterR
+    end
+    if tc then
+        Lighting.ClockTime = math.clamp(tonumber(EZ.Flags.TimeChangerTime) or 14.5, 0, 24)
+    else
+        Lighting.ClockTime = envSaved.clockTime
+    end
+end
+
+local function applyNoHurtCam()
+    local okC, CamFX = pcall(function() return require(lp.PlayerScripts.VLClient.Modules.CameraFX) end)
+    if not (okC and CamFX) then return end
+    if EZ.Flags.NoHurtCam ~= false then
+        if not hurtHook and CamFX.hurt then
+            hurtHook = CamFX.hurt
+            CamFX.hurt = function() end
+        end
+    else
+        if hurtHook then
+            CamFX.hurt = hurtHook
+            hurtHook = nil
+        end
+    end
+end
+
+pcall(applyEnvironment)
+pcall(applyNoHurtCam)
+
+local secWorldEnv = TabWorld:AddSection("Environment")
+secWorldEnv:AddToggle("Fullbright", {
+    Text = "Fullbright",
+    Default = false,
+    Tooltip = "Full ambient lighting — see inside the dark mine pockets and night areas. Restores the original lighting when disabled or unloaded.",
+})
+secWorldEnv:AddToggle("ClearWater", {
+    Text = "Clear water",
+    Default = false,
+    Tooltip = "Makes water transparent so you can see through it. Restores when disabled or unloaded.",
+})
+secWorldEnv:AddToggle("TimeChanger", {
+    Text = "Time changer",
+    Default = false,
+    Tooltip = "Pins the world clock to your chosen time of day (client-side). Restores when disabled or unloaded.",
+})
+secWorldEnv:AddSlider("TimeChangerTime", {
+    Text = "Time of day",
+    Min = 0, Max = 24, Default = 14.5, Increment = 0.5, Suffix = "h",
+    Tooltip = "The world clock time while Time Changer is on.",
+})
+local secWorldCam = TabWorld:AddSection("Camera")
+secWorldCam:AddToggle("NoHurtCam", {
+    Text = "NoHurtCam (no camera flinch)",
+    Default = false,
+    Tooltip = "Replaces the game's hurt handler so the camera flinch never plays. Note: the hurt direction indicator runs through the same handler and is suppressed with it.",
+})
+local secWorldMove = TabWorld:AddSection("Movement")
+-- Anti-AFK: the mine grind is exactly where Roblox's idle kick would find you.
+local idledConnections = {}
+local function setAntiAFK(enabled)
+    if enabled then
+        for _, conn in ipairs(getconnections(lp.Idled)) do
+            if conn.Enabled then
+                conn:Disable()
+                table.insert(idledConnections, conn)
+            end
+        end
+        if log then log:Info("Anti-AFK: idle kick blocked (" .. #idledConnections .. " handler(s))") end
+    else
+        for _, conn in ipairs(idledConnections) do
+            pcall(function() conn:Enable() end)
+        end
+        idledConnections = {}
+        if log then log:Info("Anti-AFK: disabled — Roblox idle kick restored") end
+    end
+end
+secWorldMove:AddToggle("AntiAFK", {
+    Text = "Anti-AFK (never kicked for idling)",
+    Default = true,
+    Callback = setAntiAFK,
+})
+if EZ.Flags.AntiAFK then setAntiAFK(true) end
+
+----------------------------------------------------------------
 -- Auto Eat
 ----------------------------------------------------------------
 -- Verified live 2026-12-20:
@@ -5015,6 +5122,24 @@ local ESP_KINDS = {
     mob = { color = Color3.fromRGB(190, 120, 255), hl = Color3.fromRGB(170, 100, 255) },
     drop = { color = Color3.fromRGB(255, 210, 80), hl = Color3.fromRGB(255, 200, 60) },
 }
+-- Player color override presets (the ESPPlayerColor dropdown)
+local ESP_PLAYER_COLORS = {
+    Red = Color3.fromRGB(255, 80, 80),
+    Orange = Color3.fromRGB(255, 150, 60),
+    Gold = Color3.fromRGB(255, 210, 80),
+    Green = Color3.fromRGB(120, 220, 120),
+    Cyan = Color3.fromRGB(80, 220, 255),
+    Blue = Color3.fromRGB(100, 150, 255),
+    Purple = Color3.fromRGB(190, 120, 255),
+    White = Color3.fromRGB(255, 255, 255),
+}
+-- the 12 cube edges as corner-index pairs (8 corners, indices 0-7 by
+-- (cx,cy,cz) bit layout; pairs differ in exactly one bit)
+local CUBE_EDGES = {
+    { 0, 1 }, { 1, 3 }, { 3, 2 }, { 2, 0 },
+    { 4, 5 }, { 5, 7 }, { 7, 6 }, { 6, 4 },
+    { 0, 4 }, { 1, 5 }, { 2, 6 }, { 3, 7 },
+}
 
 local ESPState = { entries = {}, tracers = {}, lastCleanup = 0 }
 
@@ -5031,6 +5156,13 @@ local function espEntryDestroy(entry)
     -- was on screen froze there forever (espEntryDestroy was a no-op for
     -- HUD entries: nothing has written entry.d since the ScreenGui rewrite).
     if entry.ui then
+        -- the 3D cube lines are Drawing objects (no GUI hierarchy) — they
+        -- must be removed explicitly or they leak per entity
+        if entry.ui.cube then
+            for _, line in ipairs(entry.ui.cube) do
+                pcall(function() line:Remove() end)
+            end
+        end
         pcall(function() entry.ui.container:Destroy() end)
         entry.ui = nil
     end
@@ -5211,6 +5343,7 @@ local function espUiPool(entry, gui)
     local stroke = Instance.new("UIStroke")
     stroke.Thickness = 2
     stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+    stroke.CornerRadius = UDim.new(0, 3)
     stroke.Color = Color3.new(1, 1, 1)
     stroke.Parent = u.box
     u.stroke = stroke
@@ -5403,6 +5536,9 @@ local function espDrawFrame()
             minX, minY = math.huge, math.huge
             maxX, maxY = -math.huge, -math.huge
             onScreen = false
+            local corners
+            if EZ.Flags.ESP3DBoxes then corners = {} end
+            local ci = 0
             for cx = -1, 1, 2 do
                 for cy = -1, 1, 2 do
                     for cz = -1, 1, 2 do
@@ -5415,15 +5551,24 @@ local function espDrawFrame()
                             if v.Y < minY then minY = v.Y end
                             if v.Y > maxY then maxY = v.Y end
                         end
+                        if corners then
+                            ci = ci + 1
+                            corners[ci] = { x = v.X, y = v.Y }
+                        end
                     end
                 end
             end
-            entry._dc = { cam = camC, pos = pos, minX = minX, minY = minY, maxX = maxX, maxY = maxY, on = onScreen }
+            entry._dc = { cam = camC, pos = pos, minX = minX, minY = minY, maxX = maxX, maxY = maxY, on = onScreen, corners = corners }
         end
         if not onScreen then
             if entry.ui and entry.ui.container.Visible then
                 entry.ui.container.Visible = false
                 entry._lw = nil -- stale cache would suppress the redraw
+            end
+            if entry.ui and entry.ui.cube then
+                for _, line in ipairs(entry.ui.cube) do
+                    if line.Visible then line.Visible = false end
+                end
             end
             continue
         end
@@ -5437,6 +5582,15 @@ local function espDrawFrame()
         end
         local w, h = maxX - minX, maxY - minY
         local col = ESP_KINDS[entry.kind].color
+        -- Player color override (Vape-style Player Color setting): when set,
+        -- player-kind boxes use the chosen color instead of the default red.
+        if entry.kind == "player" or entry.kind == "safe" or entry.kind == "friend" then
+            local pc = EZ.Flags.ESPPlayerColor
+            if pc and pc ~= "Default" then
+                local mapped = ESP_PLAYER_COLORS[pc]
+                if mapped then col = mapped end
+            end
+        end
         local u = espUiPool(entry, gui)
         local frac = 1
         if entry.hum then
@@ -5503,6 +5657,35 @@ local function espDrawFrame()
             u.box.Position = UDim2.fromOffset(minX, minY)
             u.box.Size = UDim2.fromOffset(w, h)
             u.stroke.Color = col
+            -- 3D wireframe cube (optional): 12 Drawing lines between the 8
+            -- projected corners, updated only when this block runs
+            local corners3d = cache and cache.corners
+            if EZ.Flags.ESP3DBoxes and corners3d then
+                local cube = u.cube
+                if not cube then
+                    cube = {}
+                    for i = 1, 12 do
+                        local line = drawing.new("Line")
+                        line.Thickness = 1.5
+                        line.Transparency = 0.85
+                        line.Visible = false
+                        cube[i] = line
+                    end
+                    u.cube = cube
+                end
+                for i, e in ipairs(CUBE_EDGES) do
+                    local a, b = corners3d[e[1] + 1], corners3d[e[2] + 1]
+                    local line = cube[i]
+                    if a and b and line then
+                        line.From = Vector2.new(a.x, a.y)
+                        line.To = Vector2.new(b.x, b.y)
+                        line.Color = col
+                        line.Visible = true
+                    end
+                end
+            elseif u.cube then
+                for _, line in ipairs(u.cube) do line.Visible = false end
+            end
             local barW = 4
             u.hpbg.Visible = entry.hum ~= nil
             u.hpbg.Position = UDim2.fromOffset(minX - barW - 2, minY)
@@ -5822,16 +6005,16 @@ local function espTracersFrame()
 end
 
 -- ESP UI
-local secEsp = TabESP:AddSection("ESP")
+local secEsp = TabESP:AddSection("Entities")
 secEsp:AddToggle("ESPPlayers", {
-    Text = "Players (name · hearts · kills)",
+    Text = "Players",
     Default = true,
-    Tooltip = "Glow + label on every player. Players inside the safe zone render gray, whitelisted / Roblox friends render blue with a ✓ mark.",
+    Tooltip = "Box + label on every player. Players inside the safe zone render gray, whitelisted / Roblox friends render blue.",
 })
 secEsp:AddToggle("ESPBots", {
     Text = "Training bots",
     Default = true,
-    Tooltip = "Orange glow + hp on the map's training bots.",
+    Tooltip = "Orange box + hp on the map's training bots.",
 })
 secEsp:AddToggle("ESPHideSafeBots", {
     Text = "Hide bots inside the safe zone",
@@ -5839,69 +6022,82 @@ secEsp:AddToggle("ESPHideSafeBots", {
     Tooltip = "Bots idling at spawn / the AFK zone are skipped — they are not a threat there. A bot that walks out of the safe zone appears again automatically.",
 })
 secEsp:AddToggle("ESPMobs", {
-    Text = "Mobs (skeletons, zombies...)",
+    Text = "Mobs",
     Default = true,
-    Tooltip = "Purple glow + hp on mobs.",
+    Tooltip = "Purple box + hp on mobs.",
 })
 secEsp:AddToggle("ESPDrops", {
     Text = "Drops on the ground",
     Default = true,
     Tooltip = "Gold label with the item name, stack count and a ✨ marker for enchanted (glint) items.",
 })
-local secEspDisplay = TabESP:AddSection("Display")
-secEspDisplay:AddSlider("ESPDistance", {
+local secEspStyle = TabESP:AddSection("Box style")
+secEspStyle:AddDropdown("ESPPlayerColor", {
+    Text = "Player color",
+    Values = { "Default", "Red", "Orange", "Gold", "Green", "Cyan", "Blue", "Purple", "White" },
+    Default = "Default",
+    Tooltip = "Overrides the box color for player entities. Safe-zone players stay gray and friends stay blue regardless.",
+})
+secEspStyle:AddToggle("ESP3DBoxes", {
+    Text = "3D boxes (wireframe cube)",
+    Default = false,
+    Tooltip = "Renders a 3D wireframe cube around each entity instead of the flat 2D box. 12 lines per entity — noticeably heavier on the renderer, off by default.",
+})
+secEspStyle:AddSlider("ESPDistance", {
     Text = "Show within",
     Min = 50, Max = 1200, Default = 250, Increment = 10, Suffix = " studs",
 })
-secEspDisplay:AddToggle("BodyFill", {
+secEspStyle:AddToggle("BodyFill", {
     Text = "Body fill (per body part, no cap)",
     Default = true,
     Tooltip = "Draws a translucent colored square over every body part — head, torso, arms, legs — so the fill follows the body instead of one big rectangle. Drawn with the Drawing API, which has no engine cap: EVERY target in range gets it (Roblox Highlights cap at ~31, which is why this is drawn instead).",
 })
-secEspDisplay:AddToggle("ESPDistanceOn", {
+secEspStyle:AddToggle("ESPDistanceOn", {
     Text = "Show distance (studs)",
     Default = true,
 })
-secEspDisplay:AddToggle("ESPStats", {
-    Text = "Show hearts/kills on players",
+local secEspInfo = TabESP:AddSection("Info")
+secEspInfo:AddToggle("ESPStats", {
+    Text = "Hearts / kills / money",
     Default = true,
 })
-secEspDisplay:AddToggle("ESPGear", {
+secEspInfo:AddToggle("ESPGear", {
     Text = "Gear icons (held + off-hand)",
     Default = true,
     Tooltip = "Held item icon and off-hand icon in the gear row under the box. Purple ring = enchanted (glint). Reads the server-replicated HeldItem / OffItem attributes — the same data the game's own renderer uses.",
 })
-secEspDisplay:AddToggle("ESPGearArmor", {
+secEspInfo:AddToggle("ESPGearArmor", {
     Text = "Armor icons (in the gear row)",
     Default = true,
     Tooltip = "Worn armor icons in the gear row under the box, helmet to boots, read from the server's ArmorSig attribute. Purple ring = enchanted piece.",
 })
-secEspDisplay:AddToggle("ESPCombat", {
+secEspInfo:AddToggle("ESPCombat", {
     Text = "Combat timer on players",
     Default = true,
     Tooltip = "A depleting red chip in the gear row shows how many seconds a player stays combat-tagged (the 20s tag that blocks safe-zone entry, refreshed by fighting). Reads the server's CombatUntil attribute.",
 })
-secEspDisplay:AddToggle("ESPMoney", {
+local secEspHud = TabESP:AddSection("HUD")
+secEspHud:AddToggle("ESPMoney", {
     Text = "Show money on players",
     Default = true,
     Tooltip = "Appends the player's balance to the info line (read from the server-replicated Money attribute — the same number the scoreboard's Balance line shows).",
 })
-secEspDisplay:AddToggle("ESPArmorStatus", {
+secEspHud:AddToggle("ESPArmorStatus", {
     Text = "Armor status (HUD)",
     Default = true,
-    Tooltip = "Your 4 worn pieces with live durability bars above the hotbar — the Vape ArmorStatus look. Updates every second from your real inventory durability, color-coded green to red.",
+    Tooltip = "Your 4 worn pieces with live durability bars above the hotbar — the Vape ArmorStatus look. Updates every second from your real inventory durability, color-coded green to red. Drag the panel to move it.",
 })
-secEspDisplay:AddToggle("ReachDisplay", {
+secEspHud:AddToggle("ReachDisplay", {
     Text = "Reach display (last swing)",
     Default = true,
     Tooltip = "Shows the distance of your last landed swing under the crosshair — manual attacks and aura swings both.",
 })
-secEspDisplay:AddToggle("TargetInfoCard", {
+secEspHud:AddToggle("TargetInfoCard", {
     Text = "Target info card (top right)",
     Default = true,
     Tooltip = "A moveable card tracking the last player you HIT: health bar, distance, and how many food items they have eaten. Falls to the next-most-recent hit when they die or reach the safe zone. Drag it to move it.",
 })
-secEspDisplay:AddToggle("ESPTracers", {
+secEspHud:AddToggle("ESPTracers", {
     Text = "Tracers (screen-bottom to target)",
     Default = false,
     Tooltip = "Colored lines from the bottom of the screen to each visible target, nearest 20. Needs the executor's Drawing library.",
@@ -7020,8 +7216,24 @@ end
 
 -- ---------------- threat system ----------------
 -- Hurt(char, dmg, crit, kb, attacker, soundType, info, showFx, silent)
-track(HurtR.OnClientEvent:Connect(function(char, dmg, _, _, attacker, _, info)
+track(HurtR.OnClientEvent:Connect(function(char, dmg, _, kb, attacker, _, info)
     if typeof(char) ~= "Instance" or char ~= lp.Character then return end
+    -- VELOCITY: scale down the knockback impulse the server just applied.
+    -- This connection runs after the game's own Hurt handler (connection
+    -- order), so our velocity already carries the full knockback here —
+    -- subtracting a fraction of the kb vector removes exactly that part.
+    if EZ.Flags.Velocity ~= false and typeof(kb) == "Vector3" and kb.Magnitude > 0.01 then
+        local vHrp = lp.Character and lp.Character:FindFirstChild("HumanoidRootPart")
+        if vHrp then
+            local keepH = math.clamp(tonumber(EZ.Flags.VelocityHorizontal) or 60, 0, 100) / 100
+            local keepV = math.clamp(tonumber(EZ.Flags.VelocityVertical) or 100, 0, 100) / 100
+            local cur = vHrp.AssemblyLinearVelocity
+            vHrp.AssemblyLinearVelocity = Vector3.new(
+                cur.X - kb.X * (1 - keepH),
+                cur.Y - kb.Y * (1 - keepV),
+                cur.Z - kb.Z * (1 - keepH))
+        end
+    end
     local d = tonumber(dmg) or 0
     Farm.Stats.damageTaken = Farm.Stats.damageTaken + d
     Farm.dmgWindow = (Farm.dmgWindow or {}) -- dmg seen in the last 5 s
@@ -8077,10 +8289,10 @@ secFarm:AddDropdown("FarmLootTier", {
 })
 
 local secFarmThreat = TabFarm:AddSection("Threat & retreat")
-secFarmThreat:AddToggle("FarmThreatSkip", {
-    Text = "Never swing at dangerous players (threat skip)",
-    Default = true,
-    Tooltip = "The Kill Aura refuses to attack a player whose threat score is over the threshold below — every hit we take from someone out-kitting us is heart loss. Bots are never scored.",
+secFarmThreat:AddToggle("FarmEngagePlayers", {
+    Text = "Farm engages players (not just bots/mobs)",
+    Default = false,
+    Tooltip = "When on, the farm brain targets REAL players inside its radius as farm targets (the threat/retreat logic still protects you). Off = the farm only engages training bots and mobs.",
 })
 secFarmThreat:AddSlider("FarmThreatMax", {
     Text = "Threat retreat at",
@@ -8401,7 +8613,7 @@ for _, pair in {
     { "DrillEnable", false }, { "AutoRepairAll", true }, { "ArmorSwap", true }, { "ArmorSwapPct", 20 },
     { "AutoTPHP", 30 },
     { "FarmBots", true }, { "FarmMobs", true }, { "FarmLoot", true },
-    { "FarmLootTier", "high" }, { "FarmThreatSkip", true }, { "FarmThreatMax", 40 },
+    { "FarmLootTier", "high" }, { "FarmThreatMax", 40 },
     { "FarmDmgWindow", 30 }, { "FarmRetreatSec", 4 }, { "FarmMultiPlayers", 2 },
     { "FarmRadius", 220 }, { "FarmMobRange", 50 }, { "FarmLootRadius", 60 }, { "FarmGappleHP", 45 },
     { "FarmRepairPct", 25 }, { "FarmRepairBudget", 60 }, { "FarmAFKIdle", true },
@@ -8411,6 +8623,9 @@ for _, pair in {
     { "AuraMaxAngle", 90 }, { "TriggerBot", false }, { "AimAssist", false }, { "AimAssistStrength", 10 },
     { "ESPArmorStatus", true }, { "ReachDisplay", true },
     { "TargetInfoCard", true }, { "TargetHUDPos", "1,-12,0,60" },
+    { "Velocity", false }, { "VelocityHorizontal", 60 }, { "VelocityVertical", 100 },
+    { "Fullbright", false }, { "ClearWater", false },
+    { "TimeChanger", false }, { "TimeChangerTime", 14.5 }, { "NoHurtCam", false },
     { "AimAssistRange", 8.5 }, { "ArmorHUDPos", "0.5,0,1,-68" },
     { "ESPGear", true }, { "ESPGearArmor", true },
     { "ESPCombat", true }, { "ESPMoney", true },
@@ -8424,6 +8639,12 @@ end
 -- Streamer privacy: a saved config may have toggled it after the engine's
 -- first sync — re-apply from the normalized flag.
 pcall(function() Privacy.sync() end)
+
+-- World features: re-apply the environment patches from the loaded flags
+-- (the autoload may have changed Fullbright / Clear Water / Time Changer /
+-- NoHurtCam after the engine's first application).
+pcall(applyEnvironment)
+pcall(applyNoHurtCam)
 
 -- Market Sniper never auto-starts from a saved config: it spends real
 -- money, and a buy loop nobody is watching is how accounts go broke.
@@ -8546,6 +8767,26 @@ local function destroy()
     Eat.state = "idle"
     eatRestore()
     setNoEatSlow(false)
+    -- restore the environment patches (Fullbright / Clear Water / Time)
+    if envSaved then
+        Lighting.Brightness = envSaved.brightness
+        Lighting.Ambient = envSaved.ambient
+        Lighting.OutdoorAmbient = envSaved.outdoor
+        Lighting.ClockTime = envSaved.clockTime
+        if Terrain then
+            Terrain.WaterTransparency = envSaved.waterT
+            Terrain.WaterReflectance = envSaved.waterR
+        end
+    end
+    -- restore the hurt handler (NoHurtCam hook)
+    pcall(applyNoHurtCam)
+    if hurtHook then
+        pcall(function()
+            local okC, CamFX = pcall(function() return require(lp.PlayerScripts.VLClient.Modules.CameraFX) end)
+            if okC and CamFX then CamFX.hurt = hurtHook end
+        end)
+        hurtHook = nil
+    end
     -- stop the farm brain: release the drive and disconnect kill watchers
     Farm.state = "off"
     pcall(function()
